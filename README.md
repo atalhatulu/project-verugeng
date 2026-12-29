@@ -10,13 +10,17 @@ Rust ve Vulkan (`ash`) ile geliştirilecek, ilk aşamada tamamen prosedürel ür
 - **Dikey dilimler:** Acele etmeden, her sistemi tek tek çalışan parçalar halinde büyütmek.
 - **Akıllı gerçekçilik:** Kaba poligon yükü yerine akıllı gölgelendirici ve fiziksel simülasyon teknikleri.
 
-## Basit Yol Haritası (Taslak)
+## Yol Haritası (Görsel Öncelikli)
 
-1. **Faz 0 — Mimari ve Araştırma:** Alt ajanlarla (subagent) mimari kararlar, paket (crate) yapısı ve Vulkan hesaplama/görüntüleme boru hattının netleştirilmesi.
-2. **Faz 1 — Temel Çekirdek:** Pencere, serbest kamera, temel Vulkan görüntüleyici ve ilk prosedürel arazi + gökyüzü/güneş ışığı.
-3. **Faz 2 — Yüzey ve Atmosfer Gerçekçiliği:** Erozyon, prosedürel PBR yüzeyler, gerçekçi ışıklandırma ve hacimsel bulut/sis.
-4. **Faz 3 — Su ve Doğa Fiziği:** Etkileşimli su fiziği (dalga + sığ su), rüzgar alanı ve prosedürel kırılabilir ağaç/dal sistemleri.
+Mimari kararlar ve donanım bütçesi ayrıntıları için [docs/ARCHITECTURE_DECISION.md](docs/ARCHITECTURE_DECISION.md) belgesine bakın.
+
+1. **Faz 0 — Doğrulama, VRAM Bütçesi ve Temel İskelet:** `vulkan-validation-layers` kurulumu, tek ikili `crate` iskeleti ve `VK_EXT_memory_budget` takibi (RX 5500 XT 4 GB VRAM / `3.02 GiB` kullanılabilir bütçe).
+2. **Faz 1a — HDR Vulkan 1.3 Çekirdeği ve Fiziksel Gökyüzü:** `winit` + `ash` + `gpu-allocator`, `R11G11B10_UFLOAT` HDR + ters-Z `D32_SFLOAT`, Hillaire 2020 LUT gökyüzü/atmosfer, AgX/ACES ton eşleme.
+3. **Faz 1b — Fotogerçekçi Temel Arazi ve Prosedürel PBR:** `compute` `heightmap` + statik jeolojik şekillendirme, 4+ halkalı `Geometry Clipmap`, triplanar çok ölçekli prosedürel PBR, sky IBL/SH ve F5 sıcak yükleme.
+4. **Faz 2a — Işık, Gölge ve Derinlik Gerçekçiliği:** CSM (PCF/PCSS), GTAO, hava perspektifi + froxel hacimsel sis, otomatik pozlama, bloom, TAA ve geçici hedef bellek örtüştürmesi (`aliasing`).
+5. **Faz 2b — Hacimsel Bulut, Görsel Su ve Bitki Örtüsü:** Zamansal hacimsel bulutlar (bulut gölgeleri dahil), analitik Gerstner görsel su (Fresnel, soğurma, köpük, SSR), `vkCmdDrawIndexedIndirectCount` ile prosedürel çimen/kaya/ağaç ve vertex rüzgar salınımı.
+6. **Faz 3 (Sonra) — Dinamik Fizik Simülasyonları:** Gerçek zamanlı erozyon, `SWE` sığ su, ortak 3B rüzgar alanı, kırılabilir ağaç/dal ve `sim_ref` doğrulama testleri.
 
 ## Durum
 
-Başlangıç aşaması — klasör ve temel kapsam oluşturuldu, mimari araştırma sırada.
+Faz 0 mimari mahkeme kararı ve Revizyon 1 (görsel öncelikli yol haritası) tamamlandı; `vulkan-validation-layers` kurulumu ve Faz 0 çekirdek iskeleti sırada.

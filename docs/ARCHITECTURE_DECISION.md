@@ -82,3 +82,31 @@
   - *Hedef:* GPU tek gerçeklikli dinamik doğa ve kırılma etkileşimini kararlı biçimde çalıştırmak.
   - *Dokunulacak Modüller:* `shaders/{water/, wind_flora/}`, `src/world/{water.rs, wind_flora.rs}`, `src/gfx/pass_table.rs`, `src/sim_ref/water_ref.rs`.
   - *Bitti Kriteri:* `compute` sığ su (`SWE`) veya dalga çözücüsü `NaN` üretmeden kıyı tepkisi verir; ortak GPU rüzgar alanı suyu ve dalları birlikte sürer; dal kırılması ana döngüde senkron geri okuma olmadan eşik üstünde ayrı gövde olarak tetiklenir; 10 dakikalık testte `gpu-allocator` bellek kullanımı sabittir ve doğrulama temizdir.
+
+---
+
+## 6. Revizyon 1 — Görsel Öncelik Kararı ve Doğrulanmış Donanım Bütçesi
+
+- **Tarih:** 2026-12-29
+- **Gerekçe:** Kullanıcı kararıyla proje önceliği **önce fotogerçekçi (photorealistic) görsel gerçekçilik** olarak güncellendi. Dinamik fizik simülasyonları (gerçek zamanlı erozyon, `SWE` sığ su, kırılabilir ağaç/dal sistemleri ve `sim_ref`) **Faz 3+** aşamasına ertelendi.
+
+### Doğrulanmış Donanım ve Sistem Durumu
+- **GPU:** AMD Radeon RX 5500 XT (RADV NAVI14 / RDNA1) — **4 GB VRAM modeli**
+  - `memoryHeaps[0]` (`DEVICE_LOCAL`): `3.75 GiB` toplam, **`3.02 GiB` kullanılabilir bütçe**
+  - `memoryHeaps[2]` (CPU-görünür BAR): `256.00 MiB` toplam, `179.51 MiB` kullanılabilir bütçe
+- **Kurulu araçlar:** `vulkan-tools 1.4.370.0-1.1`, `shaderc 2026.5-1.1` (`glslc`)
+- **Eksik ön koşul:** `vulkan-validation-layers` kurulu değil (`sudo pacman -S vulkan-validation-layers`).
+
+### 4 GB VRAM Altında Fotogerçekçilik Kuralları
+- HDR renk hedefi `R11G11B10_UFLOAT` (`RGBA16F` yerine yarı bellek), ters-Z `D32_SFLOAT`.
+- Prosedürel dokular ve gürültü hacimleri kompakt (`128^3` / `32^3` `R8` / `RGBA8`) tutulur; mikro yüzey detayları gölgelendiricide sentezlenir.
+- Hacimsel bulut ve froxel sis yarı/çeyrek çözünürlükte zamansal biriktirme ile çalışır; Faz 2a'dan itibaren geçici render hedefi örtüştürmesi (`aliasing`) ve `VK_EXT_memory_budget` takibi zorunludur.
+- Prosedürel "plastik görünüm" tuzağını önlemek için dinamik fizik simülasyonu ertelenirken **tek seferlik statik jeolojik/erozyon şekillendirmesi** Faz 1b arazi üretiminde korunur.
+
+### Revize Uygulama Yol Haritası (Görsel Öncelikli)
+- **Faz 0 — Doğrulama, VRAM Bütçesi ve Temel İskelet:** `vulkan-validation-layers` kurulumu, tek ikili `crate` iskeleti (`Cargo.toml`, `src/core/{clock.rs, rng.rs, config.rs}`), `VK_EXT_memory_budget` yapılandırması (`sim_ref` Faz 3'e ertelendi).
+- **Faz 1a — HDR Vulkan 1.3 Çekirdeği, Serbest Kamera ve Fiziksel Gökyüzü:** `winit` + `ash` + `gpu-allocator`, `dynamicRendering`, `synchronization2`, `timelineSemaphore`, `R11G11B10_UFLOAT` HDR + ters-Z `D32_SFLOAT`, Hillaire 2020 LUT tabanlı fiziksel gökyüzü/atmosfer, AgX/ACES ton eşleme, 0 doğrulama hatası.
+- **Faz 1b — Fotogerçekçi Temel Arazi ve Prosedürel PBR:** `compute` `heightmap` + statik/tek-seferlik jeolojik şekillendirme, 4+ halkalı `Geometry Clipmap`, triplanar + eğim/yükseklik tabanlı çok ölçekli prosedürel PBR (makro + mikro normal/pürüzlülük), gökyüzü ortam ışığı (sky IBL/SH), F5 elle tetiklenen güvenli gölgelendirici sıcak yükleme.
+- **Faz 2a — Işık, Gölge ve Derinlik Gerçekçiliği:** Basamaklı gölge haritası (CSM + yumuşak PCF/PCSS), GTAO ortam kapanması, fiziksel hava perspektifi + froxel hacimsel sis, otomatik pozlama (auto-exposure) + fiziksel bloom + TAA, geçici hedef bellek örtüştürmesi (`aliasing`).
+- **Faz 2b — Hacimsel Bulut, Görsel Su ve Prosedürel Bitki Örtüsü:** Yarı/çeyrek çözünürlüklü zamansal hacimsel bulutlar (araziye düşen bulut gölgeleri dahil), fiziksiz fotogerçekçi görsel su (analitik Gerstner dalgaları, Fresnel, derinlik bazlı soğurma, kıyı köpüğü, ekran uzayı yansıma), `vkCmdDrawIndexedIndirectCount` ile prosedürel çimen/kaya/ağaç serpiştirme ve basit tepe noktası (vertex) rüzgar salınımı.
+- **Faz 3 (Sonra) — Dinamik Fizik Simülasyonları:** Gerçek zamanlı erozyon, `compute` sığ su (`SWE`), ortak 3B rüzgar alanı, prosedürel kırılabilir ağaç/dal sistemleri ve `sim_ref` sayısal doğrulama testleri.
