@@ -19,8 +19,8 @@ src/main.rs
 | --- | --- | --- | --- |
 | Çekirdek | `src/core/` | Koordinat sözleşmesi, `FixedStepClock`, `SeededRng`, `EngineConfig`, `EngineError` | `scene`, `gfx`, `app`, `ash`, `winit`, `gpu_allocator` |
 | Sahne | `src/scene/` | `FreeCamera`, `SunState`, `AtmosphereParams`, `TerrainConfig`, `SceneState` | `gfx`, `app`, `ash`, `winit`, `gpu_allocator` |
-| Grafik | `src/gfx/` | `FrameUniforms`, `VramBudgetTracker`, `RenderTargetPlan`, `ShaderEntry` (Faz 1a'da tüm Vulkan/ash kodu buraya izole edilir) | `app` |
-| Uygulama | `src/app/` | Katmanları bağlama, açılış doğrulaması, ileride ana pencere ve kare döngüsü | Yok |
+| Grafik | `src/gfx/` | `FrameUniforms`, `AtmosphereUniforms`, `VramBudgetTracker`, `RenderTargetPlan`, `ShaderEntry` ve `vulkan/` (tüm `ash`/`gpu-allocator` arka ucu burada izole) | `app` |
+| Uygulama | `src/app/` | `input.rs` (serbest kamera + güneş kontrolü), `window_app.rs` (`winit 0.30` döngüsü), açılış doğrulaması | Yok |
 | Gölgelendirici | `shaders/` | `common/` ortak GLSL 460 başlıkları ve derlenecek `.vert`/`.frag`/`.comp` dosyaları (`build.rs` ile `OUT_DIR` altına derlenir) | — |
 | Sınır Testi | `tests/` | Otomatik katman sınırı ve mimari denetimleri | — |
 

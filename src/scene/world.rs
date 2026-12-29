@@ -10,6 +10,7 @@ pub struct SceneState {
     pub sun: SunState,
     pub atmosphere: AtmosphereParams,
     pub terrain: TerrainConfig,
+    pub show_reference_ground: bool,
     pub elapsed_sec: f64,
 }
 
@@ -23,6 +24,7 @@ impl SceneState {
                 seed: world_seed,
                 ..TerrainConfig::default()
             },
+            show_reference_ground: true,
             elapsed_sec: 0.0,
         }
     }

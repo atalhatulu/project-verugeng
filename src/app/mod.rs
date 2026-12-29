@@ -1,5 +1,8 @@
 //! Application orchestration layer wiring `core`, `scene`, and `gfx`.
 
+pub mod input;
+pub mod window_app;
+
 use crate::core::clock::FixedStepClock;
 use crate::core::config::EngineConfig;
 use crate::core::error::EngineError;
