@@ -180,6 +180,7 @@ impl VulkanRenderer {
             scene.terrain.clipmap_rings,
             scene.terrain.base_cell_size_m,
             scene.terrain.world_coverage_m(),
+            context.wireframe_supported,
         )?;
 
         let heights = terrain.generate_and_readback_heights(
@@ -278,6 +279,7 @@ impl VulkanRenderer {
             post.linear_sampler,
             clouds.weather_2d.view,
             clouds.repeat_sampler,
+            context.wireframe_supported,
         )?;
 
         let foliage = FoliageSystem::new(
@@ -305,6 +307,7 @@ impl VulkanRenderer {
             clouds.weather_2d.view,
             clouds.repeat_sampler,
             depth.view,
+            context.wireframe_supported,
         )?;
 
         let physics = PhysicsSystem::new(&context.device, &mut context.allocator, &mut budget)?;
@@ -337,7 +340,7 @@ impl VulkanRenderer {
             * 1e-6;
         let query_info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
-            .query_count(22);
+            .query_count(24);
         let query_pools = [
             unsafe { context.device.create_query_pool(&query_info, None) }
                 .map_err(|e| EngineError::Vulkan(format!("create_query_pool[0] failed: {e}")))?,
@@ -395,6 +398,14 @@ impl VulkanRenderer {
 
     pub fn gpu_timings(&self) -> GpuPassTimings {
         self.gpu_timings
+    }
+
+    pub fn foliage_lod_tris(&self) -> [u32; 3] {
+        self.foliage.lod_triangle_counts()
+    }
+
+    pub fn foliage_asset_tris(&self) -> [u32; 5] {
+        self.foliage.asset_triangle_counts()
     }
 
     pub fn validation_counts(&self) -> (u64, u64) {
@@ -462,7 +473,7 @@ impl VulkanRenderer {
             }
         };
 
-        let old_water_pipe =
+        let (old_water_pipe, old_water_wire) =
             match self
                 .water
                 .reload_pipeline(&self.context.device, &water_vert_spv, &water_frag_spv)
@@ -475,7 +486,7 @@ impl VulkanRenderer {
                 }
             };
 
-        let old_foliage_pipe = match self.foliage.reload_pipeline(
+        let (old_foliage_pipe, old_foliage_wire) = match self.foliage.reload_pipeline(
             &self.context.device,
             &foliage_vert_spv,
             &foliage_frag_spv,
@@ -492,10 +503,26 @@ impl VulkanRenderer {
         let old_terrain_pipe = self.terrain.swap_draw_pipeline(new_terrain_pipe);
         self.deferred_deletions
             .push_pipeline(retire_after, old_terrain_pipe);
+        if self.terrain.wireframe_pipeline.is_some()
+            && let Ok(new_terrain_wire) = self.terrain.create_wireframe_pipeline_from_spv(
+                &self.context.device,
+                &terrain_vert_spv,
+                &terrain_frag_spv,
+            )
+            && let Some(old_tw) = self.terrain.swap_wireframe_pipeline(new_terrain_wire)
+        {
+            self.deferred_deletions.push_pipeline(retire_after, old_tw);
+        }
         self.deferred_deletions
             .push_pipeline(retire_after, old_foliage_pipe);
+        if let Some(old_fw) = old_foliage_wire {
+            self.deferred_deletions.push_pipeline(retire_after, old_fw);
+        }
         self.deferred_deletions
             .push_pipeline(retire_after, old_water_pipe);
+        if let Some(old_ww) = old_water_wire {
+            self.deferred_deletions.push_pipeline(retire_after, old_ww);
+        }
         for old_pipe in old_sky_pipes {
             self.deferred_deletions
                 .push_pipeline(retire_after, old_pipe);
@@ -636,7 +663,7 @@ impl VulkanRenderer {
         let frame_idx = self.sync.current_frame;
         let query_pool = self.query_pools[frame_idx];
         if self.query_written[frame_idx] {
-            let mut ts = [0u64; 22];
+            let mut ts = [0u64; 24];
             let res = unsafe {
                 self.context.device.get_query_pool_results(
                     query_pool,
@@ -650,14 +677,15 @@ impl VulkanRenderer {
                     (ts[b].saturating_sub(ts[a]) as f64 * self.timestamp_period_ms) as f32
                 };
                 let sample = GpuPassTimings {
-                    sky_ms: dt(0, 1) + dt(12, 13),
+                    sky_ms: dt(0, 1) + dt(14, 15),
                     shadow_ms: dt(2, 3),
-                    terrain_ms: dt(4, 5) + dt(10, 11),
-                    clouds_ms: dt(6, 7) + dt(16, 17),
-                    foliage_ms: dt(8, 9) + dt(14, 15),
-                    water_ms: dt(18, 19),
-                    post_ms: dt(20, 21),
-                    total_gpu_ms: dt(0, 21),
+                    terrain_ms: dt(4, 5) + dt(12, 13),
+                    aof_ms: dt(6, 7),
+                    clouds_ms: dt(8, 9) + dt(18, 19),
+                    foliage_ms: dt(10, 11) + dt(16, 17),
+                    water_ms: dt(20, 21),
+                    post_ms: dt(22, 23),
+                    total_gpu_ms: dt(0, 23),
                 };
                 if self.gpu_timings.total_gpu_ms == 0.0 {
                     self.gpu_timings = sample;
@@ -667,6 +695,7 @@ impl VulkanRenderer {
                         sky_ms: blend(self.gpu_timings.sky_ms, sample.sky_ms),
                         shadow_ms: blend(self.gpu_timings.shadow_ms, sample.shadow_ms),
                         terrain_ms: blend(self.gpu_timings.terrain_ms, sample.terrain_ms),
+                        aof_ms: blend(self.gpu_timings.aof_ms, sample.aof_ms),
                         clouds_ms: blend(self.gpu_timings.clouds_ms, sample.clouds_ms),
                         foliage_ms: blend(self.gpu_timings.foliage_ms, sample.foliage_ms),
                         water_ms: blend(self.gpu_timings.water_ms, sample.water_ms),
@@ -741,7 +770,7 @@ impl VulkanRenderer {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| EngineError::Vulkan(format!("begin_command_buffer failed: {e}")))?;
-            device.cmd_reset_query_pool(cmd, query_pool, 0, 22);
+            device.cmd_reset_query_pool(cmd, query_pool, 0, 24);
         }
         let write_ts = |idx: u32| unsafe {
             device.cmd_write_timestamp2(
@@ -764,7 +793,7 @@ impl VulkanRenderer {
 
         // 2. 3-cascade texel-snapped shadow map (CSM).
         write_ts(2);
-        self.shadows.record_csm(
+        let updated_csm = self.shadows.record_csm(
             device,
             cmd,
             frame_idx,
@@ -806,6 +835,9 @@ impl VulkanRenderer {
             [scene.camera.position.x, scene.camera.position.z],
             scene.show_terrain && !scene.tree_lab_mode,
         );
+        write_ts(5);
+
+        write_ts(6);
         cmd_image_barrier(
             device,
             cmd,
@@ -821,19 +853,19 @@ impl VulkanRenderer {
             vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
         );
         self.post.record_gtao_and_froxels(device, cmd, frame_idx);
-        write_ts(5);
+        write_ts(7);
 
         // 4. Half-res clouds compute.
-        write_ts(6);
+        write_ts(8);
         let cloud_idx = if scene.tree_lab_mode {
             0
         } else {
             self.clouds.record_clouds(device, cmd, frame_idx)
         };
-        write_ts(7);
+        write_ts(9);
 
-        // 4b. GPU foliage scatter / tree_lab.
-        write_ts(8);
+        // 4b. GPU foliage scatter / tree_lab + foliage CSM shadow pass.
+        write_ts(10);
         if scene.tree_lab_mode {
             self.foliage.record_tree_lab(device, cmd);
         } else if scene.show_terrain && scene.show_foliage {
@@ -843,11 +875,13 @@ impl VulkanRenderer {
                 frame_idx,
                 [scene.camera.position.x, scene.camera.position.z],
             );
+            self.foliage
+                .record_shadows(device, cmd, frame_idx, &self.shadows.csm_map, updated_csm);
         }
-        write_ts(9);
+        write_ts(11);
 
         // 5. Forward PBR Terrain (read-only depth EQUAL, zero overdraw).
-        write_ts(10);
+        write_ts(12);
         cmd_image_barrier(
             device,
             cmd,
@@ -868,17 +902,18 @@ impl VulkanRenderer {
             &self.depth,
             [scene.camera.position.x, scene.camera.position.z],
             scene.show_terrain && !scene.tree_lab_mode,
+            scene.wireframe_mode,
         );
-        write_ts(11);
-
-        // 5a. Sky HDR (also draws flat y = 0 reference ground in tree_lab_mode).
-        write_ts(12);
-        self.sky
-            .record_hdr_sky(device, cmd, frame_idx, &self.hdr_color, &self.depth);
         write_ts(13);
 
-        // 5b. Procedural foliage & rocks (optional, toggle with V).
+        // 5a. Sky HDR (also draws flat y = 0 reference ground in tree_lab_mode).
         write_ts(14);
+        self.sky
+            .record_hdr_sky(device, cmd, frame_idx, &self.hdr_color, &self.depth);
+        write_ts(15);
+
+        // 5b. Procedural foliage & rocks (optional, toggle with V).
+        write_ts(16);
         if scene.tree_lab_mode || (scene.show_terrain && scene.show_foliage) {
             cmd_image_barrier(
                 device,
@@ -897,8 +932,14 @@ impl VulkanRenderer {
                 vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
                     | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
             );
-            self.foliage
-                .record_foliage(device, cmd, frame_idx, &self.hdr_color, &self.depth);
+            self.foliage.record_foliage(
+                device,
+                cmd,
+                frame_idx,
+                &self.hdr_color,
+                &self.depth,
+                scene.wireframe_mode,
+            );
             cmd_image_barrier(
                 device,
                 cmd,
@@ -916,18 +957,18 @@ impl VulkanRenderer {
                     | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
             );
         }
-        write_ts(15);
+        write_ts(17);
 
         // 5c. Clouds composite.
-        write_ts(16);
+        write_ts(18);
         if !scene.tree_lab_mode {
             self.clouds
                 .record_composite(device, cmd, cloud_idx, &self.hdr_color, &self.depth);
         }
-        write_ts(17);
+        write_ts(19);
 
         // 5d. Water.
-        write_ts(18);
+        write_ts(20);
         if !scene.tree_lab_mode {
             self.water.record_water(
                 device,
@@ -936,12 +977,13 @@ impl VulkanRenderer {
                 &self.hdr_color,
                 &self.depth,
                 scene.terrain.water_level_m,
+                scene.wireframe_mode,
             );
         }
-        write_ts(19);
+        write_ts(21);
 
         // 6. TAA -> Auto-Exposure -> 5-mip Bloom.
-        write_ts(20);
+        write_ts(22);
         cmd_image_barrier(
             device,
             cmd,
@@ -987,7 +1029,7 @@ impl VulkanRenderer {
             self.hud
                 .record(device, cmd, frame_idx, sc_view, extent, hud_metrics)?;
         }
-        write_ts(21);
+        write_ts(23);
         self.query_written[frame_idx] = true;
 
         // 9. Optional screenshot copy + present transition.

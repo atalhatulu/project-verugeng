@@ -28,7 +28,8 @@ void main() {
         if (lum > 1e-5) {
             float norm = clamp((log2(lum) - MIN_LOG_LUM) * INV_LOG_LUM_RANGE, 0.0, 1.0);
             uint bin = min(uint(norm * 63.0), 63u);
-            atomicAdd(s_bins[bin], 1u);
+            uint w = (px.y > (size.y * 4) / 10) ? 3u : 1u;
+            atomicAdd(s_bins[bin], w);
         }
     }
     barrier();

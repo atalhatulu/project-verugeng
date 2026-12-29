@@ -36,6 +36,7 @@ pub struct WaterSystem {
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    wireframe_pipeline: Option<vk::Pipeline>,
     sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     hdr_format: vk::Format,
     depth_format: vk::Format,
@@ -68,6 +69,7 @@ impl WaterSystem {
         post_sampler: vk::Sampler,
         weather_view: vk::ImageView,
         weather_sampler: vk::Sampler,
+        wireframe_supported: bool,
     ) -> Result<Self, EngineError> {
         let scene_color_copy = create_scene_copy(device, allocator, budget, extent, hdr_format)?;
 
@@ -139,11 +141,7 @@ impl WaterSystem {
             b_desc(8, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
             b_desc(9, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
             b_desc(10, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
-            b_desc(
-                11,
-                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                vk::ShaderStageFlags::VERTEX,
-            ),
+            b_desc(11, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vf),
         ];
         let set_layout = unsafe {
             device.create_descriptor_set_layout(
@@ -176,7 +174,21 @@ impl WaterSystem {
             WATER_FRAG_SPV,
             hdr_format,
             depth_format,
+            vk::PolygonMode::FILL,
         )?;
+        let wireframe_pipeline = if wireframe_supported {
+            Some(create_water_pipeline(
+                device,
+                pipeline_layout,
+                WATER_VERT_SPV,
+                WATER_FRAG_SPV,
+                hdr_format,
+                depth_format,
+                vk::PolygonMode::LINE,
+            )?)
+        } else {
+            None
+        };
 
         let alloc_layouts = [set_layout; FRAMES_IN_FLIGHT];
         let sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT] = unsafe {
@@ -200,6 +212,7 @@ impl WaterSystem {
             set_layout,
             pipeline_layout,
             pipeline,
+            wireframe_pipeline,
             sets,
             hdr_format,
             depth_format,
@@ -342,6 +355,7 @@ impl WaterSystem {
         hdr_image: &GpuImage,
         depth_image: &GpuImage,
         water_level_m: f32,
+        wireframe: bool,
     ) {
         // Copy pre-water HDR scene color for refraction & SSR.
         cmd_image_barrier(
@@ -451,7 +465,7 @@ impl WaterSystem {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: hdr_image.extent,
         }];
-        let cell_size = self.world_size_m / WATER_GRID_CELLS as f32;
+        let cell_size = (self.world_size_m * 4.5) / WATER_GRID_CELLS as f32;
         let push = WaterPush {
             water_origin_xz: [0.0, 0.0],
             cell_size,
@@ -462,7 +476,12 @@ impl WaterSystem {
             device.cmd_begin_rendering(cmd, &rendering);
             device.cmd_set_viewport(cmd, 0, &viewport);
             device.cmd_set_scissor(cmd, 0, &scissor);
-            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            let pipeline = if wireframe {
+                self.wireframe_pipeline.unwrap_or(self.pipeline)
+            } else {
+                self.pipeline
+            };
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
             device.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -490,7 +509,7 @@ impl WaterSystem {
         device: &ash::Device,
         vert_spv: &[u8],
         frag_spv: &[u8],
-    ) -> Result<vk::Pipeline, EngineError> {
+    ) -> Result<(vk::Pipeline, Option<vk::Pipeline>), EngineError> {
         let new_pipe = create_water_pipeline(
             device,
             self.pipeline_layout,
@@ -498,8 +517,23 @@ impl WaterSystem {
             frag_spv,
             self.hdr_format,
             self.depth_format,
+            vk::PolygonMode::FILL,
         )?;
-        Ok(std::mem::replace(&mut self.pipeline, new_pipe))
+        let old_wf = if self.wireframe_pipeline.is_some() {
+            let new_wf = create_water_pipeline(
+                device,
+                self.pipeline_layout,
+                vert_spv,
+                frag_spv,
+                self.hdr_format,
+                self.depth_format,
+                vk::PolygonMode::LINE,
+            )?;
+            self.wireframe_pipeline.replace(new_wf)
+        } else {
+            None
+        };
+        Ok((std::mem::replace(&mut self.pipeline, new_pipe), old_wf))
     }
 
     pub fn destroy(
@@ -509,6 +543,9 @@ impl WaterSystem {
         budget: &mut VramBudgetTracker,
     ) {
         unsafe {
+            if let Some(wf) = self.wireframe_pipeline.take() {
+                device.destroy_pipeline(wf, None);
+            }
             device.destroy_pipeline(self.pipeline, None);
             device.destroy_pipeline_layout(self.pipeline_layout, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
@@ -570,6 +607,7 @@ fn create_water_pipeline(
     frag_spv: &[u8],
     color_format: vk::Format,
     depth_format: vk::Format,
+    polygon_mode: vk::PolygonMode,
 ) -> Result<vk::Pipeline, EngineError> {
     let vert = create_shader_module(device, vert_spv)?;
     let frag = create_shader_module(device, frag_spv)?;
@@ -603,7 +641,7 @@ fn create_water_pipeline(
         .viewport_count(1)
         .scissor_count(1);
     let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
-        .polygon_mode(vk::PolygonMode::FILL)
+        .polygon_mode(polygon_mode)
         .cull_mode(vk::CullModeFlags::NONE)
         .line_width(1.0);
     let multisampling = vk::PipelineMultisampleStateCreateInfo::default()

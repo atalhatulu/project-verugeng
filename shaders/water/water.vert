@@ -40,9 +40,11 @@ vec3 gerstner_wave(vec2 dir, float steepness, float wavelength, vec2 p, float t,
 void main() {
     vec2 world_xz = pc.water_origin_xz + i_grid_pos * pc.cell_size;
     float world_size = u_terrain.world_size_and_elevation.x;
-    vec2 uv = clamp(world_xz / world_size + 0.5, 0.0, 1.0);
+    vec2 raw_uv = world_xz / world_size + 0.5;
+    vec2 uv = clamp(raw_uv, 0.0, 1.0);
     float bed_h = texture(u_heightmap, uv).r;
-    float depth_hint = max(pc.water_level_m - bed_h, 0.0);
+    bool outside = raw_uv.x < 0.01 || raw_uv.x > 0.99 || raw_uv.y < 0.01 || raw_uv.y > 0.99;
+    float depth_hint = outside ? 42.0 : max(pc.water_level_m - bed_h, 0.0);
     float shore_damp = smoothstep(0.0, 5.0, depth_hint);
 
     float t = u_frame.resolution_and_time.z;
@@ -50,10 +52,10 @@ void main() {
     vec3 binormal = vec3(0.0, 0.0, 1.0);
     vec3 disp = vec3(0.0);
 
-    disp += gerstner_wave(vec2(1.0, 0.31), 0.024 * shore_damp, 41.0, world_xz, t, tangent, binormal);
-    disp += gerstner_wave(vec2(0.41, 0.91), 0.018 * shore_damp, 23.0, world_xz, t, tangent, binormal);
-    disp += gerstner_wave(vec2(-0.78, 0.62), 0.013 * shore_damp, 13.5, world_xz, t, tangent, binormal);
-    disp += gerstner_wave(vec2(-0.22, -0.97), 0.009 * shore_damp, 7.3, world_xz, t, tangent, binormal);
+    disp += gerstner_wave(vec2(1.0, 0.31), 0.010 * shore_damp, 16.0, world_xz, t, tangent, binormal);
+    disp += gerstner_wave(vec2(0.41, 0.91), 0.008 * shore_damp, 9.5, world_xz, t, tangent, binormal);
+    disp += gerstner_wave(vec2(-0.78, 0.62), 0.006 * shore_damp, 5.2, world_xz, t, tangent, binormal);
+    disp += gerstner_wave(vec2(-0.22, -0.97), 0.004 * shore_damp, 2.9, world_xz, t, tangent, binormal);
 
     vec3 world_pos = vec3(world_xz.x, pc.water_level_m, world_xz.y) + disp;
     v_world_pos = world_pos;

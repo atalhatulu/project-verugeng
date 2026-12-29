@@ -51,13 +51,13 @@ void main() {
     float angle_base = hash12(vec2(coord)) * PI;
     float ao = 0.0;
 
-    // 2 slices x 4 steps ground-truth style horizon occlusion.
+    // 2 slices x 3 steps ground-truth style horizon occlusion.
     for (int s = 0; s < 2; s++) {
         float phi = angle_base + float(s) * (0.5 * PI);
         vec2 dir = vec2(cos(phi), sin(phi));
         float max_occ = 0.0;
-        for (int step = 1; step <= 4; step++) {
-            float frac = float(step) / 4.0;
+        for (int step = 1; step <= 3; step++) {
+            float frac = (float(step) - 0.5 + hash12(vec2(coord) + float(s) * 19.7) * 0.45) / 3.0;
             vec2 offset_uv = dir * (frac * radius * 0.014);
             vec2 suv = clamp(uv + offset_uv, vec2(0.0), vec2(1.0));
             float sd = texture(u_depth, suv).r;

@@ -53,7 +53,7 @@ impl FrameUniforms {
         let fwd = DVec3::new(fwd_f.x as f64, fwd_f.y as f64, fwd_f.z as f64);
         let view_d = DMat4::look_at_rh(eye, eye + fwd, DVec3::Y);
         let mut proj_d = DMat4::perspective_infinite_reverse_rh(
-            scene.camera.fov_y_rad as f64,
+            scene.camera.effective_fov_y_rad() as f64,
             aspect,
             scene.camera.near_m as f64,
         );
@@ -114,7 +114,7 @@ impl FrameUniforms {
         let fwd = DVec3::new(fwd_f.x as f64, fwd_f.y as f64, fwd_f.z as f64);
         let view_d = DMat4::look_at_rh(eye, eye + fwd, DVec3::Y);
         let mut proj_d = DMat4::perspective_infinite_reverse_rh(
-            scene.camera.fov_y_rad as f64,
+            scene.camera.effective_fov_y_rad() as f64,
             aspect,
             scene.camera.near_m as f64,
         );

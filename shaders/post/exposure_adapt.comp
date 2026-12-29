@@ -40,7 +40,7 @@ void main() {
         }
         float avg_log = (total > 0u) ? (sum_w / float(total)) : 0.0;
         float avg_lum = clamp(exp2(avg_log), 0.04, 16.0);
-        float target_exp = clamp(0.18 / avg_lum, 0.25, 4.0);
+        float target_exp = clamp(0.23 / avg_lum, 0.25, 4.0);
         float dt = max(u_frame.jitter_and_dt.z, 0.001);
         float adapt = 1.0 - exp(-dt * 1.6);
         u_exp.avg_luma = avg_lum;

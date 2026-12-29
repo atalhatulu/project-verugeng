@@ -61,9 +61,9 @@ vec3 agx_tonemap(vec3 hdr) {
     color = agx_default_contrast_approx(color);
 
     // Subtle punchy look (slope/power/saturation).
+    color = pow(max(color, vec3(0.0)), vec3(1.32));
     float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
-    color = pow(max(color, vec3(0.0)), vec3(1.18));
-    color = max(mix(vec3(luma), color, 1.12), vec3(0.0));
+    color = max(mix(vec3(luma), color, 1.28), vec3(0.0));
 
     color = agx_outset(color);
     return clamp(color, 0.0, 1.0);

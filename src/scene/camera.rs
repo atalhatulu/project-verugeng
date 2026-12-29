@@ -41,6 +41,7 @@ pub struct MovementInput {
     pub jump_just_pressed: bool,
     pub crouch_held: bool,
     pub sprint_held: bool,
+    pub zoom_held: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +50,7 @@ pub struct FreeCamera {
     pub yaw_rad: f32,
     pub pitch_rad: f32,
     pub fov_y_rad: f32,
+    pub zoom_factor: f32,
     pub near_m: f32,
     pub move_speed_mps: f32,
     pub mode: MovementMode,
@@ -65,6 +67,7 @@ impl Default for FreeCamera {
             yaw_rad: 0.0,
             pitch_rad: 6.0_f32.to_radians(),
             fov_y_rad: 60.0_f32.to_radians(),
+            zoom_factor: 0.0,
             near_m: 0.25,
             move_speed_mps: FLY_SPEED_MPS,
             mode: MovementMode::Flying,
@@ -124,8 +127,15 @@ impl FreeCamera {
         }
     }
 
+    pub fn effective_fov_y_rad(&self) -> f32 {
+        self.fov_y_rad * (1.0 - 0.65 * self.zoom_factor.clamp(0.0, 1.0))
+    }
+
     pub fn step_movement(&mut self, input: MovementInput, ground_y: f32, dt_sec: f32) {
         let dt = dt_sec.max(0.0);
+        let target_zoom = if input.zoom_held { 1.0 } else { 0.0 };
+        let z_blend = 1.0 - (-12.0 * dt).exp();
+        self.zoom_factor += (target_zoom - self.zoom_factor) * z_blend;
         match self.mode {
             MovementMode::Flying => {
                 self.is_crouching = false;
@@ -197,7 +207,11 @@ impl FreeCamera {
 
     /// Infinite reversed-Z projection (`near -> 1.0`, `far -> 0.0`).
     pub fn projection_matrix(&self, aspect_ratio: f32) -> Mat4 {
-        Mat4::perspective_infinite_reverse_rh(self.fov_y_rad, aspect_ratio.max(0.01), self.near_m)
+        Mat4::perspective_infinite_reverse_rh(
+            self.effective_fov_y_rad(),
+            aspect_ratio.max(0.01),
+            self.near_m,
+        )
     }
 
     pub fn view_projection(&self, aspect_ratio: f32) -> Mat4 {
@@ -345,5 +359,42 @@ mod tests {
             0.2,
         );
         assert!(y1 - cam.position.y > y1 - y0);
+    }
+
+    #[test]
+    fn zoom_narrows_effective_fov_smoothly() {
+        let mut cam = FreeCamera::default();
+        let base_fov = cam.effective_fov_y_rad();
+        assert!((base_fov - cam.fov_y_rad).abs() < 1e-6);
+
+        cam.step_movement(
+            MovementInput {
+                zoom_held: true,
+                ..Default::default()
+            },
+            0.0,
+            0.05,
+        );
+        let mid_fov = cam.effective_fov_y_rad();
+        assert!(mid_fov < base_fov);
+        assert!(mid_fov > base_fov * 0.35);
+
+        for _ in 0..30 {
+            cam.step_movement(
+                MovementInput {
+                    zoom_held: true,
+                    ..Default::default()
+                },
+                0.0,
+                0.05,
+            );
+        }
+        let zoomed_fov = cam.effective_fov_y_rad();
+        assert!((zoomed_fov - base_fov * 0.35).abs() < 1e-3);
+
+        for _ in 0..30 {
+            cam.step_movement(MovementInput::default(), 0.0, 0.05);
+        }
+        assert!((cam.effective_fov_y_rad() - base_fov).abs() < 1e-3);
     }
 }

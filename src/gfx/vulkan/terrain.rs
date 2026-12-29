@@ -84,6 +84,7 @@ pub struct TerrainSystem {
     draw_set_layout: vk::DescriptorSetLayout,
     draw_pipeline_layout: vk::PipelineLayout,
     pub draw_pipeline: vk::Pipeline,
+    pub wireframe_pipeline: Option<vk::Pipeline>,
     draw_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     hdr_format: vk::Format,
     depth_format: vk::Format,
@@ -108,6 +109,7 @@ impl TerrainSystem {
         ring_count: u32,
         base_cell_size_m: f32,
         world_size_m: f32,
+        wireframe_supported: bool,
     ) -> Result<Self, EngineError> {
         let hm_extent = vk::Extent2D {
             width: HEIGHTMAP_RES,
@@ -395,7 +397,21 @@ impl TerrainSystem {
             CLIPMAP_FRAG_SPV,
             hdr_format,
             depth_format,
+            vk::PolygonMode::FILL,
         )?;
+        let wireframe_pipeline = if wireframe_supported {
+            Some(create_clipmap_pipeline(
+                device,
+                draw_pipeline_layout,
+                CLIPMAP_VERT_SPV,
+                CLIPMAP_FRAG_SPV,
+                hdr_format,
+                depth_format,
+                vk::PolygonMode::LINE,
+            )?)
+        } else {
+            None
+        };
         let depth_prepass_pipeline = create_depth_prepass_pipeline(
             device,
             draw_pipeline_layout,
@@ -442,6 +458,7 @@ impl TerrainSystem {
             draw_set_layout,
             draw_pipeline_layout,
             draw_pipeline,
+            wireframe_pipeline,
             depth_prepass_pipeline,
             draw_sets,
             hdr_format,
@@ -1183,6 +1200,7 @@ impl TerrainSystem {
         depth_image: &GpuImage,
         camera_xz: [f32; 2],
         draw_enabled: bool,
+        wireframe: bool,
     ) {
         let color_att = [vk::RenderingAttachmentInfo::default()
             .image_view(hdr_image.view)
@@ -1227,7 +1245,12 @@ impl TerrainSystem {
             device.cmd_set_scissor(cmd, 0, &scissor);
 
             if draw_enabled {
-                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.draw_pipeline);
+                let pipeline = if wireframe {
+                    self.wireframe_pipeline.unwrap_or(self.draw_pipeline)
+                } else {
+                    self.draw_pipeline
+                };
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
                 device.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -1301,11 +1324,33 @@ impl TerrainSystem {
             frag_spv,
             self.hdr_format,
             self.depth_format,
+            vk::PolygonMode::FILL,
         )
     }
 
     pub fn swap_draw_pipeline(&mut self, new_pipeline: vk::Pipeline) -> vk::Pipeline {
         std::mem::replace(&mut self.draw_pipeline, new_pipeline)
+    }
+
+    pub fn create_wireframe_pipeline_from_spv(
+        &self,
+        device: &ash::Device,
+        vert_spv: &[u8],
+        frag_spv: &[u8],
+    ) -> Result<vk::Pipeline, EngineError> {
+        create_clipmap_pipeline(
+            device,
+            self.draw_pipeline_layout,
+            vert_spv,
+            frag_spv,
+            self.hdr_format,
+            self.depth_format,
+            vk::PolygonMode::LINE,
+        )
+    }
+
+    pub fn swap_wireframe_pipeline(&mut self, new_pipeline: vk::Pipeline) -> Option<vk::Pipeline> {
+        self.wireframe_pipeline.replace(new_pipeline)
     }
 
     pub fn destroy(
@@ -1316,6 +1361,9 @@ impl TerrainSystem {
     ) {
         unsafe {
             device.destroy_pipeline(self.depth_prepass_pipeline, None);
+            if let Some(wf) = self.wireframe_pipeline.take() {
+                device.destroy_pipeline(wf, None);
+            }
             device.destroy_pipeline(self.draw_pipeline, None);
             device.destroy_pipeline_layout(self.draw_pipeline_layout, None);
             device.destroy_descriptor_set_layout(self.draw_set_layout, None);
@@ -1466,6 +1514,7 @@ fn create_clipmap_pipeline(
     frag_spv: &[u8],
     color_format: vk::Format,
     depth_format: vk::Format,
+    polygon_mode: vk::PolygonMode,
 ) -> Result<vk::Pipeline, EngineError> {
     let vert_module = create_shader_module(device, vert_spv)?;
     let frag_module = create_shader_module(device, frag_spv)?;
@@ -1500,17 +1549,25 @@ fn create_clipmap_pipeline(
     let viewport_state = vk::PipelineViewportStateCreateInfo::default()
         .viewport_count(1)
         .scissor_count(1);
+    let is_wire = polygon_mode == vk::PolygonMode::LINE;
     let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
-        .polygon_mode(vk::PolygonMode::FILL)
+        .polygon_mode(polygon_mode)
         .cull_mode(vk::CullModeFlags::BACK)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-        .line_width(1.0);
+        .line_width(1.0)
+        .depth_bias_enable(is_wire)
+        .depth_bias_constant_factor(if is_wire { 2.0 } else { 0.0 })
+        .depth_bias_slope_factor(if is_wire { 1.0 } else { 0.0 });
     let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(false)
-        .depth_compare_op(vk::CompareOp::EQUAL);
+        .depth_compare_op(if is_wire {
+            vk::CompareOp::GREATER_OR_EQUAL
+        } else {
+            vk::CompareOp::EQUAL
+        });
     let blend_att = [vk::PipelineColorBlendAttachmentState::default()
         .blend_enable(false)
         .color_write_mask(vk::ColorComponentFlags::RGBA)];

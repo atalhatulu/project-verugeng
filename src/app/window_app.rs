@@ -150,10 +150,11 @@ impl VerugengApp {
             let (used_mib, budget_mib) = renderer.vram_summary_mib();
             let t = renderer.gpu_timings();
             log::info!(
-                "GPU pass timings (ms): sky={:.2} shadow={:.2} terrain={:.2} clouds={:.2} water={:.2} foliage={:.2} post={:.2} total={:.2}",
+                "GPU pass timings (ms): sky={:.2} shadow={:.2} terrain={:.2} aof={:.2} clouds={:.2} water={:.2} foliage={:.2} post={:.2} total={:.2}",
                 t.sky_ms,
                 t.shadow_ms,
                 t.terrain_ms,
+                t.aof_ms,
                 t.clouds_ms,
                 t.water_ms,
                 t.foliage_ms,
@@ -345,16 +346,29 @@ impl ApplicationHandler for VerugengApp {
 
                     let (vram_used_mib, vram_budget_mib) = renderer.vram_summary_mib();
                     let status = renderer.shader_status.clone();
+                    let asset_tris = renderer.foliage_asset_tris();
+                    let tri_strs = [
+                        format!("{} TRIS", asset_tris[0]),
+                        format!("{} TRIS", asset_tris[1]),
+                        format!("{} TRIS", asset_tris[2]),
+                        format!("{} TRIS", asset_tris[3]),
+                        format!("{} TRIS", asset_tris[4]),
+                    ];
                     let mut labels: Vec<HudLabel<'_>> = Vec::new();
                     if self.scene.tree_lab_mode
                         && let Some(sz) = size
                     {
                         let vp =
                             FrameUniforms::unjittered_view_proj(&self.scene, sz.width, sz.height);
-                        for (world_pos, text) in [
-                            ([-8.0_f32, 11.4, 0.0], "LOD 0"),
-                            ([0.0_f32, 11.4, 0.0], "LOD 1"),
-                            ([8.0_f32, 11.4, 0.0], "LOD 2"),
+                        for (world_pos, text, tri_idx) in [
+                            ([-8.0_f32, 11.4, 0.0], "LOD 0", 0usize),
+                            ([0.0_f32, 11.4, 0.0], "LOD 1", 1usize),
+                            ([8.0_f32, 11.4, 0.0], "LOD 2", 2usize),
+                            ([-6.5_f32, 2.4, 9.5], "ROCK A", 3usize),
+                            ([-2.8_f32, 2.4, 9.5], "ROCK B", 3usize),
+                            ([0.8_f32, 2.4, 9.5], "JUNIPER", 4usize),
+                            ([4.2_f32, 2.4, 9.5], "HEATHER", 4usize),
+                            ([7.6_f32, 2.4, 9.5], "BIRCH", 4usize),
                         ] {
                             let clip =
                                 vp * glam::Vec4::new(world_pos[0], world_pos[1], world_pos[2], 1.0);
@@ -368,6 +382,11 @@ impl ApplicationHandler for VerugengApp {
                                     && sy <= sz.height as f32
                                 {
                                     labels.push(HudLabel { x: sx, y: sy, text });
+                                    labels.push(HudLabel {
+                                        x: sx,
+                                        y: sy + 28.0,
+                                        text: &tri_strs[tri_idx],
+                                    });
                                 }
                             }
                         }
@@ -385,6 +404,7 @@ impl ApplicationHandler for VerugengApp {
                         vram_used_mib,
                         vram_budget_mib,
                         shader_status: &status,
+                        wireframe: self.scene.wireframe_mode,
                         gpu_timings: renderer.gpu_timings(),
                         labels: &labels,
                     };

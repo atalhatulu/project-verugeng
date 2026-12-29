@@ -101,7 +101,11 @@ void main() {
         return;
     }
 
-    vec3 color = sample_sky(rd);
+    vec3 sky_rd = (rd.y < 0.0) ? normalize(vec3(rd.x, 0.003, rd.z)) : rd;
+    vec3 color = sample_sky(sky_rd);
+    if (rd.y < 0.0) {
+        color *= mix(0.68, 1.0, exp(rd.y * 24.0));
+    }
 
     // Subtle deep-blue night sky gradient, Milky Way band, stars, and Moon disk.
     float night = smoothstep(0.04, -0.14, sun_dir.y);

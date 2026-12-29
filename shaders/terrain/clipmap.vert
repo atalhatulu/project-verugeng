@@ -52,8 +52,12 @@ void main() {
 
     float eff_cell = mix(pc.cell_size, pc.cell_size * 2.0, morph);
     float world_size = u_terrain.world_size_and_elevation.x;
-    vec2 uv = clamp(world_xz / world_size + 0.5, 0.0, 1.0);
+    vec2 raw_uv = world_xz / world_size + 0.5;
+    vec2 uv = clamp(raw_uv, 0.0, 1.0);
+    float outside = max(max(-raw_uv.x, raw_uv.x - 1.0), max(-raw_uv.y, raw_uv.y - 1.0));
     float height_m = sample_filtered_height(uv, eff_cell, world_size);
+    float ocean_floor = max(u_terrain.detail_params.w - 42.0, 5.0);
+    height_m = mix(height_m, ocean_floor, smoothstep(0.0, 0.02, outside));
 
     vec3 world_pos = vec3(world_xz.x, height_m, world_xz.y);
     v_world_pos = world_pos;

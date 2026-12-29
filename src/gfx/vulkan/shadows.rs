@@ -223,7 +223,7 @@ impl ShadowSystem {
         draw_enabled: bool,
         frame_counter: u64,
         sun_dir: [f32; 3],
-    ) {
+    ) -> [bool; CSM_CASCADE_COUNT] {
         let dot_sun = self.last_sun_dir[0] * sun_dir[0]
             + self.last_sun_dir[1] * sun_dir[1]
             + self.last_sun_dir[2] * sun_dir[2];
@@ -397,6 +397,8 @@ impl ShadowSystem {
                 vk::AccessFlags2::SHADER_SAMPLED_READ,
             );
         }
+
+        update
     }
 
     pub fn destroy(

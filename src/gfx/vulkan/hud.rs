@@ -14,7 +14,7 @@ use crate::gfx::vulkan::sync::{FRAMES_IN_FLIGHT, cmd_image_barrier};
 const HUD_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/hud/hud.vert.spv"));
 const HUD_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/hud/hud.frag.spv"));
 
-const MAX_HUD_VERTS: usize = 6 * 640;
+const MAX_HUD_VERTS: usize = 6 * 768;
 const ATLAS_COLS: u32 = 16;
 const ATLAS_ROWS: u32 = 5;
 const CELL_W: u32 = 6;
@@ -41,6 +41,7 @@ pub struct GpuPassTimings {
     pub sky_ms: f32,
     pub shadow_ms: f32,
     pub terrain_ms: f32,
+    pub aof_ms: f32,
     pub clouds_ms: f32,
     pub water_ms: f32,
     pub foliage_ms: f32,
@@ -69,6 +70,7 @@ pub struct HudMetrics<'a> {
     pub vram_used_mib: f64,
     pub vram_budget_mib: u64,
     pub shader_status: &'a str,
+    pub wireframe: bool,
     pub gpu_timings: GpuPassTimings,
     pub labels: &'a [HudLabel<'a>],
 }
@@ -275,16 +277,21 @@ impl HudSystem {
                 "VRAM {:.1} / {} MIB",
                 metrics.vram_used_mib, metrics.vram_budget_mib
             ),
-            format!("SHDR {}  [F3 HUD  F5 RLD]", metrics.shader_status),
             format!(
-                "GPU  TER {:.2} CLD {:.2} WTR {:.2} TRE {:.2}",
-                metrics.gpu_timings.terrain_ms,
-                metrics.gpu_timings.clouds_ms,
-                metrics.gpu_timings.water_ms,
-                metrics.gpu_timings.foliage_ms,
+                "SHDR {}  [F2 {}  F3 HUD  F5 RLD]",
+                metrics.shader_status,
+                if metrics.wireframe { "WIRE:ON" } else { "WIRE" }
             ),
             format!(
-                "     SKY {:.2} SHD {:.2} PST {:.2} TOT {:.2}",
+                "GPU  TER {:.2} AOF {:.2} CLD {:.2} WTR {:.2}",
+                metrics.gpu_timings.terrain_ms,
+                metrics.gpu_timings.aof_ms,
+                metrics.gpu_timings.clouds_ms,
+                metrics.gpu_timings.water_ms,
+            ),
+            format!(
+                "     TRE {:.2} SKY {:.2} SHD {:.2} PST {:.2} TOT {:.2}",
+                metrics.gpu_timings.foliage_ms,
                 metrics.gpu_timings.sky_ms,
                 metrics.gpu_timings.shadow_ms,
                 metrics.gpu_timings.post_ms,
@@ -814,6 +821,9 @@ fn glyph_5x7(code: u8) -> [u8; 7] {
         ],
         b'I' => [
             0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        b'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
         ],
         b'K' => [
             0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,

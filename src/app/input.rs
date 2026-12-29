@@ -54,6 +54,9 @@ impl InputState {
                         KeyCode::Tab => {
                             return KeyAction::ToggleCursorLock;
                         }
+                        KeyCode::F2 => {
+                            scene.wireframe_mode = !scene.wireframe_mode;
+                        }
                         KeyCode::F3 => {
                             scene.show_hud = !scene.show_hud;
                             return KeyAction::ToggleHud;
@@ -123,9 +126,10 @@ impl InputState {
         let (dx, dy) = self.mouse_delta;
         self.mouse_delta = (0.0, 0.0);
         if dx != 0.0 || dy != 0.0 {
+            let zoom_sens = 1.0 - 0.65 * scene.camera.zoom_factor.clamp(0.0, 1.0);
             scene.camera.rotate(
-                dx * MOUSE_SENSITIVITY_RAD_PER_PX,
-                -dy * MOUSE_SENSITIVITY_RAD_PER_PX,
+                dx * MOUSE_SENSITIVITY_RAD_PER_PX * zoom_sens,
+                -dy * MOUSE_SENSITIVITY_RAD_PER_PX * zoom_sens,
             );
         }
 
@@ -151,6 +155,7 @@ impl InputState {
             self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
         let sprint_held =
             self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
+        let zoom_held = self.keys.contains(&KeyCode::KeyZ);
 
         let ground_y = scene
             .terrain_heights
@@ -164,6 +169,7 @@ impl InputState {
                 jump_just_pressed,
                 crouch_held,
                 sprint_held,
+                zoom_held,
             },
             ground_y,
             dt_sec,

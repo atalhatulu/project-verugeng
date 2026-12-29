@@ -53,6 +53,7 @@ pub struct VulkanContext {
     pub has_memory_budget: bool,
     pub hdr_format: vk::Format,
     pub device_name: String,
+    pub wireframe_supported: bool,
     pub validation_enabled: bool,
     pub validation: ValidationCounters,
     allocator_dropped: bool,
@@ -162,7 +163,10 @@ impl VulkanContext {
             .dynamic_rendering(true)
             .synchronization2(true)
             .shader_demote_to_helper_invocation(true);
-        let features = vk::PhysicalDeviceFeatures::default();
+        let supported_features = unsafe { instance.get_physical_device_features(physical_device) };
+        let wireframe_supported = supported_features.fill_mode_non_solid == vk::TRUE;
+        let features =
+            vk::PhysicalDeviceFeatures::default().fill_mode_non_solid(wireframe_supported);
 
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_info)
@@ -205,6 +209,7 @@ impl VulkanContext {
             has_memory_budget,
             hdr_format,
             device_name,
+            wireframe_supported,
             validation_enabled: validation_available,
             validation,
             allocator_dropped: false,

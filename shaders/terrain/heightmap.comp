@@ -136,5 +136,12 @@ void main() {
     h_norm += detail * 0.052 * (0.45 + 0.55 * valley_bowl);
 
     float height_m = max(h_norm, 0.0) * u_terrain.world_size_and_elevation.y * 0.72;
+    float water_level = u_terrain.detail_params.w;
+    vec2 edge_d = uv - 0.5;
+    float coast_warp = (alpine_fbm(uv * 5.2 + vec2(seed * 0.11, 2.3), 3) - 0.5) * 0.085;
+    float edge_r = length(edge_d) + coast_warp;
+    float island_mask = 1.0 - smoothstep(0.34, 0.465, edge_r);
+    float ocean_floor = max(water_level - 42.0, 5.0);
+    height_m = mix(ocean_floor, height_m, island_mask);
     imageStore(o_heightmap, coord, vec4(height_m, 0.0, 0.0, 0.0));
 }
