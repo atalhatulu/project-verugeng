@@ -41,6 +41,44 @@ impl DebugViewMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloudCoverPreset {
+    Clear,
+    Partly,
+    #[default]
+    Cloudy,
+    Overcast,
+}
+
+impl CloudCoverPreset {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Clear => Self::Partly,
+            Self::Partly => Self::Cloudy,
+            Self::Cloudy => Self::Overcast,
+            Self::Overcast => Self::Clear,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clear => "CLEAR",
+            Self::Partly => "PARTLY",
+            Self::Cloudy => "CLOUDY",
+            Self::Overcast => "OVERCAST",
+        }
+    }
+
+    pub fn coverage_boost(self) -> f32 {
+        match self {
+            Self::Clear => -0.14,
+            Self::Partly => 0.0,
+            Self::Cloudy => 0.22,
+            Self::Overcast => 0.44,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SceneState {
     pub camera: FreeCamera,
@@ -60,6 +98,7 @@ pub struct SceneState {
     pub wireframe_mode: bool,
     pub wind_storm_mode: bool,
     pub debug_view: DebugViewMode,
+    pub cloud_preset: CloudCoverPreset,
     pub time_of_day_hours: f64,
     pub time_speed_index: usize,
     pub orbit_auto_enabled: bool,
@@ -91,6 +130,7 @@ impl SceneState {
             wireframe_mode: false,
             wind_storm_mode: false,
             debug_view: DebugViewMode::Off,
+            cloud_preset: CloudCoverPreset::Cloudy,
             time_of_day_hours: INITIAL_TIME_OF_DAY_HOURS,
             time_speed_index: 0,
             orbit_auto_enabled: true,

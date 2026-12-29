@@ -582,6 +582,7 @@ enum MenuAction {
     ToggleFoliage,
     ToggleWireframe,
     ToggleWindStorm,
+    CycleClouds,
     CycleDebugView,
     CycleTimeSpeed,
     SetTime(f64),
@@ -748,6 +749,14 @@ fn build_menu_items(
     push_btn(
         &mut items,
         &mut y,
+        "CLOUDS",
+        scene.cloud_preset.label().to_string(),
+        scene.cloud_preset != crate::scene::world::CloudCoverPreset::Clear,
+        MenuAction::CycleClouds,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
         "DEBUG VIEW",
         scene.debug_view.label().to_string(),
         scene.debug_view != crate::scene::world::DebugViewMode::Off,
@@ -839,6 +848,9 @@ fn apply_menu_action(action: MenuAction, scene: &mut SceneState) -> bool {
         }
         MenuAction::ToggleWindStorm => {
             scene.wind_storm_mode = !scene.wind_storm_mode;
+        }
+        MenuAction::CycleClouds => {
+            scene.cloud_preset = scene.cloud_preset.next();
         }
         MenuAction::CycleDebugView => {
             scene.debug_view = scene.debug_view.next();

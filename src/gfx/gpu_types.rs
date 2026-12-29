@@ -166,7 +166,7 @@ impl AtmosphereUniforms {
                 a.planet_radius_km,
                 a.atmosphere_radius_km,
                 scene.debug_view as u32 as f32,
-                0.0,
+                scene.cloud_preset.coverage_boost(),
             ],
         }
     }

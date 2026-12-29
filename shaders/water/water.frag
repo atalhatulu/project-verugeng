@@ -283,7 +283,8 @@ void main() {
         float t_cloud_r = (2100.0 - v_world_pos.y) / max(refl_dir.y, 0.04);
         vec2 wind_r = vec2(time_s * 14.0, time_s * 6.0);
         vec2 cloud_uv_r = (v_world_pos.xz + refl_dir.xz * min(t_cloud_r, 20000.0) + wind_r) * (1.0 / 16000.0);
-        float cloud_cov = texture(u_cloud_weather, cloud_uv_r).r * (0.78 + 0.35 * ripple_fbm(cloud_uv_r * 6.0));
+        float cloud_cov = clamp(texture(u_cloud_weather, cloud_uv_r).r + u_atmo.radii_km.w * 0.65, 0.0, 1.0)
+            * (0.78 + 0.35 * ripple_fbm(cloud_uv_r * 6.0));
         float cloud_r = smoothstep(0.28, 0.76, cloud_cov) * smoothstep(0.02, 0.14, refl_dir.y);
         float sun_hg = pow(max(dot(refl_dir, l), 0.0), 6.0);
         vec3 cloud_day = sun_t * (1.85 + 2.4 * sun_hg) * (0.45 + 0.55 * sun_above)
@@ -317,7 +318,7 @@ void main() {
             float t_cloud = (2200.0 - v_world_pos.y) / l.y;
             vec2 wind = vec2(time_s * 14.0, time_s * 6.0);
             vec2 cloud_uv = (v_world_pos.xz + l.xz * max(t_cloud, 0.0) + wind) * (1.0 / 16000.0);
-            shadow *= mix(1.0, 0.32, smoothstep(0.25, 0.85, texture(u_cloud_weather, cloud_uv).r));
+            shadow *= mix(1.0, 0.32, smoothstep(0.25, 0.85, clamp(texture(u_cloud_weather, cloud_uv).r + u_atmo.radii_km.w * 0.65, 0.0, 1.0)));
         }
 
         vec3 h = normalize(l + v);

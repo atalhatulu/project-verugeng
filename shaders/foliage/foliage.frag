@@ -99,26 +99,29 @@ float noise2d(vec2 p) {
 }
 
 void main() {
+    vec3 ro = u_frame.camera_pos_and_near.xyz;
+    vec3 to_cam = ro - v_world_pos;
+    float dist = length(to_cam);
+    vec3 v = to_cam / max(dist, 1e-4);
+
     vec4 branch_sample = vec4(1.0);
     bool is_impostor = (v_archetype > 4.5 && v_archetype < 5.5) && (v_uv.x >= 3.5);
     bool is_bark_uv = v_uv.x >= 1.5 && !is_impostor;
     bool is_frond = v_uv.x >= 0.0 && !is_bark_uv && !is_impostor;
     if (is_impostor) {
         branch_sample = texture(u_impostor_tex, vec2(v_uv.x - 4.0, v_uv.y));
-        if (branch_sample.a < 0.42) {
+        float imp_cut = mix(0.32, 0.16, smoothstep(180.0, 520.0, dist));
+        if (branch_sample.a < imp_cut) {
             discard;
         }
     } else if (is_frond) {
         branch_sample = texture(u_branch_tex, v_uv);
-        if (branch_sample.a < 0.42) {
+        float frond_cut = mix(0.40, 0.16, smoothstep(22.0, 190.0, dist));
+        if (branch_sample.a < frond_cut) {
             discard;
         }
     }
 
-    vec3 ro = u_frame.camera_pos_and_near.xyz;
-    vec3 to_cam = ro - v_world_pos;
-    float dist = length(to_cam);
-    vec3 v = to_cam / max(dist, 1e-4);
     vec3 n = normalize(v_normal);
     vec3 l = normalize(u_frame.sun_dir_and_intensity.xyz);
 
@@ -127,12 +130,12 @@ void main() {
     float rock_wet = 0.0;
     float pom_self_shadow = 1.0;
     if (is_impostor) {
-        vec3 imp_lin = (branch_sample.rgb * branch_sample.rgb) * v_color * 1.85;
+        vec3 imp_lin = (branch_sample.rgb * branch_sample.rgb) * v_color * 1.24;
         float luma = dot(imp_lin, vec3(0.299, 0.587, 0.114));
         float tree_h = hash21(floor(v_world_pos.xz * 0.22));
         vec3 age_tint = mix(vec3(0.86, 0.98, 0.94), vec3(1.08, 0.98, 0.78), tree_h);
         age_tint = mix(age_tint, vec3(1.04, 0.90, 0.70), smoothstep(0.35, 0.85, v_biome_var) * 0.65);
-        base_color = mix(vec3(luma), imp_lin, 0.72) * age_tint * pow(v_crown_ao, 0.55);
+        base_color = mix(vec3(luma), imp_lin, 0.72) * vec3(0.86, 0.96, 0.74) * age_tint * pow(v_crown_ao, 0.70);
     } else if (is_frond && v_archetype > 6.5) {
         // 3-species Nordic shrub shading reusing u_branch_tex luminance detail
         float detail = dot(branch_sample.rgb, vec3(0.299, 0.587, 0.114));
@@ -150,13 +153,13 @@ void main() {
         }
         base_color = sp_col * v_color * detail * mix(0.48, 1.0, smoothstep(-0.05, 0.50, v_local_pos.y));
     } else if (is_frond) {
-        vec3 frond_lin = (branch_sample.rgb * branch_sample.rgb) * v_color * 1.68;
+        vec3 frond_lin = (branch_sample.rgb * branch_sample.rgb) * v_color * 1.12;
         float luma = dot(frond_lin, vec3(0.299, 0.587, 0.114));
         float tree_h = hash21(floor(v_world_pos.xz * 0.22));
         vec3 age_tint = mix(vec3(0.86, 0.98, 0.94), vec3(1.08, 0.98, 0.78), tree_h);
         age_tint = mix(age_tint, vec3(1.04, 0.90, 0.70), smoothstep(0.35, 0.85, v_biome_var) * 0.65);
-        float lower_shade = mix(0.72, 1.0, smoothstep(0.0, 3.0, v_local_pos.y));
-        base_color = mix(vec3(luma), frond_lin, 0.58) * age_tint * lower_shade * pow(v_crown_ao, 1.35);
+        float lower_shade = mix(0.56, 1.0, smoothstep(0.0, 3.6, v_local_pos.y));
+        base_color = mix(vec3(luma), frond_lin, 0.58) * vec3(0.86, 0.96, 0.74) * age_tint * lower_shade * pow(v_crown_ao, 1.55);
     } else if (v_archetype > 5.5 && v_archetype < 6.5) {
         // Smooth 3-way Blended Triplanar Granite + Grazing-Tapered POM + Self-Shadowing
         vec3 tw = pow(abs(n), vec3(6.0));
@@ -240,32 +243,32 @@ void main() {
             + vec3(ny2.x, 0.0, ny2.y) * tw.y
             + vec3(nz2.x, nz2.y, 0.0) * tw.z;
         float rock_ao = no.b;
-        n = normalize(n + tri_pert * 0.58);
+        n = normalize(n + tri_pert * 0.68);
 
         vec3 rock_col = (rk * rk) * mix(0.56, 1.0, rock_ao) * v_color * 1.08;
         float base_ground = 1.0 - smoothstep(-0.30, 0.28, v_local_pos.y);
         rock_col = mix(rock_col, vec3(0.032, 0.046, 0.020), base_ground * 0.55);
         rock_col *= mix(0.42, 1.0, smoothstep(-0.28, 0.42, v_local_pos.y));
 
-        // Restrained crusty top lichen/moss only on upward crevices
-        if (n.y > 0.56) {
-            float crevice = smoothstep(0.72, 0.25, rock_ao);
-            float top_mask = smoothstep(0.56, 0.84, n.y) * crevice;
-            if (v_biome_var > 0.67) {
-                rock_col = mix(rock_col, vec3(0.042, 0.072, 0.026), top_mask * 0.32);
-            } else if (v_biome_var >= 0.33) {
-                rock_col = mix(rock_col, vec3(0.145, 0.152, 0.105), top_mask * 0.30);
-            }
+        // Natural moss & crustose lichen on upward dry faces of all boulders.
+        if (n.y > 0.48 && v_world_pos.y > WATER_LEVEL + 1.2) {
+            float m_pat = noise2d(v_world_pos.xz * 1.15);
+            float l_pat = noise2d(v_world_pos.xz * 2.8 + vec2(4.7, 9.1));
+            float crevice = smoothstep(0.76, 0.28, rock_ao);
+            float moss_mask = smoothstep(0.52, 0.84, n.y) * smoothstep(0.38, 0.78, m_pat) * (0.35 + 0.65 * crevice);
+            float lichen_mask = smoothstep(0.48, 0.80, n.y) * smoothstep(0.52, 0.86, l_pat);
+            rock_col = mix(rock_col, vec3(0.155, 0.168, 0.118), lichen_mask * 0.42);
+            rock_col = mix(rock_col, vec3(0.046, 0.078, 0.024), moss_mask * 0.55);
         }
 
         // Wet dark glossy shoreline skirt
         if (v_biome_var < 0.33) {
             rock_wet = smoothstep(0.5, -0.1, v_local_pos.y);
         }
-        float shore_wet = (1.0 - smoothstep(WATER_LEVEL - 0.2, WATER_LEVEL + 2.4, v_world_pos.y))
-            * smoothstep(WATER_LEVEL - 1.8, WATER_LEVEL - 0.1, v_world_pos.y);
+        float shore_wet = 1.0 - smoothstep(WATER_LEVEL - 0.2, WATER_LEVEL + 2.4, v_world_pos.y);
+        float above_water_rock = smoothstep(WATER_LEVEL - 0.35, WATER_LEVEL + 0.25, v_world_pos.y);
         rock_wet = max(rock_wet, shore_wet);
-        rock_col *= mix(1.0, 0.42, rock_wet);
+        rock_col *= mix(1.0, 0.42, rock_wet) * mix(0.32, 1.0, above_water_rock);
         base_color = rock_col;
     } else if (is_bark_uv) {
         vec2 buv = vec2(v_uv.x - 2.0, v_uv.y);
@@ -354,7 +357,7 @@ void main() {
         float t_cloud = (2200.0 - v_world_pos.y) / l.y;
         vec2 wind = vec2(time_s * 14.0, time_s * 6.0);
         vec2 cloud_uv = (v_world_pos.xz + l.xz * max(t_cloud, 0.0) + wind) * (1.0 / 16000.0);
-        shadow *= mix(1.0, 0.35, smoothstep(0.25, 0.85, texture(u_cloud_weather, cloud_uv).r));
+        shadow *= mix(1.0, 0.35, smoothstep(0.25, 0.85, clamp(texture(u_cloud_weather, cloud_uv).r + u_atmo.radii_km.w * 0.65, 0.0, 1.0)));
     }
     shadow *= pom_self_shadow;
 
@@ -377,9 +380,11 @@ void main() {
     float ndh = max(dot(n, h), 0.0);
     float spec_pow = mix(mix(36.0, 18.0, is_rock), 72.0, rock_wet);
     float spec_str = mix(mix(0.018, 0.024, is_rock), 0.24, rock_wet);
-    float spec_term = pow(ndh, spec_pow) * spec_str;
+    float above_water = smoothstep(WATER_LEVEL - 0.35, WATER_LEVEL + 0.25, v_world_pos.y);
+    float uw_sun_atten = exp(-max(WATER_LEVEL - v_world_pos.y, 0.0) * 0.25);
+    float spec_term = pow(ndh, spec_pow) * spec_str * above_water;
     float grass_ndl = (v_archetype > 7.5) ? (ndl * 0.68 + 0.32) : ndl;
-    vec3 direct = (base_color * INV_PI * (grass_ndl + back_lit) + vec3(spec_term) * ndl) * sun_rad;
+    vec3 direct = (base_color * INV_PI * (grass_ndl + back_lit) + vec3(spec_term) * ndl) * sun_rad * uw_sun_atten;
 
     // 5-point upper-hemisphere sky irradiance + cool twilight shadow fill matched to terrain.
     float low_sun = smoothstep(0.35, 0.02, l.y) * sun_above;

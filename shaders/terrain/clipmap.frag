@@ -82,9 +82,14 @@ vec2 hash22_hex(vec2 p) {
 }
 
 // Mikkelsen-style hex/simplex anti-tiling using pre-offset dFdx/dFdy for clean mipmaps.
-void sample_hex_pbr(vec2 uv, float layer, out vec4 out_alb, out vec4 out_no) {
+void sample_hex_pbr(vec2 uv, float layer, bool use_hex, out vec4 out_alb, out vec4 out_no) {
     vec2 ddx = dFdx(uv);
     vec2 ddy = dFdy(uv);
+    if (!use_hex) {
+        out_alb = textureGrad(u_pbr_albedo, vec3(uv, layer), ddx, ddy);
+        out_no = textureGrad(u_pbr_norm_orm, vec3(uv, layer), ddx, ddy);
+        return;
+    }
     const mat2 TO_SKEW = mat2(1.0, 0.0, -0.57735027, 1.15470054);
     vec2 sk = TO_SKEW * (uv * 1.15);
     vec2 base_id = floor(sk);
@@ -409,7 +414,7 @@ void main() {
     bool has_pbr_s = (q_shore > 0.01 || slope > 0.14);
     if (has_pbr_s) {
         vec4 pbr_s_no;
-        sample_hex_pbr(pom_xz * 0.24, 2.0, pbr_s, pbr_s_no);
+        sample_hex_pbr(pom_xz * 0.24, 2.0, dist < 320.0, pbr_s, pbr_s_no);
         float scree_macro = mix(0.84, 1.16, fbm3(v_world_pos.xz * 0.018));
         scree_col = mix(scree_col, (pbr_s.rgb * pbr_s.rgb) * 1.15, 0.70) * scree_macro;
         scree_pbr_rg = pbr_s_no.rg;
@@ -439,13 +444,13 @@ void main() {
         vec4 pbr_no_y = vec4(0.5, 0.5, 0.8, 0.64);
         vec4 pbr_no_z = vec4(0.5, 0.5, 0.8, 0.64);
         if (blend_w.x > 0.05) {
-            sample_hex_pbr(uv_x, 0.0, r_x, pbr_no_x);
+            sample_hex_pbr(uv_x, 0.0, dist < 380.0 && blend_w.x > 0.22, r_x, pbr_no_x);
         }
         if (blend_w.y > 0.05) {
-            sample_hex_pbr(uv_y, 0.0, r_y, pbr_no_y);
+            sample_hex_pbr(uv_y, 0.0, dist < 380.0 && blend_w.y > 0.22, r_y, pbr_no_y);
         }
         if (blend_w.z > 0.05) {
-            sample_hex_pbr(uv_z, 0.0, r_z, pbr_no_z);
+            sample_hex_pbr(uv_z, 0.0, dist < 380.0 && blend_w.z > 0.22, r_z, pbr_no_z);
         }
         vec4 pbr_r = r_x * blend_w.x + r_y * blend_w.y + r_z * blend_w.z;
         vec4 pbr_no = pbr_no_x * blend_w.x + pbr_no_y * blend_w.y + pbr_no_z * blend_w.z;
@@ -612,7 +617,7 @@ void main() {
         float t_cloud = (2200.0 - v_world_pos.y) / l.y;
         vec2 wind = vec2(u_frame.resolution_and_time.z * 14.0, u_frame.resolution_and_time.z * 6.0);
         vec2 cloud_uv = (v_world_pos.xz + l.xz * max(t_cloud, 0.0) + wind) * (1.0 / 16000.0);
-        float cloud_cov = texture(u_cloud_weather, cloud_uv).r;
+        float cloud_cov = clamp(texture(u_cloud_weather, cloud_uv).r + u_atmo.radii_km.w * 0.65, 0.0, 1.0);
         shadow *= mix(1.0, 0.32, smoothstep(0.25, 0.85, cloud_cov));
     }
     float r_cam = u_atmo.radii_km.x + max(v_world_pos.y * 0.001, 0.002);
