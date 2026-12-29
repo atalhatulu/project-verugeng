@@ -70,7 +70,11 @@ impl GpuBuffer {
     }
 
     pub fn write_pod<T: Pod>(&mut self, data: &T) -> Result<(), EngineError> {
-        let bytes = bytemuck::bytes_of(data);
+        self.write_slice(std::slice::from_ref(data))
+    }
+
+    pub fn write_slice<T: Pod>(&mut self, data: &[T]) -> Result<(), EngineError> {
+        let bytes = bytemuck::cast_slice(data);
         let allocation = self
             .allocation
             .as_mut()
@@ -80,11 +84,28 @@ impl GpuBuffer {
             .ok_or_else(|| EngineError::Vulkan("buffer memory is not mapped".into()))?;
         if bytes.len() > dst.len() {
             return Err(EngineError::Vulkan(
-                "uniform data larger than buffer allocation".into(),
+                "data larger than buffer allocation".into(),
             ));
         }
         dst[..bytes.len()].copy_from_slice(bytes);
         Ok(())
+    }
+
+    pub fn read_slice_f32(&self, count: usize) -> Result<Vec<f32>, EngineError> {
+        let allocation = self
+            .allocation
+            .as_ref()
+            .ok_or_else(|| EngineError::Vulkan("read from destroyed buffer".into()))?;
+        let src = allocation
+            .mapped_slice()
+            .ok_or_else(|| EngineError::Vulkan("buffer memory is not mapped".into()))?;
+        let byte_len = count * std::mem::size_of::<f32>();
+        if byte_len > src.len() {
+            return Err(EngineError::Vulkan(
+                "readback range exceeds buffer allocation".into(),
+            ));
+        }
+        Ok(bytemuck::cast_slice::<u8, f32>(&src[..byte_len]).to_vec())
     }
 
     pub fn destroy(

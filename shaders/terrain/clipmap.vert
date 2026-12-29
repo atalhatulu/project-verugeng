@@ -1,0 +1,44 @@
+#version 460
+
+#include "frame_constants.glsl"
+#include "terrain_constants.glsl"
+
+layout(location = 0) in vec2 i_grid_pos;
+
+layout(location = 0) out vec3 v_world_pos;
+layout(location = 1) out vec2 v_uv;
+
+layout(set = 0, binding = 3) uniform sampler2D u_heightmap;
+
+layout(push_constant) uniform TerrainPush {
+    vec2 ring_origin_xz;
+    float cell_size;
+    uint ring_index;
+    float ring_half_extent;
+    float morph_start;
+    vec2 _pad;
+} pc;
+
+void main() {
+    vec2 local_xz = i_grid_pos * pc.cell_size;
+    vec2 world_xz = pc.ring_origin_xz + local_xz;
+
+    // CDLOD edge morph to eliminate T-junction cracks between adjacent clipmap rings.
+    float dist_cheb = max(abs(local_xz.x), abs(local_xz.y));
+    float morph_range = max(pc.ring_half_extent - pc.morph_start, 1e-4);
+    float morph = clamp((dist_cheb - pc.morph_start) / morph_range, 0.0, 1.0);
+
+    float coarse_step = pc.cell_size * 2.0;
+    vec2 snapped_xz = floor(world_xz / coarse_step + 0.5) * coarse_step;
+    world_xz = mix(world_xz, snapped_xz, morph);
+
+    float world_size = u_terrain.world_size_and_elevation.x;
+    vec2 uv = clamp(world_xz / world_size + 0.5, 0.0, 1.0);
+    float height_m = texture(u_heightmap, uv).r;
+
+    vec3 world_pos = vec3(world_xz.x, height_m, world_xz.y);
+    v_world_pos = world_pos;
+    v_uv = uv;
+
+    gl_Position = u_frame.view_proj * vec4(world_pos, 1.0);
+}

@@ -1,0 +1,29 @@
+#version 460
+
+#include "terrain_constants.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(r32f, set = 0, binding = 0) readonly uniform image2D u_heightmap;
+layout(rgba16f, set = 0, binding = 1) writeonly uniform image2D o_normal_wear;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(u_heightmap);
+    if (coord.x >= size.x || coord.y >= size.y) {
+        return;
+    }
+
+    float cell_m = u_terrain.world_size_and_elevation.x / float(size.x);
+    float h_l = imageLoad(u_heightmap, clamp(coord + ivec2(-1, 0), ivec2(0), size - 1)).r;
+    float h_r = imageLoad(u_heightmap, clamp(coord + ivec2(1, 0), ivec2(0), size - 1)).r;
+    float h_d = imageLoad(u_heightmap, clamp(coord + ivec2(0, -1), ivec2(0), size - 1)).r;
+    float h_u = imageLoad(u_heightmap, clamp(coord + ivec2(0, 1), ivec2(0), size - 1)).r;
+    float h_c = imageLoad(u_heightmap, coord).r;
+
+    vec3 n = normalize(vec3(h_l - h_r, 2.0 * cell_m, h_d - h_u));
+    // Positive curvature = convex ridge (exposed rock), negative = concave gully (sediment/AO).
+    float laplacian = (h_l + h_r + h_d + h_u - 4.0 * h_c) / max(cell_m, 0.1);
+    float wear = clamp(0.5 - laplacian * 0.45, 0.0, 1.0);
+
+    imageStore(o_normal_wear, coord, vec4(n, wear));
+}

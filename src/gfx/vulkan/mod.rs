@@ -2,11 +2,14 @@
 
 pub mod buffer;
 pub mod context;
+pub mod hot_reload;
+pub mod hud;
 pub mod image;
 pub mod pipeline;
 pub mod sky;
 pub mod swapchain;
 pub mod sync;
+pub mod terrain;
 
 use ash::vk;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
@@ -14,13 +17,19 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use crate::core::config::EngineConfig;
 use crate::core::error::EngineError;
 use crate::gfx::budget::{VramBudgetTracker, VramCategory};
-use crate::gfx::gpu_types::{AtmosphereUniforms, FrameUniforms};
+use crate::gfx::gpu_types::{AtmosphereUniforms, FrameUniforms, TerrainUniforms};
 use crate::gfx::vulkan::buffer::GpuBuffer;
 use crate::gfx::vulkan::context::VulkanContext;
+use crate::gfx::vulkan::hot_reload::compile_glsl_to_spv;
+use crate::gfx::vulkan::hud::{HudMetrics, HudSystem};
 use crate::gfx::vulkan::image::GpuImage;
 use crate::gfx::vulkan::sky::SkySystem;
 use crate::gfx::vulkan::swapchain::SwapchainState;
-use crate::gfx::vulkan::sync::{FRAMES_IN_FLIGHT, SyncState, cmd_image_barrier};
+use crate::gfx::vulkan::sync::{
+    DeferredDeletionQueue, FRAMES_IN_FLIGHT, SyncState, cmd_image_barrier,
+};
+use crate::gfx::vulkan::terrain::{HEIGHTMAP_RES, TerrainSystem};
+use crate::scene::terrain::TerrainHeightField;
 use crate::scene::world::SceneState;
 
 pub struct VulkanRenderer {
@@ -28,13 +37,19 @@ pub struct VulkanRenderer {
     budget: VramBudgetTracker,
     swapchain: SwapchainState,
     sync: SyncState,
+    deferred_deletions: DeferredDeletionQueue,
     hdr_color: GpuImage,
     depth: GpuImage,
     frame_ubos: [GpuBuffer; FRAMES_IN_FLIGHT],
     atmo_ubos: [GpuBuffer; FRAMES_IN_FLIGHT],
+    terrain_ubos: [GpuBuffer; FRAMES_IN_FLIGHT],
     sky: SkySystem,
+    terrain: TerrainSystem,
+    hud: HudSystem,
     vsync: bool,
     pub needs_resize: bool,
+    pub shader_status: String,
+    initial_heights: Option<TerrainHeightField>,
 }
 
 impl VulkanRenderer {
@@ -42,6 +57,7 @@ impl VulkanRenderer {
         window_handle: RawWindowHandle,
         display_handle: RawDisplayHandle,
         config: &EngineConfig,
+        scene: &SceneState,
         width: u32,
         height: u32,
     ) -> Result<Self, EngineError> {
@@ -89,6 +105,16 @@ impl VulkanRenderer {
             "atmo_ubo",
             std::mem::size_of::<AtmosphereUniforms>() as u64,
         )?;
+        let mut terrain_ubos = create_ubos(
+            &mut context,
+            &mut budget,
+            "terrain_ubo",
+            std::mem::size_of::<TerrainUniforms>() as u64,
+        )?;
+        let initial_terrain_u = TerrainUniforms::from_scene(scene, HEIGHTMAP_RES);
+        for ubo in &mut terrain_ubos {
+            ubo.write_pod(&initial_terrain_u)?;
+        }
 
         let sky = SkySystem::new(
             &context.device,
@@ -101,19 +127,64 @@ impl VulkanRenderer {
             swapchain.format,
         )?;
 
+        let mut terrain = TerrainSystem::new(
+            &context.device,
+            &mut context.allocator,
+            &mut budget,
+            &frame_ubos,
+            &atmo_ubos,
+            &terrain_ubos,
+            sky.transmittance_view(),
+            sky.sky_view_view(),
+            sky.sampler(),
+            hdr_color.format,
+            depth.format,
+            scene.terrain.clipmap_rings,
+            scene.terrain.base_cell_size_m,
+            scene.terrain.world_coverage_m(),
+        )?;
+
+        let heights = terrain.generate_and_readback_heights(
+            &context.device,
+            context.graphics_queue,
+            sync.frames[0].command_pool,
+            &mut context.allocator,
+            &mut budget,
+            scene.terrain.static_erosion_iterations,
+        )?;
+
+        let hud = HudSystem::new(
+            &context.device,
+            context.graphics_queue,
+            sync.frames[0].command_pool,
+            &mut context.allocator,
+            &mut budget,
+            swapchain.format,
+        )?;
+
         Ok(Self {
             context,
             budget,
             swapchain,
             sync,
+            deferred_deletions: DeferredDeletionQueue::default(),
             hdr_color,
             depth,
             frame_ubos,
             atmo_ubos,
+            terrain_ubos,
             sky,
+            terrain,
+            hud,
             vsync: config.window.vsync,
             needs_resize: false,
+            shader_status: "OK".to_string(),
+            initial_heights: Some(heights),
         })
+    }
+
+    pub fn take_initial_terrain_heights(&mut self) -> Option<TerrainHeightField> {
+        self.initial_heights.take()
     }
 
     pub fn device_name(&self) -> &str {
@@ -128,6 +199,59 @@ impl VulkanRenderer {
         let used_mib = self.budget.total_used_bytes() as f64 / (1024.0 * 1024.0);
         let budget_mib = self.budget.budget_bytes() / (1024 * 1024);
         (used_mib, budget_mib)
+    }
+
+    /// Manually triggered by F5. Keeps old pipelines alive on compile failure and
+    /// retires replaced pipelines via timeline semaphore without `vkDeviceWaitIdle`.
+    pub fn reload_shaders(&mut self) -> Result<(), String> {
+        let sky_view_spv = compile_glsl_to_spv("sky/sky_view.comp")?;
+        let fullscreen_vert_spv = compile_glsl_to_spv("sky/fullscreen.vert")?;
+        let sky_hdr_frag_spv = compile_glsl_to_spv("sky/sky_hdr.frag")?;
+        let tonemap_frag_spv = compile_glsl_to_spv("post/tonemap_agx.frag")?;
+        let terrain_vert_spv = compile_glsl_to_spv("terrain/clipmap.vert")?;
+        let terrain_frag_spv = compile_glsl_to_spv("terrain/clipmap.frag")?;
+
+        let new_terrain_pipe = self
+            .terrain
+            .create_draw_pipeline_from_spv(
+                &self.context.device,
+                &terrain_vert_spv,
+                &terrain_frag_spv,
+            )
+            .map_err(|e| format!("{e}"))?;
+
+        let old_sky_pipes = match self.sky.reload_pipelines(
+            &self.context.device,
+            self.hdr_color.format,
+            self.depth.format,
+            self.swapchain.format,
+            &sky_view_spv,
+            &fullscreen_vert_spv,
+            &sky_hdr_frag_spv,
+            &tonemap_frag_spv,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe { self.context.device.destroy_pipeline(new_terrain_pipe, None) };
+                self.shader_status = "ERR".to_string();
+                return Err(format!("{e}"));
+            }
+        };
+
+        let retire_after = self.sync.latest_submitted_timeline_value();
+        let old_terrain_pipe = self.terrain.swap_draw_pipeline(new_terrain_pipe);
+        self.deferred_deletions
+            .push_pipeline(retire_after, old_terrain_pipe);
+        for old_pipe in old_sky_pipes {
+            self.deferred_deletions
+                .push_pipeline(retire_after, old_pipe);
+        }
+
+        self.shader_status = "OK (F5)".to_string();
+        log::info!(
+            "Shaders hot-reloaded cleanly (retiring old pipelines after timeline {retire_after})"
+        );
+        Ok(())
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), EngineError> {
@@ -171,7 +295,15 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    pub fn render_frame(&mut self, scene: &SceneState) -> Result<(), EngineError> {
+    pub fn render_frame(
+        &mut self,
+        scene: &SceneState,
+        hud_metrics: HudMetrics<'_>,
+    ) -> Result<(), EngineError> {
+        let completed = self.sync.completed_timeline_value(&self.context.device)?;
+        self.deferred_deletions
+            .flush_ready(&self.context.device, completed);
+
         self.sync.wait_for_current_frame(&self.context.device)?;
         let frame_idx = self.sync.current_frame;
         let image_available = self.sync.frames[frame_idx].image_available;
@@ -205,8 +337,10 @@ impl VulkanRenderer {
         let extent = self.swapchain.extent;
         let frame_uniform = FrameUniforms::from_scene(scene, extent.width, extent.height);
         let atmo_uniform = AtmosphereUniforms::from_scene(scene);
+        let terrain_uniform = TerrainUniforms::from_scene(scene, HEIGHTMAP_RES);
         self.frame_ubos[frame_idx].write_pod(&frame_uniform)?;
         self.atmo_ubos[frame_idx].write_pod(&atmo_uniform)?;
+        self.terrain_ubos[frame_idx].write_pod(&terrain_uniform)?;
 
         let device = &self.context.device;
         unsafe {
@@ -225,7 +359,7 @@ impl VulkanRenderer {
         // 1. Compute Hillaire (2020) sky LUTs.
         self.sky.record_luts(device, cmd, frame_idx);
 
-        // 2. Render physical sky + reference ground into HDR color + reversed-Z depth.
+        // 2. Render procedural PBR Geometry Clipmap terrain (clears HDR + reversed-Z depth).
         cmd_image_barrier(
             device,
             cmd,
@@ -251,10 +385,21 @@ impl VulkanRenderer {
                 | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
             vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
         );
+        self.terrain.record_terrain(
+            device,
+            cmd,
+            frame_idx,
+            &self.hdr_color,
+            &self.depth,
+            [scene.camera.position.x, scene.camera.position.z],
+            scene.show_terrain,
+        );
+
+        // 3. Render physical sky only on uncovered pixels (depth == 0.0, LOAD_OP_LOAD).
         self.sky
             .record_hdr_sky(device, cmd, frame_idx, &self.hdr_color, &self.depth);
 
-        // 3. AgX tonemap from HDR into swapchain image.
+        // 4. AgX tonemap from HDR into swapchain image.
         cmd_image_barrier(
             device,
             cmd,
@@ -290,7 +435,13 @@ impl VulkanRenderer {
             self.swapchain.is_srgb,
         );
 
-        // 4. Transition swapchain image to present layout.
+        // 5. Optional minimal top-left FPS/telemetry HUD overlay (toggle with F3).
+        if scene.show_hud {
+            self.hud
+                .record(device, cmd, frame_idx, sc_view, extent, hud_metrics)?;
+        }
+
+        // 6. Transition swapchain image to present layout.
         cmd_image_barrier(
             device,
             cmd,
@@ -359,11 +510,29 @@ impl VulkanRenderer {
 impl Drop for VulkanRenderer {
     fn drop(&mut self) {
         let _ = unsafe { self.context.device.device_wait_idle() };
+        self.deferred_deletions.flush_all(&self.context.device);
+        self.hud.destroy(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+        );
+        self.terrain.destroy(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+        );
         self.sky.destroy(
             &self.context.device,
             &mut self.context.allocator,
             &mut self.budget,
         );
+        for buf in &mut self.terrain_ubos {
+            buf.destroy(
+                &self.context.device,
+                &mut self.context.allocator,
+                &mut self.budget,
+            );
+        }
         for buf in &mut self.frame_ubos {
             buf.destroy(
                 &self.context.device,

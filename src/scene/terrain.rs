@@ -1,4 +1,4 @@
-//! Geometry Clipmap terrain configuration and static geological shaping settings.
+//! Geometry Clipmap terrain configuration and CPU-side height query field.
 
 use crate::core::error::EngineError;
 
@@ -52,6 +52,62 @@ impl TerrainConfig {
     }
 }
 
+/// CPU-side height field populated once at startup from the GPU eroded heightmap.
+/// Used exclusively for walking/jumping ground contact (no per-frame GPU readback).
+#[derive(Debug, Clone, Default)]
+pub struct TerrainHeightField {
+    resolution: u32,
+    world_size_m: f32,
+    heights: Vec<f32>,
+}
+
+impl TerrainHeightField {
+    pub fn from_samples(resolution: u32, world_size_m: f32, heights: Vec<f32>) -> Self {
+        let expected = (resolution as usize) * (resolution as usize);
+        if resolution < 2 || world_size_m <= 0.0 || heights.len() != expected {
+            return Self::default();
+        }
+        Self {
+            resolution,
+            world_size_m,
+            heights,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.heights.is_empty()
+    }
+
+    pub fn sample_height_m(&self, x: f32, z: f32) -> f32 {
+        if self.heights.is_empty() || self.resolution < 2 {
+            return 0.0;
+        }
+        let half = self.world_size_m * 0.5;
+        let u = ((x + half) / self.world_size_m).clamp(0.0, 1.0);
+        let v = ((z + half) / self.world_size_m).clamp(0.0, 1.0);
+        let max_idx = (self.resolution - 1) as f32;
+        let fx = u * max_idx;
+        let fz = v * max_idx;
+
+        let x0 = fx.floor() as u32;
+        let z0 = fz.floor() as u32;
+        let x1 = (x0 + 1).min(self.resolution - 1);
+        let z1 = (z0 + 1).min(self.resolution - 1);
+        let tx = fx - x0 as f32;
+        let tz = fz - z0 as f32;
+
+        let res = self.resolution as usize;
+        let h00 = self.heights[z0 as usize * res + x0 as usize];
+        let h10 = self.heights[z0 as usize * res + x1 as usize];
+        let h01 = self.heights[z1 as usize * res + x0 as usize];
+        let h11 = self.heights[z1 as usize * res + x1 as usize];
+
+        let hx0 = h00 + (h10 - h00) * tx;
+        let hx1 = h01 + (h11 - h01) * tx;
+        hx0 + (hx1 - hx0) * tz
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,5 +126,14 @@ mod tests {
             ..TerrainConfig::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn heightfield_bilinear_sampling_and_clamping() {
+        let field = TerrainHeightField::from_samples(2, 100.0, vec![0.0, 10.0, 20.0, 30.0]);
+        assert!((field.sample_height_m(-50.0, -50.0) - 0.0).abs() < 1e-4);
+        assert!((field.sample_height_m(50.0, 50.0) - 30.0).abs() < 1e-4);
+        assert!((field.sample_height_m(0.0, 0.0) - 15.0).abs() < 1e-4);
+        assert!((field.sample_height_m(999.0, -999.0) - 10.0).abs() < 1e-4);
     }
 }

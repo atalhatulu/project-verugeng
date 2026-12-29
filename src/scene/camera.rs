@@ -1,10 +1,47 @@
-//! Free-fly camera using right-handed Y-up coordinates and infinite reversed-Z.
+//! Free camera with walking (crouch, sprint, jump) and double-space flight modes.
 
 use glam::{Mat4, Vec3};
 
 use crate::core::coords::WORLD_UP;
 
 const MAX_PITCH_RAD: f32 = 89.0_f32.to_radians();
+
+pub const WALK_SPEED_MPS: f32 = 9.0;
+pub const SPRINT_SPEED_MPS: f32 = 22.0;
+pub const CROUCH_SPEED_MPS: f32 = 4.2;
+pub const FLY_SPEED_MPS: f32 = 45.0;
+pub const FLY_BOOST_MULTIPLIER: f32 = 3.5;
+
+pub const JUMP_VELOCITY_MPS: f32 = 9.5;
+pub const GRAVITY_MPS2: f32 = 24.0;
+pub const STANDING_EYE_HEIGHT_M: f32 = 1.75;
+pub const CROUCH_EYE_HEIGHT_M: f32 = 1.10;
+const CROUCH_TRANSITION_RATE: f32 = 12.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MovementMode {
+    Walking,
+    Flying,
+}
+
+impl MovementMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Walking => "WALK",
+            Self::Flying => "FLY",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MovementInput {
+    pub forward: f32,
+    pub right: f32,
+    pub jump_held: bool,
+    pub jump_just_pressed: bool,
+    pub crouch_held: bool,
+    pub sprint_held: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct FreeCamera {
@@ -14,6 +51,11 @@ pub struct FreeCamera {
     pub fov_y_rad: f32,
     pub near_m: f32,
     pub move_speed_mps: f32,
+    pub mode: MovementMode,
+    pub vertical_velocity: f32,
+    pub is_grounded: bool,
+    pub is_crouching: bool,
+    pub current_eye_height: f32,
 }
 
 impl Default for FreeCamera {
@@ -21,10 +63,15 @@ impl Default for FreeCamera {
         Self {
             position: Vec3::new(0.0, 120.0, 260.0),
             yaw_rad: 0.0,
-            pitch_rad: -12.0_f32.to_radians(),
+            pitch_rad: -10.0_f32.to_radians(),
             fov_y_rad: 60.0_f32.to_radians(),
             near_m: 0.25,
-            move_speed_mps: 45.0,
+            move_speed_mps: FLY_SPEED_MPS,
+            mode: MovementMode::Walking,
+            vertical_velocity: 0.0,
+            is_grounded: false,
+            is_crouching: false,
+            current_eye_height: STANDING_EYE_HEIGHT_M,
         }
     }
 }
@@ -34,6 +81,11 @@ impl FreeCamera {
         let (sin_y, cos_y) = self.yaw_rad.sin_cos();
         let (sin_p, cos_p) = self.pitch_rad.sin_cos();
         Vec3::new(sin_y * cos_p, sin_p, -cos_y * cos_p).normalize()
+    }
+
+    pub fn flat_forward(&self) -> Vec3 {
+        let (sin_y, cos_y) = self.yaw_rad.sin_cos();
+        Vec3::new(sin_y, 0.0, -cos_y).normalize()
     }
 
     pub fn right(&self) -> Vec3 {
@@ -49,10 +101,93 @@ impl FreeCamera {
         self.pitch_rad = (self.pitch_rad + delta_pitch).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
     }
 
+    pub fn toggle_flight_mode(&mut self) {
+        self.mode = match self.mode {
+            MovementMode::Walking => MovementMode::Flying,
+            MovementMode::Flying => MovementMode::Walking,
+        };
+        self.vertical_velocity = 0.0;
+        self.is_grounded = false;
+        self.is_crouching = false;
+    }
+
+    pub fn snap_to_ground(&mut self, ground_y: f32) {
+        self.position.y = ground_y + self.current_eye_height;
+        self.vertical_velocity = 0.0;
+        self.is_grounded = true;
+    }
+
     pub fn translate_local(&mut self, forward: f32, right: f32, up: f32, dt_sec: f32) {
         let delta = self.forward() * forward + self.right() * right + WORLD_UP * up;
         if delta.length_squared() > 0.0 {
             self.position += delta.normalize() * (self.move_speed_mps * dt_sec);
+        }
+    }
+
+    pub fn step_movement(&mut self, input: MovementInput, ground_y: f32, dt_sec: f32) {
+        let dt = dt_sec.max(0.0);
+        match self.mode {
+            MovementMode::Flying => {
+                self.is_crouching = false;
+                self.is_grounded = false;
+                let up = (input.jump_held as i32 - input.crouch_held as i32) as f32;
+                let speed = if input.sprint_held {
+                    self.move_speed_mps * FLY_BOOST_MULTIPLIER
+                } else {
+                    self.move_speed_mps
+                };
+                let delta =
+                    self.forward() * input.forward + self.right() * input.right + WORLD_UP * up;
+                if delta.length_squared() > 0.0 {
+                    self.position += delta.normalize() * (speed * dt);
+                }
+            }
+            MovementMode::Walking => {
+                self.is_crouching = input.crouch_held;
+                let target_eye = if self.is_crouching {
+                    CROUCH_EYE_HEIGHT_M
+                } else {
+                    STANDING_EYE_HEIGHT_M
+                };
+                let old_eye = self.current_eye_height;
+                let blend = (CROUCH_TRANSITION_RATE * dt).min(1.0);
+                self.current_eye_height += (target_eye - self.current_eye_height) * blend;
+                let feet_y = self.position.y - old_eye;
+
+                let speed = if self.is_crouching {
+                    CROUCH_SPEED_MPS
+                } else if input.sprint_held {
+                    SPRINT_SPEED_MPS
+                } else {
+                    WALK_SPEED_MPS
+                };
+
+                let flat_right = self.flat_forward().cross(WORLD_UP).normalize();
+                let horiz = self.flat_forward() * input.forward + flat_right * input.right;
+                if horiz.length_squared() > 0.0 {
+                    self.position += horiz.normalize() * (speed * dt);
+                }
+
+                if input.jump_just_pressed && self.is_grounded {
+                    self.vertical_velocity = JUMP_VELOCITY_MPS;
+                    self.is_grounded = false;
+                }
+
+                let mut next_feet_y = feet_y;
+                if !self.is_grounded || next_feet_y > ground_y + 0.05 {
+                    self.is_grounded = false;
+                    self.vertical_velocity -= GRAVITY_MPS2 * dt;
+                    next_feet_y += self.vertical_velocity * dt;
+                }
+
+                if next_feet_y <= ground_y {
+                    next_feet_y = ground_y;
+                    self.vertical_velocity = 0.0;
+                    self.is_grounded = true;
+                }
+
+                self.position.y = next_feet_y + self.current_eye_height;
+            }
         }
     }
 
@@ -97,5 +232,106 @@ mod tests {
         let far_clip = proj * Vec4::new(0.0, 0.0, -100_000.0, 1.0);
         let far_ndc_z = far_clip.z / far_clip.w;
         assert!((0.0..1e-4).contains(&far_ndc_z));
+    }
+
+    #[test]
+    fn crouch_lowers_eye_height_and_slows_movement() {
+        let mut walk_cam = FreeCamera::default();
+        walk_cam.snap_to_ground(10.0);
+        let mut crouch_cam = walk_cam.clone();
+
+        let walk_in = MovementInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        let crouch_in = MovementInput {
+            forward: 1.0,
+            crouch_held: true,
+            ..Default::default()
+        };
+        walk_cam.step_movement(walk_in, 10.0, 0.5);
+        crouch_cam.step_movement(crouch_in, 10.0, 0.5);
+
+        assert!(crouch_cam.current_eye_height < walk_cam.current_eye_height);
+        assert!(crouch_cam.position.z > walk_cam.position.z);
+    }
+
+    #[test]
+    fn sprint_is_faster_than_walk() {
+        let mut walk_cam = FreeCamera::default();
+        walk_cam.snap_to_ground(0.0);
+        let mut sprint_cam = walk_cam.clone();
+
+        walk_cam.step_movement(
+            MovementInput {
+                forward: 1.0,
+                ..Default::default()
+            },
+            0.0,
+            0.5,
+        );
+        sprint_cam.step_movement(
+            MovementInput {
+                forward: 1.0,
+                sprint_held: true,
+                ..Default::default()
+            },
+            0.0,
+            0.5,
+        );
+
+        assert!(sprint_cam.position.z < walk_cam.position.z);
+    }
+
+    #[test]
+    fn jump_leaves_ground_and_gravity_returns() {
+        let mut cam = FreeCamera::default();
+        cam.snap_to_ground(5.0);
+        cam.step_movement(
+            MovementInput {
+                jump_just_pressed: true,
+                ..Default::default()
+            },
+            5.0,
+            0.1,
+        );
+        assert!(!cam.is_grounded);
+        assert!(cam.position.y > 5.0 + STANDING_EYE_HEIGHT_M);
+
+        for _ in 0..40 {
+            cam.step_movement(MovementInput::default(), 5.0, 0.05);
+        }
+        assert!(cam.is_grounded);
+        assert!((cam.position.y - (5.0 + STANDING_EYE_HEIGHT_M)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn flight_mode_space_rises_ctrl_descends_shift_boosts() {
+        let mut cam = FreeCamera::default();
+        cam.toggle_flight_mode();
+        assert_eq!(cam.mode, MovementMode::Flying);
+
+        let y0 = cam.position.y;
+        cam.step_movement(
+            MovementInput {
+                jump_held: true,
+                ..Default::default()
+            },
+            0.0,
+            0.2,
+        );
+        assert!(cam.position.y > y0);
+
+        let y1 = cam.position.y;
+        cam.step_movement(
+            MovementInput {
+                crouch_held: true,
+                sprint_held: true,
+                ..Default::default()
+            },
+            0.0,
+            0.2,
+        );
+        assert!(y1 - cam.position.y > y1 - y0);
     }
 }

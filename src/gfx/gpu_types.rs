@@ -97,6 +97,37 @@ impl AtmosphereUniforms {
     }
 }
 
+/// std140 uniform matching `shaders/common/terrain_constants.glsl` (48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct TerrainUniforms {
+    pub world_size_and_elevation: [f32; 4],
+    pub clipmap_params: [f32; 4],
+    pub detail_params: [f32; 4],
+}
+
+impl TerrainUniforms {
+    pub fn from_scene(scene: &SceneState, heightmap_res: u32) -> Self {
+        let t = &scene.terrain;
+        let world_size = t.world_coverage_m();
+        Self {
+            world_size_and_elevation: [
+                world_size,
+                t.max_elevation_m,
+                heightmap_res as f32,
+                (t.seed % 10_000) as f32,
+            ],
+            clipmap_params: [
+                t.base_cell_size_m,
+                t.ring_grid_size as f32,
+                t.clipmap_rings as f32,
+                if scene.show_terrain { 1.0 } else { 0.0 },
+            ],
+            detail_params: [420.0, 145.0, 0.30, 0.0],
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use glam::{Mat4, Vec4};
@@ -115,6 +146,13 @@ mod tests {
         assert_eq!(std::mem::size_of::<AtmosphereUniforms>(), 80);
         assert_eq!(std::mem::align_of::<AtmosphereUniforms>(), 4);
         assert_eq!(std::mem::size_of::<AtmosphereUniforms>() % 16, 0);
+    }
+
+    #[test]
+    fn terrain_uniforms_matches_std140_layout() {
+        assert_eq!(std::mem::size_of::<TerrainUniforms>(), 48);
+        assert_eq!(std::mem::align_of::<TerrainUniforms>(), 4);
+        assert_eq!(std::mem::size_of::<TerrainUniforms>() % 16, 0);
     }
 
     #[test]

@@ -23,4 +23,4 @@ Mimari kararlar ve donanım bütçesi ayrıntıları için [docs/ARCHITECTURE_DE
 
 ## Durum
 
-Faz 1a (Vulkan 1.3 HDR çekirdeği, serbest kamera, Hillaire 2020 LUT fiziksel gökyüzü ve AgX ton eşleme) AMD Radeon RX 5500 XT üzerinde 0 doğrulama hatası / 0 uyarı ile tamamlandı. Faz 1b (`compute` `heightmap` + statik jeolojik şekillendirme, `Geometry Clipmap`, prosedürel PBR, sky IBL/SH ve F5 sıcak yükleme) sırada.
+Faz 1b (prosedürel erozyonlu `Geometry Clipmap` arazi, çok ölçekli PBR + sky IBL, yürüme/uçuş kontrolleri, `F3` FPS/telemetri HUD'u ve `F5` güvenli gölgelendirici sıcak yükleme) AMD Radeon RX 5500 XT üzerinde 0 doğrulama hatası / 0 uyarı ile tamamlandı. Faz 2a (CSM gölge haritası, GTAO, froxel hacimsel sis, otomatik pozlama, bloom, TAA) sırada.

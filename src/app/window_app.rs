@@ -9,11 +9,12 @@ use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
 
-use crate::app::input::InputState;
+use crate::app::input::{InputState, KeyAction};
 use crate::core::clock::FixedStepClock;
 use crate::core::config::EngineConfig;
 use crate::core::error::EngineError;
 use crate::gfx::vulkan::VulkanRenderer;
+use crate::gfx::vulkan::hud::HudMetrics;
 use crate::scene::world::SceneState;
 
 pub struct RunOutcome {
@@ -30,23 +31,25 @@ pub fn run_windowed(
     let event_loop =
         EventLoop::new().map_err(|e| EngineError::Window(format!("EventLoop::new failed: {e}")))?;
 
+    let world_seed = config.world_seed;
     let mut app = VerugengApp {
         config,
         smoke_frames,
         window: None,
         renderer: None,
-        scene: SceneState::new(2026_1229),
+        scene: SceneState::new(world_seed),
         input: InputState::default(),
         clock: FixedStepClock::default(),
         last_frame: Instant::now(),
         fps_timer: Instant::now(),
         fps_frames: 0,
+        smoothed_fps: 60.0,
+        smoothed_frame_ms: 16.67,
         total_frames: 0,
         validation_errors: 0,
         validation_warnings: 0,
         error: None,
     };
-    app.scene.terrain.seed = app.config.world_seed;
 
     event_loop
         .run_app(&mut app)
@@ -88,6 +91,8 @@ struct VerugengApp {
     last_frame: Instant,
     fps_timer: Instant,
     fps_frames: u32,
+    smoothed_fps: f32,
+    smoothed_frame_ms: f32,
     total_frames: u32,
     validation_errors: u64,
     validation_warnings: u64,
@@ -159,10 +164,14 @@ impl ApplicationHandler for VerugengApp {
             win_handle,
             disp_handle,
             &self.config,
+            &self.scene,
             size.width,
             size.height,
         ) {
-            Ok(renderer) => {
+            Ok(mut renderer) => {
+                if let Some(heights) = renderer.take_initial_terrain_heights() {
+                    self.scene.set_terrain_heights(heights);
+                }
                 self.renderer = Some(renderer);
                 self.window = Some(window);
                 self.last_frame = Instant::now();
@@ -197,11 +206,19 @@ impl ApplicationHandler for VerugengApp {
                 self.capture_validation_and_exit(event_loop);
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if self
+                match self
                     .input
                     .on_key(event.physical_key, event.state, &mut self.scene)
                 {
-                    self.capture_validation_and_exit(event_loop);
+                    KeyAction::Exit => self.capture_validation_and_exit(event_loop),
+                    KeyAction::ReloadShaders => {
+                        if let Some(renderer) = self.renderer.as_mut()
+                            && let Err(err) = renderer.reload_shaders()
+                        {
+                            log::error!("shader hot-reload failed (keeping previous):\n{err}");
+                        }
+                    }
+                    KeyAction::ToggleHud | KeyAction::None => {}
                 }
             }
             WindowEvent::MouseInput { button, state, .. } => {
@@ -221,6 +238,13 @@ impl ApplicationHandler for VerugengApp {
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_frame).as_secs_f64();
                 self.last_frame = now;
+
+                if dt > 0.0 && dt.is_finite() {
+                    let inst_ms = (dt * 1000.0) as f32;
+                    let inst_fps = (1.0 / dt) as f32;
+                    self.smoothed_frame_ms = self.smoothed_frame_ms * 0.9 + inst_ms * 0.1;
+                    self.smoothed_fps = self.smoothed_fps * 0.9 + inst_fps * 0.1;
+                }
 
                 self.input.apply_to_scene(&mut self.scene, dt as f32);
                 let step = self.clock.advance(dt);
@@ -244,7 +268,23 @@ impl ApplicationHandler for VerugengApp {
                         self.capture_validation_and_exit(event_loop);
                         return;
                     }
-                    if let Err(err) = renderer.render_frame(&self.scene) {
+
+                    let (vram_used_mib, vram_budget_mib) = renderer.vram_summary_mib();
+                    let status = renderer.shader_status.clone();
+                    let hud_metrics = HudMetrics {
+                        fps: self.smoothed_fps,
+                        frame_ms: self.smoothed_frame_ms,
+                        mode_label: self.scene.camera.mode.label(),
+                        is_crouching: self.scene.camera.is_crouching,
+                        pos: self.scene.camera.position.to_array(),
+                        sun_el_deg: self.scene.sun.elevation_rad.to_degrees(),
+                        sun_az_deg: self.scene.sun.azimuth_rad.to_degrees(),
+                        vram_used_mib,
+                        vram_budget_mib,
+                        shader_status: &status,
+                    };
+
+                    if let Err(err) = renderer.render_frame(&self.scene, hud_metrics) {
                         self.error = Some(err);
                         self.capture_validation_and_exit(event_loop);
                         return;
@@ -256,12 +296,16 @@ impl ApplicationHandler for VerugengApp {
                     let elapsed = self.fps_timer.elapsed().as_secs_f64();
                     if elapsed >= 1.0 {
                         let fps = self.fps_frames as f64 / elapsed;
-                        let (used_mib, budget_mib) = renderer.vram_summary_mib();
                         let sun_deg = self.scene.sun.elevation_rad.to_degrees();
                         if let Some(window) = self.window.as_ref() {
                             window.set_title(&format!(
-                                "{} | {:.0} FPS | Sun {:.1}° | VRAM {:.1}/{} MiB",
-                                self.config.window.title, fps, sun_deg, used_mib, budget_mib
+                                "{} | {:.0} FPS | {} | Sun {:.1}° | VRAM {:.1}/{} MiB",
+                                self.config.window.title,
+                                fps,
+                                self.scene.camera.mode.label(),
+                                sun_deg,
+                                vram_used_mib,
+                                vram_budget_mib
                             ));
                         }
                         self.fps_frames = 0;

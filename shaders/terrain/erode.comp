@@ -1,0 +1,57 @@
+#version 460
+
+#include "terrain_constants.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(r32f, set = 0, binding = 0) readonly uniform image2D u_src_height;
+layout(r32f, set = 0, binding = 1) writeonly uniform image2D o_dst_height;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(u_src_height);
+    if (coord.x >= size.x || coord.y >= size.y) {
+        return;
+    }
+
+    float h = imageLoad(u_src_height, coord).r;
+    float cell_m = u_terrain.world_size_and_elevation.x / float(size.x);
+    float talus = cell_m * 0.62;
+
+    ivec2 offsets[4] = ivec2[4](
+        ivec2(-1, 0),
+        ivec2(1, 0),
+        ivec2(0, -1),
+        ivec2(0, 1)
+    );
+
+    float max_diff = 0.0;
+    float total_excess = 0.0;
+    float neighbor_h[4];
+
+    for (int i = 0; i < 4; i++) {
+        ivec2 nc = clamp(coord + offsets[i], ivec2(0), size - 1);
+        neighbor_h[i] = imageLoad(u_src_height, nc).r;
+        float diff = h - neighbor_h[i];
+        if (diff > talus) {
+            total_excess += (diff - talus);
+            max_diff = max(max_diff, diff - talus);
+        }
+    }
+
+    // One-pass symmetric thermal/talus smoothing step.
+    float deposit = 0.0;
+    for (int i = 0; i < 4; i++) {
+        float diff = neighbor_h[i] - h;
+        if (diff > talus) {
+            deposit += (diff - talus);
+        }
+    }
+
+    float rate = 0.14;
+    float next_h = h + (deposit - total_excess) * rate;
+    // Slight ridge preservation via local average damping.
+    float avg = 0.25 * (neighbor_h[0] + neighbor_h[1] + neighbor_h[2] + neighbor_h[3]);
+    next_h = mix(next_h, avg, 0.015 * clamp(max_diff / max(cell_m, 0.1), 0.0, 1.0));
+
+    imageStore(o_dst_height, coord, vec4(next_h, 0.0, 0.0, 0.0));
+}

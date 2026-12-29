@@ -106,6 +106,15 @@ impl SyncState {
             .map_err(|e| EngineError::Vulkan(format!("wait_semaphores failed: {e}")))
     }
 
+    pub fn completed_timeline_value(&self, device: &ash::Device) -> Result<u64, EngineError> {
+        unsafe { device.get_semaphore_counter_value(self.timeline_semaphore) }
+            .map_err(|e| EngineError::Vulkan(format!("get_semaphore_counter_value failed: {e}")))
+    }
+
+    pub fn latest_submitted_timeline_value(&self) -> u64 {
+        self.next_timeline_value.saturating_sub(1)
+    }
+
     pub fn advance_frame(&mut self) -> u64 {
         let value = self.next_timeline_value;
         self.next_timeline_value += 1;
@@ -126,6 +135,45 @@ impl SyncState {
             device.destroy_semaphore(self.timeline_semaphore, None);
         }
     }
+}
+
+/// Defers destroying replaced Vulkan pipelines until the GPU passes their timeline value.
+/// Allows lock-free F5 shader hot-reload without calling `vkDeviceWaitIdle`.
+#[derive(Default)]
+pub struct DeferredDeletionQueue {
+    pipelines: Vec<(u64, vk::Pipeline)>,
+}
+
+impl DeferredDeletionQueue {
+    pub fn push_pipeline(&mut self, retire_after_timeline_value: u64, pipeline: vk::Pipeline) {
+        self.pipelines.push((retire_after_timeline_value, pipeline));
+    }
+
+    pub fn flush_ready(&mut self, device: &ash::Device, completed_timeline_value: u64) {
+        let ready = drain_ready(&mut self.pipelines, completed_timeline_value);
+        for pipe in ready {
+            unsafe { device.destroy_pipeline(pipe, None) };
+        }
+    }
+
+    pub fn flush_all(&mut self, device: &ash::Device) {
+        for (_, pipe) in self.pipelines.drain(..) {
+            unsafe { device.destroy_pipeline(pipe, None) };
+        }
+    }
+}
+
+fn drain_ready<T>(entries: &mut Vec<(u64, T)>, completed: u64) -> Vec<T> {
+    let mut ready = Vec::new();
+    let mut i = 0;
+    while i < entries.len() {
+        if completed >= entries[i].0 {
+            ready.push(entries.swap_remove(i).1);
+        } else {
+            i += 1;
+        }
+    }
+    ready
 }
 
 fn create_render_finished_sems(
@@ -173,4 +221,18 @@ pub fn cmd_image_barrier(
         })];
     let dep = vk::DependencyInfo::default().image_memory_barriers(&barrier);
     unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_ready_only_removes_completed_entries() {
+        let mut entries = vec![(5, "a"), (2, "b"), (8, "c"), (4, "d")];
+        let mut ready = drain_ready(&mut entries, 4);
+        ready.sort();
+        assert_eq!(ready, vec!["b", "d"]);
+        assert_eq!(entries.len(), 2);
+    }
 }

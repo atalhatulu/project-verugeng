@@ -1,0 +1,86 @@
+#version 460
+
+#include "terrain_constants.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(r32f, set = 0, binding = 0) writeonly uniform image2D o_heightmap;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float value_noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float fbm(vec2 p, int octaves) {
+    float value = 0.0;
+    float amp = 0.5;
+    mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    for (int i = 0; i < octaves; i++) {
+        value += amp * value_noise(p);
+        p = rot * p * 2.03 + vec2(17.1, 31.7);
+        amp *= 0.5;
+    }
+    return value;
+}
+
+float ridged_mf(vec2 p, int octaves) {
+    float sum = 0.0;
+    float amp = 0.5;
+    float prev = 1.0;
+    mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    for (int i = 0; i < octaves; i++) {
+        float n = 1.0 - abs(value_noise(p) * 2.0 - 1.0);
+        n = n * n;
+        sum += n * amp * prev;
+        prev = clamp(n * 1.4, 0.15, 1.0);
+        p = rot * p * 2.07 + vec2(11.3, 29.1);
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(o_heightmap);
+    if (coord.x >= size.x || coord.y >= size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+    float world_size = u_terrain.world_size_and_elevation.x;
+    float seed = u_terrain.world_size_and_elevation.w;
+    vec2 world_xz = (uv - 0.5) * world_size;
+    vec2 p = world_xz * 0.00055 + vec2(seed * 0.13, seed * 0.07);
+
+    // Domain warp for organic alpine ridges and basins.
+    vec2 warp = vec2(fbm(p * 1.3 + vec2(3.1, 7.2), 4), fbm(p * 1.3 + vec2(9.4, 1.8), 4));
+    vec2 wp = p + (warp - 0.5) * 0.95;
+
+    float base_hills = fbm(wp * 0.9, 5);
+    float ridges = ridged_mf(wp * 1.65, 6);
+    float detail = fbm(wp * 7.5, 4) - 0.5;
+
+    // Open gentle valley around origin so spawn looks straight across toward peaks.
+    float dist_km = length(world_xz) * 0.001;
+    float valley_bowl = smoothstep(0.15, 1.65, dist_km);
+
+    float h_norm = base_hills * 0.34 + ridges * (0.28 + 0.62 * valley_bowl);
+    // Subtle geological strata terracing on mid-high rock flanks.
+    float terrace = floor(h_norm * 14.0) / 14.0;
+    h_norm = mix(h_norm, terrace, 0.10 * smoothstep(0.28, 0.72, h_norm));
+    h_norm += detail * 0.045 * (0.4 + 0.6 * valley_bowl);
+
+    float height_m = max(h_norm, 0.0) * u_terrain.world_size_and_elevation.y * 0.72;
+    imageStore(o_heightmap, coord, vec4(height_m, 0.0, 0.0, 0.0));
+}

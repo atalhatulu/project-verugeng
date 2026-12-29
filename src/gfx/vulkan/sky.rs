@@ -287,6 +287,70 @@ impl SkySystem {
         Ok(sys)
     }
 
+    pub fn transmittance_view(&self) -> vk::ImageView {
+        self.transmittance.view
+    }
+
+    pub fn sky_view_view(&self) -> vk::ImageView {
+        self.sky_view.view
+    }
+
+    pub fn sampler(&self) -> vk::Sampler {
+        self.sampler
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reload_pipelines(
+        &mut self,
+        device: &ash::Device,
+        hdr_format: vk::Format,
+        depth_format: vk::Format,
+        swapchain_format: vk::Format,
+        sky_view_spv: &[u8],
+        fullscreen_vert_spv: &[u8],
+        sky_hdr_frag_spv: &[u8],
+        tonemap_frag_spv: &[u8],
+    ) -> Result<[vk::Pipeline; 3], EngineError> {
+        let new_sky_view =
+            create_compute_pipeline(device, self.sky_view_pipeline_layout, sky_view_spv)?;
+        let new_sky_hdr = match create_fullscreen_graphics_pipeline(
+            device,
+            self.sky_hdr_pipeline_layout,
+            fullscreen_vert_spv,
+            sky_hdr_frag_spv,
+            hdr_format,
+            Some(depth_format),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe { device.destroy_pipeline(new_sky_view, None) };
+                return Err(e);
+            }
+        };
+        let new_tonemap = match create_fullscreen_graphics_pipeline(
+            device,
+            self.tonemap_pipeline_layout,
+            fullscreen_vert_spv,
+            tonemap_frag_spv,
+            swapchain_format,
+            None,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe {
+                    device.destroy_pipeline(new_sky_view, None);
+                    device.destroy_pipeline(new_sky_hdr, None);
+                }
+                return Err(e);
+            }
+        };
+
+        let old_sky_view = std::mem::replace(&mut self.sky_view_pipeline, new_sky_view);
+        let old_sky_hdr = std::mem::replace(&mut self.sky_hdr_pipeline, new_sky_hdr);
+        let old_tonemap = std::mem::replace(&mut self.tonemap_pipeline, new_tonemap);
+        Ok([old_sky_view, old_sky_hdr, old_tonemap])
+    }
+
     pub fn update_hdr_target(
         &self,
         device: &ash::Device,
@@ -521,24 +585,13 @@ impl SkySystem {
         let color_att = [vk::RenderingAttachmentInfo::default()
             .image_view(hdr_image.view)
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .clear_value(vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: [0.0, 0.0, 0.0, 1.0],
-                },
-            })];
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)];
         let depth_att = vk::RenderingAttachmentInfo::default()
             .image_view(depth_image.view)
             .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .clear_value(vk::ClearValue {
-                depth_stencil: vk::ClearDepthStencilValue {
-                    depth: 0.0,
-                    stencil: 0,
-                },
-            });
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE);
         let rendering = vk::RenderingInfo::default()
             .render_area(vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },

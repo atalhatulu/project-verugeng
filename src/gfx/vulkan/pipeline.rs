@@ -82,8 +82,8 @@ pub fn create_fullscreen_graphics_pipeline(
 
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(depth_format.is_some())
-        .depth_write_enable(depth_format.is_some())
-        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
+        .depth_write_enable(false)
+        .depth_compare_op(vk::CompareOp::EQUAL);
 
     let blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
         .blend_enable(false)
