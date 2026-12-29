@@ -18,6 +18,8 @@ layout(set = 0, binding = 9) uniform sampler2D u_ao;
 layout(set = 0, binding = 10) uniform sampler3D u_froxel_fog;
 layout(set = 0, binding = 11) uniform sampler2D u_cloud_weather;
 layout(set = 0, binding = 12) uniform sampler2D u_noise_lut;
+layout(set = 0, binding = 13) uniform sampler2DArray u_pbr_albedo;
+layout(set = 0, binding = 14) uniform sampler2DArray u_pbr_norm_orm;
 
 const vec2 POISSON_16[16] = vec2[16](
     vec2(-0.94201624, -0.39906216), vec2( 0.94558609, -0.76890725),
@@ -64,6 +66,48 @@ float height_blend_factor(float w_a, float h_a, float w_b, float h_b, float dept
     float ba = max(a - m, 0.0);
     float bb = max(b - m, 0.0);
     return bb / max(ba + bb, 1e-4);
+}
+
+vec3 pbr_rg_to_world_pert(vec2 rg, vec3 macro_n, float strength) {
+    vec2 t = (rg * 2.0 - 1.0) * strength;
+    vec3 T = normalize(vec3(1.0, 0.0, 0.0) - macro_n * macro_n.x);
+    vec3 B = cross(macro_n, T);
+    return T * t.x + B * t.y;
+}
+
+vec2 hash22_hex(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+// Mikkelsen-style hex/simplex anti-tiling using pre-offset dFdx/dFdy for clean mipmaps.
+void sample_hex_pbr(vec2 uv, float layer, out vec4 out_alb, out vec4 out_no) {
+    vec2 ddx = dFdx(uv);
+    vec2 ddy = dFdy(uv);
+    const mat2 TO_SKEW = mat2(1.0, 0.0, -0.57735027, 1.15470054);
+    vec2 sk = TO_SKEW * (uv * 1.15);
+    vec2 base_id = floor(sk);
+    vec2 f = fract(sk);
+    vec2 v1 = base_id;
+    vec2 v2 = (f.x > f.y) ? (base_id + vec2(1.0, 0.0)) : (base_id + vec2(0.0, 1.0));
+    vec2 v3 = base_id + vec2(1.0, 1.0);
+    vec3 w = (f.x > f.y)
+        ? vec3(1.0 - f.x, f.x - f.y, f.y)
+        : vec3(1.0 - f.y, f.y - f.x, f.x);
+    w = pow(max(w, vec3(0.0)), vec3(3.0));
+    w /= max(w.x + w.y + w.z, 1e-4);
+
+    vec2 uv1 = uv + hash22_hex(v1);
+    vec2 uv2 = uv + hash22_hex(v2);
+    vec2 uv3 = uv + hash22_hex(v3);
+
+    out_alb = textureGrad(u_pbr_albedo, vec3(uv1, layer), ddx, ddy) * w.x
+        + textureGrad(u_pbr_albedo, vec3(uv2, layer), ddx, ddy) * w.y
+        + textureGrad(u_pbr_albedo, vec3(uv3, layer), ddx, ddy) * w.z;
+    out_no = textureGrad(u_pbr_norm_orm, vec3(uv1, layer), ddx, ddy) * w.x
+        + textureGrad(u_pbr_norm_orm, vec3(uv2, layer), ddx, ddy) * w.y
+        + textureGrad(u_pbr_norm_orm, vec3(uv3, layer), ddx, ddy) * w.z;
 }
 
 vec2 sky_view_uv(vec3 rd) {
@@ -230,54 +274,232 @@ void main() {
     float frac_z = ridged_fbm3(vec2(v_world_pos.y * 0.18, v_world_pos.x * 0.09) + strata_z * 0.6);
     float frac_y = ridged_fbm3(pom_xz * 0.16 + n_macro * 0.8);
     float fracture = frac_x * blend_w.x + frac_y * blend_w.y + frac_z * blend_w.z;
-    float cracks = smoothstep(0.28, 0.78, fracture);
+    float cracks = smoothstep(0.32, 0.72, fracture);
     float micro_grain = mix(0.5, n_grain, near_fade);
     float gravel_tex = fbm3(v_world_pos.xz * 1.35 + n_mid * 0.6) * 0.65 + micro_grain * 0.35;
 
     // Triplanar vertical granite couloirs/ribs for mid and distant mountain faces.
-    float couloir_x = ridged_fbm3(vec2(v_world_pos.z * 0.055, v_world_pos.y * 0.014) + strata_x * 0.35);
-    float couloir_z = ridged_fbm3(vec2(v_world_pos.x * 0.055, v_world_pos.y * 0.014) + strata_z * 0.35);
-    float couloir = couloir_x * blend_w.x + frac_y * blend_w.y + couloir_z * blend_w.z;
-    float tuft_micro = fbm3(pom_xz * 0.55) * 0.65 + n_micro * 0.35;
-    float tuft = mix(n_mid, tuft_micro, near_fade);
+    float couloir = 0.5;
+    if (q_rock > 0.01 || q_snow > 0.01 || slope > 0.14) {
+        float couloir_x = ridged_fbm3(vec2(v_world_pos.z * 0.055, v_world_pos.y * 0.014) + strata_x * 0.35);
+        float couloir_z = ridged_fbm3(vec2(v_world_pos.x * 0.055, v_world_pos.y * 0.014) + strata_z * 0.35);
+        couloir = couloir_x * blend_w.x + frac_y * blend_w.y + couloir_z * blend_w.z;
+    }
+    float tuft = n_mid;
+    if (q_grass > 0.01 && near_fade > 0.01) {
+        float tuft_micro = fbm3(pom_xz * 0.55) * 0.65 + n_micro * 0.35;
+        tuft = mix(n_mid, tuft_micro, near_fade);
+    }
+    float turf_near = 1.0 - smoothstep(18.0, 75.0, dist);
+    float tussock = n_mid;
+    float blade_grain = 0.5;
 
     // Convex exposed ridges (wear > 0.55) vs concave gullies/hollows (wear < 0.45).
     float gully_mask = smoothstep(0.52, 0.36, wear);
     float ridge_mask = smoothstep(0.48, 0.66, wear);
 
-    // Rich alpine biome palette (linear albedo).
-    vec3 moss_dark = vec3(0.018, 0.044, 0.013);
-    vec3 olive_heather = vec3(0.068, 0.094, 0.024);
-    vec3 dry_ochre = vec3(0.135, 0.115, 0.038);
-    float aspect_warm = clamp(macro_n.z * 0.5 + 0.5, 0.0, 1.0);
-    float tundra_t = clamp(smoothstep(0.28, 0.72, n_macro) + ridge_mask * 0.25 - gully_mask * 0.30 + (aspect_warm - 0.5) * 0.18, 0.0, 1.0);
-    vec3 grass_col = mix(moss_dark, olive_heather, smoothstep(0.18, 0.72, tuft));
-    grass_col = mix(grass_col, dry_ochre, tundra_t * smoothstep(0.35, 0.80, tuft) * 0.65);
+    // Dual-scale anti-tiled 512x512 Nordic turf detail (gated to grass & distance).
+    float turf_mid_fade = 1.0 - smoothstep(120.0, 580.0, dist);
+    const mat2 ROT37 = mat2(0.7986355, -0.6018150, 0.6018150, 0.7986355);
+    vec4 turf_sample = vec4(0.35, 0.42, 0.22, 0.5);
 
-    vec3 dirt_col = mix(vec3(0.078, 0.062, 0.044), vec3(0.138, 0.112, 0.078), n_mid);
-    vec3 scree_col = mix(vec3(0.082, 0.080, 0.076), vec3(0.175, 0.168, 0.155), gravel_tex);
+    // Natural Nordic mossy-green tundra palette (linear albedo).
+    vec3 moss_dark = vec3(0.024, 0.052, 0.017);
+    vec3 muted_turf = vec3(0.054, 0.088, 0.028);
+    vec3 rusty_heather = vec3(0.082, 0.084, 0.032);
+    vec3 forest_duff = vec3(0.028, 0.044, 0.018);
+    vec3 grass_col = moss_dark;
+    vec2 grass_pbr_rg = vec2(0.5);
+    float grass_ao = 0.85;
+    float grass_rough = 0.88;
+    if (q_grass > 0.01) {
+        vec4 turf_no = vec4(0.5, 0.5, 0.85, 0.88);
+        if (turf_mid_fade > 0.01) {
+            vec4 turf_mid_s = (near_fade < 0.99)
+                ? texture(u_pbr_albedo, vec3((ROT37 * pom_xz) * 0.052, 1.0))
+                : vec4(0.0);
+            vec4 turf_mid_no = (near_fade < 0.99)
+                ? texture(u_pbr_norm_orm, vec3((ROT37 * pom_xz) * 0.052, 1.0))
+                : vec4(0.5, 0.5, 0.85, 0.88);
+            vec4 turf_near_s = turf_mid_s;
+            vec4 turf_near_no = turf_mid_no;
+            if (near_fade > 0.01) {
+                vec4 turf_a = texture(u_pbr_albedo, vec3(pom_xz * 0.28, 1.0));
+                vec4 turf_a_no = texture(u_pbr_norm_orm, vec3(pom_xz * 0.28, 1.0));
+                if (turf_near > 0.01) {
+                    vec4 turf_b = texture(u_pbr_albedo, vec3((ROT37 * pom_xz) * 0.23, 1.0));
+                    vec4 turf_b_no = texture(u_pbr_norm_orm, vec3((ROT37 * pom_xz) * 0.23, 1.0));
+                    float tb_w = smoothstep(0.28, 0.72, n_macro);
+                    turf_near_s = mix(turf_a, turf_b, tb_w);
+                    turf_near_no = mix(turf_a_no, turf_b_no, tb_w);
+                } else {
+                    turf_near_s = turf_a;
+                    turf_near_no = turf_a_no;
+                }
+            }
+            turf_sample = mix(turf_mid_s, turf_near_s, near_fade);
+            turf_no = mix(turf_mid_no, turf_near_no, near_fade);
+            grass_pbr_rg = turf_no.rg;
+            grass_ao = turf_no.b;
+            grass_rough = clamp(turf_no.a, 0.65, 0.96);
+        }
+        vec3 turf_lin = turf_sample.rgb * turf_sample.rgb;
+        float turf_luma_mod = mix(0.68, 1.38, turf_sample.a);
+
+        // Slope-warped organic biome flow (eliminates round camouflage blobs).
+        vec2 flow_xz = v_world_pos.xz * 0.022 + macro_n.xz * 0.35;
+        float flow_n = fbm3(flow_xz) * 0.60 + ridged_fbm3(flow_xz * 1.8) * 0.40;
+        float aspect_warm = clamp(macro_n.z * 0.5 + 0.5, 0.0, 1.0);
+        float tundra_t = clamp(
+            smoothstep(0.28, 0.74, flow_n) + ridge_mask * 0.32 - gully_mask * 0.36
+            + smoothstep(grass_line - 120.0, grass_line + 15.0, elev) * 0.28
+            + (aspect_warm - 0.5) * 0.14,
+            0.0,
+            1.0
+        );
+        grass_col = mix(moss_dark, muted_turf, smoothstep(0.16, 0.74, tuft));
+        grass_col = mix(grass_col, rusty_heather, tundra_t * 0.38);
+        if (tundra_t > 0.30 && turf_mid_fade > 0.01) {
+            vec3 h_col = texture(u_pbr_albedo, vec3(pom_xz * 0.22, 7.0)).rgb;
+            vec4 h_no = texture(u_pbr_norm_orm, vec3(pom_xz * 0.22, 7.0));
+            float hw = smoothstep(0.30, 0.85, tundra_t) * turf_mid_fade;
+            grass_col = mix(grass_col, h_col * h_col, hw * 0.45);
+            grass_pbr_rg = mix(grass_pbr_rg, h_no.rg, hw * 0.50);
+            grass_ao = mix(grass_ao, h_no.b, hw * 0.50);
+            grass_rough = mix(grass_rough, clamp(h_no.a, 0.65, 0.96), hw * 0.50);
+        }
+        // Modulate with 1024x1024 turf texture detail at both near and mid hillside distances.
+        grass_col = mix(grass_col, grass_col * mix(vec3(1.0), turf_lin * 8.2, 0.65) * turf_luma_mod, turf_mid_fade);
+        // Ground spruce groves with conifer forest floor (layer 4) matching scatter.comp.
+        float grove_m = fbm3(v_world_pos.xz * 0.030);
+        float forest_zone = smoothstep(0.32, 0.66, grove_m)
+            * (1.0 - smoothstep(265.0, 310.0, elev))
+            * smoothstep(water_level + 2.8, water_level + 6.5, elev)
+            * (1.0 - smoothstep(0.28, 0.42, slope))
+            * (1.0 - smoothstep(0.54, 0.70, wear));
+        vec3 duff_col = forest_duff * mix(0.75, 1.25, turf_sample.a);
+        if (forest_zone > 0.04 && turf_mid_fade > 0.01) {
+            vec3 ff = texture(u_pbr_albedo, vec3(pom_xz * 0.34, 4.0)).rgb;
+            vec4 ff_no = texture(u_pbr_norm_orm, vec3(pom_xz * 0.34, 4.0));
+            duff_col = mix(duff_col, ff * ff, turf_mid_fade * 0.82);
+            float ffw = forest_zone * turf_mid_fade * 0.65;
+            grass_pbr_rg = mix(grass_pbr_rg, ff_no.rg, ffw);
+            grass_ao = mix(grass_ao, ff_no.b, ffw);
+            grass_rough = mix(grass_rough, clamp(ff_no.a, 0.65, 0.96), ffw);
+        }
+        grass_col = mix(grass_col, duff_col, forest_zone * 0.42);
+        if (turf_near > 0.01) {
+            tussock = fbm3(pom_xz * 1.85) * 0.58 + ridged_fbm3(pom_xz * 3.4) * 0.42;
+            blade_grain = noise2d(pom_xz * vec2(11.5, 16.5)) * 0.55
+                + noise2d(pom_xz * vec2(26.0, 19.0)) * 0.45;
+            float turf_contrast = mix(0.84, 1.18, tussock * 0.58 + blade_grain * 0.42);
+            vec3 soil_fleck = vec3(0.038, 0.052, 0.024);
+            float soil_mask = (1.0 - smoothstep(0.18, 0.42, tussock)) * 0.24;
+            vec3 detailed_grass = mix(grass_col * turf_contrast, soil_fleck, soil_mask);
+            grass_col = mix(grass_col, detailed_grass, turf_near * 0.75);
+        }
+    }
+
+    vec3 dirt_col = mix(vec3(0.048, 0.064, 0.030), vec3(0.082, 0.098, 0.046), n_mid);
+    vec3 scree_col = mix(vec3(0.145, 0.138, 0.125), vec3(0.275, 0.262, 0.240), gravel_tex);
+    vec4 pbr_s = vec4(0.5);
+    vec2 scree_pbr_rg = vec2(0.5);
+    float scree_ao = 0.82;
+    float scree_rough = 0.78;
+    bool has_pbr_s = (q_shore > 0.01 || slope > 0.14);
+    if (has_pbr_s) {
+        vec4 pbr_s_no;
+        sample_hex_pbr(pom_xz * 0.24, 2.0, pbr_s, pbr_s_no);
+        float scree_macro = mix(0.84, 1.16, fbm3(v_world_pos.xz * 0.018));
+        scree_col = mix(scree_col, (pbr_s.rgb * pbr_s.rgb) * 1.15, 0.70) * scree_macro;
+        scree_pbr_rg = pbr_s_no.rg;
+        scree_ao = pbr_s_no.b;
+        scree_rough = clamp(pbr_s_no.a, 0.45, 0.90);
+    }
 
     float dip_band = ridged_fbm3(vec2(v_world_pos.y * 0.07 + pom_xz.x * 0.04 + n_macro * 2.4, pom_xz.y * 0.06));
     vec3 rock_dark = vec3(0.018, 0.020, 0.025);
-    vec3 rock_light = vec3(0.175, 0.172, 0.165);
+    vec3 rock_light = vec3(0.285, 0.280, 0.268);
     vec3 rock_col = mix(rock_dark, rock_light, strata * mix(0.65, 1.15, micro_grain))
         * mix(0.68, 1.18, dip_band)
         * mix(0.32, 1.0, pow(smoothstep(0.18, 0.76, couloir), 1.35))
         * mix(0.50, 1.0, cracks)
         * mix(1.0, 1.20, ridge_mask);
+    vec3 rock_pbr_pert = vec3(0.0);
+    float rock_ao = 0.80;
+    float rock_rough = 0.64;
+    if (q_rock > 0.01 || slope > 0.16) {
+        vec2 uv_y = pom_xz * 0.085;
+        vec2 uv_x = v_world_pos.zy * 0.085;
+        vec2 uv_z = v_world_pos.xy * 0.085;
+        vec4 r_x = vec4(0.0);
+        vec4 r_y = vec4(0.0);
+        vec4 r_z = vec4(0.0);
+        vec4 pbr_no_x = vec4(0.5, 0.5, 0.8, 0.64);
+        vec4 pbr_no_y = vec4(0.5, 0.5, 0.8, 0.64);
+        vec4 pbr_no_z = vec4(0.5, 0.5, 0.8, 0.64);
+        if (blend_w.x > 0.05) {
+            sample_hex_pbr(uv_x, 0.0, r_x, pbr_no_x);
+        }
+        if (blend_w.y > 0.05) {
+            sample_hex_pbr(uv_y, 0.0, r_y, pbr_no_y);
+        }
+        if (blend_w.z > 0.05) {
+            sample_hex_pbr(uv_z, 0.0, r_z, pbr_no_z);
+        }
+        vec4 pbr_r = r_x * blend_w.x + r_y * blend_w.y + r_z * blend_w.z;
+        vec4 pbr_no = pbr_no_x * blend_w.x + pbr_no_y * blend_w.y + pbr_no_z * blend_w.z;
+        vec2 nx2 = pbr_no_x.rg * 2.0 - 1.0;
+        vec2 ny2 = pbr_no_y.rg * 2.0 - 1.0;
+        vec2 nz2 = pbr_no_z.rg * 2.0 - 1.0;
+        rock_pbr_pert = (vec3(0.0, nx2.y, nx2.x) * blend_w.x
+            + vec3(ny2.x, 0.0, ny2.y) * blend_w.y
+            + vec3(nz2.x, nz2.y, 0.0) * blend_w.z) * 1.35;
+        rock_ao = pbr_no.b;
+        float iron_stain = fbm3(v_world_pos.xz * 0.011 + vec2(v_world_pos.y * 0.008));
+        vec3 rock_macro_tint = mix(vec3(0.90, 0.94, 1.04), vec3(1.10, 0.99, 0.88), iron_stain);
+        rock_col = mix(rock_col, (pbr_r.rgb * pbr_r.rgb) * mix(0.35, 1.15, pbr_no.b), 0.62) * rock_macro_tint;
+        rock_rough = mix(0.64, clamp(pbr_no.a, 0.35, 0.96), 0.72);
+        if (elev < water_level + 7.5) {
+            float slate_w = 1.0 - smoothstep(water_level + 1.5, water_level + 7.5, elev);
+            vec3 slate_c = texture(u_pbr_albedo, vec3(uv_y * 1.4, 6.0)).rgb;
+            vec4 slate_no = texture(u_pbr_norm_orm, vec3(uv_y * 1.4, 6.0));
+            rock_col = mix(rock_col, (slate_c * slate_c) * mix(0.45, 1.05, slate_no.b), slate_w * 0.78);
+            rock_rough = mix(rock_rough, clamp(slate_no.a, 0.18, 0.55), slate_w * 0.80);
+            rock_pbr_pert = mix(rock_pbr_pert, pbr_rg_to_world_pert(slate_no.rg, macro_n, 1.15), slate_w * 0.80);
+            rock_ao = mix(rock_ao, slate_no.b, slate_w * 0.80);
+        }
+    }
 
     vec3 snow_col = mix(vec3(0.76, 0.82, 0.90), vec3(0.96, 0.97, 0.99), n_micro);
-    float pebble_tex = fbm3(pom_xz * 1.4);
-    if (near_fade > 0.01) {
-        float pebble_hi = fbm3(pom_xz * 2.8) * 0.55 + noise2d(pom_xz * 7.5) * 0.45;
-        pebble_tex = mix(pebble_tex, pebble_hi, near_fade);
+    vec2 snow_pbr_rg = vec2(0.5);
+    float snow_ao = 0.92;
+    float snow_rough = 0.36;
+    if (q_snow > 0.01) {
+        vec4 pbr_sn = texture(u_pbr_albedo, vec3(pom_xz * 0.12, 5.0));
+        vec4 pbr_sn_no = texture(u_pbr_norm_orm, vec3(pom_xz * 0.12, 5.0));
+        snow_col = mix(snow_col, (pbr_sn.rgb * pbr_sn.rgb) * mix(0.72, 1.08, pbr_sn_no.b), 0.68);
+        snow_pbr_rg = pbr_sn_no.rg;
+        snow_ao = pbr_sn_no.b;
+        snow_rough = clamp(pbr_sn_no.a, 0.22, 0.48);
+    }
+    float pebble_tex = n_mid;
+    if (q_shore > 0.01) {
+        pebble_tex = fbm3(pom_xz * 1.4);
+        if (near_fade > 0.01) {
+            float pebble_hi = fbm3(pom_xz * 2.8) * 0.55 + noise2d(pom_xz * 7.5) * 0.45;
+            pebble_tex = mix(pebble_tex, pebble_hi, near_fade);
+        }
     }
     vec3 shingle_col = mix(vec3(0.11, 0.105, 0.098), vec3(0.24, 0.23, 0.21), pebble_tex);
+    if (has_pbr_s && q_shore > 0.01) {
+        shingle_col = mix(shingle_col, (pbr_s.rgb * pbr_s.rgb) * 1.05, 0.72);
+    }
 
     // Biome weights fed into height-blending for crisp natural boundaries.
     float w_grass = (1.0 - smoothstep(grass_line - 55.0, grass_line + 40.0, elev + (n_macro - 0.5) * 42.0))
         * (1.0 - smoothstep(0.18, 0.43, slope + (ridge_mask - 0.35) * 0.18));
-    float w_scree = gully_mask * smoothstep(0.10, 0.30, slope) * (1.0 - smoothstep(0.38, 0.56, slope)) * 0.85;
+    float w_scree = clamp((gully_mask * 0.85 + smoothstep(0.22, 0.42, slope) * (1.0 - smoothstep(water_level + 1.0, water_level + 32.0, elev)) * 0.65) * smoothstep(0.10, 0.30, slope) * (1.0 - smoothstep(0.42, 0.60, slope)), 0.0, 1.0);
     float outcrop = smoothstep(0.58, 0.78, fbm3(v_world_pos.xz * 0.065 + vec2(n_macro * 1.2, n_mid * 0.4)) + slope * 0.55 + ridge_mask * 0.25);
     float low_rock_bias = 0.06 * (1.0 - smoothstep(grass_line - 60.0, grass_line + 20.0, elev));
     float w_rock = clamp(
@@ -302,31 +524,43 @@ void main() {
     float h_snow = n_micro * 0.35 + (1.0 - strata) * 0.20 + gully_mask * 0.25;
 
     vec3 albedo = dirt_col;
+    vec3 pbr_pert = vec3(0.0);
+    float pbr_ao = 0.88;
     float roughness = 0.90;
 
-    float b_grass = height_blend_factor(1.0 - w_grass, h_dirt, w_grass, h_grass, 0.14);
+    float b_grass = height_blend_factor(1.0 - w_grass, h_dirt, w_grass, h_grass, 0.08);
     albedo = mix(albedo, grass_col, b_grass);
-    roughness = mix(roughness, 0.84, b_grass);
+    pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(grass_pbr_rg, macro_n, 0.90), b_grass);
+    pbr_ao = mix(pbr_ao, grass_ao, b_grass);
+    roughness = mix(roughness, grass_rough, b_grass);
 
-    float b_scree = height_blend_factor(1.0 - w_scree, h_grass, w_scree, h_scree, 0.12);
+    float b_scree = height_blend_factor(1.0 - w_scree, h_grass, w_scree, h_scree, 0.07);
     albedo = mix(albedo, scree_col, b_scree);
-    roughness = mix(roughness, 0.78, b_scree);
+    pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(scree_pbr_rg, macro_n, 1.25), b_scree);
+    pbr_ao = mix(pbr_ao, scree_ao, b_scree);
+    roughness = mix(roughness, scree_rough, b_scree);
 
-    float b_rock = height_blend_factor(1.0 - w_rock, h_scree, w_rock, h_rock, 0.12);
+    float b_rock = height_blend_factor(1.0 - w_rock, h_scree, w_rock, h_rock, 0.07);
     albedo = mix(albedo, rock_col, b_rock);
-    roughness = mix(roughness, 0.64, b_rock);
+    pbr_pert = mix(pbr_pert, rock_pbr_pert, b_rock);
+    pbr_ao = mix(pbr_ao, rock_ao, b_rock);
+    roughness = mix(roughness, rock_rough, b_rock);
 
     float ledge_lichen = b_rock * smoothstep(0.68, 0.88, macro_n.y) * smoothstep(0.45, 0.78, n_mid) * (1.0 - smoothstep(snow_line - 60.0, snow_line + 10.0, elev));
     albedo = mix(albedo, vec3(0.072, 0.088, 0.042), ledge_lichen * 0.45);
 
     float b_snow = height_blend_factor(1.0 - w_snow, h_rock, w_snow, h_snow, 0.025);
     albedo = mix(albedo, snow_col, b_snow);
-    roughness = mix(roughness, 0.36, b_snow);
+    pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(snow_pbr_rg, macro_n, 0.70), b_snow);
+    pbr_ao = mix(pbr_ao, snow_ao, b_snow);
+    roughness = mix(roughness, snow_rough, b_snow);
 
     // Shoreline shingle/pebbles band + wet darkening & gloss near the lake.
     float b_shore = height_blend_factor(1.0 - w_shore, h_grass, w_shore, h_scree, 0.12);
     albedo = mix(albedo, shingle_col, b_shore * 0.82);
-    roughness = mix(roughness, 0.72, b_shore * 0.82);
+    pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(scree_pbr_rg, macro_n, 1.15), b_shore * 0.82);
+    pbr_ao = mix(pbr_ao, scree_ao, b_shore * 0.82);
+    roughness = mix(roughness, scree_rough, b_shore * 0.82);
 
     float above_water = smoothstep(water_level - 0.35, water_level + 0.25, elev);
     float splash_wet = (1.0 - smoothstep(water_level + 0.05, water_level + 1.65, elev)) * above_water;
@@ -340,10 +574,11 @@ void main() {
     // Zero-tap 3D screen-space derivative bump mapping (dFdx/dFdy).
     float rock_hi = (near_fade > 0.01) ? (noise2d(pom_xz * 6.5) - 0.5) * 0.25 * near_fade : 0.0;
     float rock_relief = dip_band * 0.30 + rock_hi + fracture * 0.44 + couloir * 0.22 + (micro_grain - 0.5) * 0.30 * near_fade;
-    float turf_relief = tuft * 0.55 + (micro_grain - 0.5) * 0.22 * near_fade;
+    float turf_relief = mix(tuft * 0.45, turf_sample.a * 0.85 + tussock * 0.25, turf_mid_fade)
+        + ((blade_grain - 0.5) * 0.20) * turf_near;
     float relief_h = mix(turf_relief, rock_relief, clamp(b_rock + b_scree * 0.65, 0.0, 1.0));
     relief_h = mix(relief_h, n_micro * 0.35, b_snow);
-    float bump_scale = mix(0.28, 0.95, b_rock);
+    float bump_scale = mix(mix(0.32, 0.58, turf_mid_fade), 1.25, b_rock);
     bump_scale = mix(bump_scale, 0.65, b_scree);
     bump_scale = mix(bump_scale, 0.16, b_snow);
     bump_scale *= mix(0.55, 1.15, mid_fade);
@@ -361,13 +596,14 @@ void main() {
     if (grad_len > 2.4) {
         surf_grad *= 2.4 / grad_len;
     }
-    vec3 n = normalize(macro_n - surf_grad * bump_scale);
+    float pbr_n_fade = mix(0.50, 1.0, mid_fade);
+    vec3 n = normalize(macro_n + pbr_pert * pbr_n_fade - surf_grad * (bump_scale * 0.45));
 
     vec2 screen_uv = gl_FragCoord.xy / max(u_frame.resolution_and_time.xy, vec2(1.0));
     float gtao = texture(u_ao, screen_uv).r;
     float slope_break = clamp(length(fwidth(macro_n)) * 6.5, 0.0, 0.35);
     float micro_ao = mix(mix(0.76, 0.68, b_rock), 1.0, smoothstep(0.18, 0.78, mix(tuft, couloir, b_rock))) * (1.0 - slope_break * (0.25 + 0.55 * b_rock));
-    float ao = mix(0.54, 1.0, clamp(wear * 1.15, 0.0, 1.0)) * gtao * micro_ao;
+    float ao = mix(0.42, 1.0, clamp(wear * 1.15, 0.0, 1.0)) * gtao * micro_ao * mix(0.45, 1.05, pbr_ao);
 
     // Direct sunlight (GGX Cook-Torrance) with CSM shadow + moving cloud shadows.
     float shadow = sample_csm_shadow(v_world_pos, macro_n, l, dist);
@@ -401,31 +637,37 @@ void main() {
     // Animated dual-layer sunlight caustics on submerged lakebed.
     float depth_below = max(water_level - elev, 0.0);
     if (depth_below > 0.01) {
+        float caust_dist = 1.0 - smoothstep(15.0, 55.0, dist);
         float t_uw = u_frame.resolution_and_time.z;
-        vec2 c_uv1 = v_world_pos.xz * 0.16 + vec2(t_uw * 0.09, t_uw * 0.06);
-        vec2 c_uv2 = v_world_pos.xz * 0.23 - vec2(t_uw * 0.07, -t_uw * 0.08);
+        vec2 c_uv1 = v_world_pos.xz * 0.48 + vec2(t_uw * 0.09, t_uw * 0.06);
+        vec2 c_uv2 = v_world_pos.xz * 0.65 - vec2(t_uw * 0.07, -t_uw * 0.08);
         float caustics = pow(clamp(ridged_fbm3(c_uv1) * ridged_fbm3(c_uv2) * 1.45, 0.0, 1.0), 3.0);
         float c_atten = exp(-depth_below * 0.11) * max(n.y, 0.0) * sun_above * shadow;
-        direct += vec3(0.45, 0.85, 0.92) * caustics * 1.65 * c_atten;
+        direct += (sun_t * vec3(0.75, 0.92, 0.86)) * caustics * (0.22 * caust_dist) * c_atten;
     }
 
-    // 3-way Sky IBL ambient modulated solely by GTAO * cavity AO.
-    vec3 sky_up = sample_sky(vec3(0.0, 0.92, 0.0));
-    vec3 sky_sun = sample_sky(normalize(vec3(l.x, 0.22, l.z)));
-    vec3 sky_opp = sample_sky(normalize(vec3(-l.x, 0.25, -l.z)));
+    // 5-point upper-hemisphere sky irradiance with cool blue sunset/twilight shadow fill.
+    float low_sun = smoothstep(0.35, 0.02, l.y) * sun_above;
+    vec3 sky_up = sample_sky(vec3(0.0, 0.96, 0.0));
+    vec3 sky_mid_sun = sample_sky(normalize(vec3(l.x, 0.40, l.z)));
+    vec3 sky_mid_opp = sample_sky(normalize(vec3(-l.x, 0.40, -l.z)));
+    vec3 sky_left = sample_sky(normalize(vec3(-l.z, 0.36, l.x)));
+    vec3 sky_right = sample_sky(normalize(vec3(l.z, 0.36, -l.x)));
     float sun_facing = clamp(dot(normalize(vec3(n.x, 0.0, n.z) + vec3(1e-4)), normalize(vec3(l.x, 0.0, l.z))) * 0.5 + 0.5, 0.0, 1.0);
-    vec3 sky_horiz = mix(sky_opp, sky_sun, sun_facing);
-    vec3 sky_diffuse = mix(sky_horiz, sky_up, clamp(n.y * 0.75 + 0.15, 0.0, 1.0)) * 1.15;
-    vec3 ambient = albedo * sky_diffuse * INV_PI * ao;
+    vec3 sky_hemi = sky_up * 0.34 + sky_mid_sun * 0.22 + sky_mid_opp * 0.18 + (sky_left + sky_right) * 0.13;
+    vec3 sky_horiz = mix(sky_mid_opp, sky_mid_sun, sun_facing);
+    vec3 sky_irrad = mix(sky_horiz, sky_up, clamp(n.y * 0.65 + 0.22, 0.0, 1.0)) * 0.55 + sky_hemi * 0.45;
+    // Lift sunset/twilight shadows with authentic cool zenith blue sky fill instead of black-brown crush.
+    sky_irrad += (sky_up * 0.55 + vec3(0.018, 0.032, 0.068)) * (low_sun * clamp(n.y * 0.5 + 0.5, 0.25, 1.0));
+    vec3 ambient = albedo * sky_irrad * (1.42 * INV_PI) * ao;
 
     // Subtle ground bounce fill and low-sun horizon rim light to keep backlit slopes readable.
-    vec3 ground_bounce = (sky_sun * 0.14 + sun_t * 0.12 * max(l.y, 0.04))
+    vec3 ground_bounce = (sky_mid_sun * 0.08 + sun_t * 0.06 * max(l.y, 0.04))
         * clamp(1.0 - n.y * 0.65, 0.25, 1.0) * sun_above;
     ambient += albedo * ground_bounce * INV_PI * ao;
 
     float rim_grazing = pow(1.0 - n_dot_v, 3.2) * smoothstep(-0.25, 0.85, dot(v, -l));
-    float low_sun = smoothstep(0.35, 0.04, l.y) * sun_above;
-    vec3 rim_light = (sky_sun * 0.45 + sun_t * 0.35)
+    vec3 rim_light = (sky_mid_sun * 0.45 + sun_t * 0.35)
         * rim_grazing * (0.12 + 0.36 * low_sun) * (0.35 + 0.65 * b_grass) * ao;
     direct += rim_light;
 
@@ -461,13 +703,26 @@ void main() {
         vec4 fog_vol = texture(u_froxel_fog, vec3(screen_uv, froxel_z));
         color = color * fog_vol.a + fog_vol.rgb;
 
-        // Smooth horizon aerial perspective beyond froxel far plane.
-        float alt_att = exp(-max(v_world_pos.y - 210.0, 0.0) * 0.0038);
-        float far_fade = clamp(1.0 - exp(-max(dist - FROXEL_FAR, 0.0) * 0.00014 * alt_att), 0.0, 0.65);
+        // Physical aerial perspective so distant mountains recede naturally into sky haze.
+        float alt_att = exp(-max(v_world_pos.y - 180.0, 0.0) * 0.0011);
+        float far_fade = clamp(1.0 - exp(-max(dist - 680.0, 0.0) * 0.00023 * alt_att), 0.0, 0.74);
         vec3 view_dir = -v;
-        vec3 horizon = sample_sky(normalize(vec3(view_dir.x, max(view_dir.y, 0.015), view_dir.z)));
+        vec3 horizon = sample_sky(normalize(vec3(view_dir.x, max(view_dir.y, 0.025), view_dir.z)));
         horizon += vec3(0.007, 0.012, 0.026) * night;
         color = mix(color, horizon, far_fade);
+    }
+
+    int dbg = int(u_atmo.radii_km.z + 0.5);
+    if (dbg == 1) {
+        color = albedo;
+    } else if (dbg == 2) {
+        color = n * 0.5 + 0.5;
+    } else if (dbg == 3) {
+        color = vec3(roughness);
+    } else if (dbg == 4) {
+        color = vec3(ao);
+    } else if (dbg == 5) {
+        color = vec3(wear, gully_mask, ridge_mask);
     }
 
     o_hdr_color = vec4(max(color, vec3(0.0)), 1.0);

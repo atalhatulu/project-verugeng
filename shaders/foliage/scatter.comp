@@ -27,7 +27,7 @@ layout(std430, set = 0, binding = 5) writeonly buffer InstanceBuf {
 } u_instances;
 
 layout(std430, set = 0, binding = 6) buffer IndirectBuf {
-    DrawIndexedIndirectCommand cmds[13];
+    DrawIndexedIndirectCommand cmds[14];
 } u_indirect;
 
 layout(std430, set = 0, binding = 7) buffer CountBuf {
@@ -65,6 +65,24 @@ float grove_noise(vec2 p) {
     return n;
 }
 
+// Match clipmap.vert 9-tap tent pre-filter so boulders/trees sit flush on coarse LOD rings.
+float sample_filtered_height(vec2 uv, float eff_cell, float world_size) {
+    if (eff_cell <= 2.0) {
+        return texture(u_heightmap, uv).r;
+    }
+    float d = (eff_cell * 0.95) / world_size;
+    float h = texture(u_heightmap, uv).r * 0.25;
+    h += texture(u_heightmap, clamp(uv + vec2(d, 0.0), 0.0, 1.0)).r * 0.125;
+    h += texture(u_heightmap, clamp(uv + vec2(-d, 0.0), 0.0, 1.0)).r * 0.125;
+    h += texture(u_heightmap, clamp(uv + vec2(0.0, d), 0.0, 1.0)).r * 0.125;
+    h += texture(u_heightmap, clamp(uv + vec2(0.0, -d), 0.0, 1.0)).r * 0.125;
+    h += texture(u_heightmap, clamp(uv + vec2(d, d), 0.0, 1.0)).r * 0.0625;
+    h += texture(u_heightmap, clamp(uv + vec2(-d, d), 0.0, 1.0)).r * 0.0625;
+    h += texture(u_heightmap, clamp(uv + vec2(d, -d), 0.0, 1.0)).r * 0.0625;
+    h += texture(u_heightmap, clamp(uv + vec2(-d, -d), 0.0, 1.0)).r * 0.0625;
+    return h;
+}
+
 void main() {
     uint gid = gl_GlobalInvocationID.x;
     uint total = pc.grid_side * pc.grid_side;
@@ -73,7 +91,7 @@ void main() {
     }
 
     if (gid == 0u && pc.archetype == 0u) {
-        u_count.draw_count = 8u;
+        u_count.draw_count = 9u;
     }
 
     uint gx = gid % pc.grid_side;
@@ -100,7 +118,13 @@ void main() {
         return;
     }
 
-    float h = texture(u_heightmap, uv).r;
+    float dist_cheb = max(abs(world_xz.x - cam_pos.x), abs(world_xz.y - cam_pos.z));
+    float ring0_half = u_terrain.clipmap_params.x * u_terrain.clipmap_params.y * 0.5;
+    float eff_cell = max(
+        u_terrain.clipmap_params.x,
+        u_terrain.clipmap_params.x * (dist_cheb / max(ring0_half * 0.75, 1.0))
+    );
+    float h = sample_filtered_height(uv, eff_cell, world_size);
     vec4 nw = texture(u_normal_wear, uv);
     vec3 n = normalize(nw.xyz);
     float wear = nw.w;
@@ -145,6 +169,9 @@ void main() {
         } else if ((wear > 0.51 || slope > 0.28) && h < 440.0 && slope < 0.65) {
             keep = (c_rock > 0.44) && (r > 0.52);
             biome_var = 0.50;
+        } else if (wear < 0.44 && slope > 0.18 && h < 420.0) {
+            keep = (c_rock > 0.38) && (r > 0.48);
+            biome_var = 0.50;
         } else if (h > water_level + 5.8 && h < 360.0 && slope < 0.52) {
             keep = (c_rock > 0.62) && (r > 0.76);
             biome_var = 0.84;
@@ -152,10 +179,27 @@ void main() {
         float h_s = hash21(cell_id + vec2(2.9, 6.1));
         scale = mix(0.75, (wear > 0.58 ? 4.2 : 3.4), h_s * h_s);
         sink = -0.38 * scale;
+        sink -= 0.08 * max(eff_cell - 2.0, 0.0) * (slope + max(wear - 0.45, 0.0));
+    } else if (pc.archetype == 8u) {
+        // Near-field Nordic meadow grass tufts (zero cost when flying high).
+        float dist3d = length(vec3(world_xz.x, h, world_xz.y) - cam_pos);
+        if (dist3d > 35.0) {
+            return;
+        }
+        float clump_g = grove_noise(world_xz * 0.085);
+        float grove_macro = grove_noise(world_xz * 0.0038);
+        float density = clump_g - grove_macro * 0.14;
+        keep = (h > water_level + 2.4) && (h < 275.0) && (slope < 0.38) && (wear < 0.64)
+            && (density > 0.08) && (r > mix(0.28, 0.02, clamp(density, 0.0, 1.0)));
+        float hs = hash21(cell_id + vec2(5.3, 9.7));
+        scale = mix(0.80, 1.45, hs) * (1.0 - smoothstep(22.0, 35.0, dist3d));
+        sink = -0.05;
+        biome_var = clamp(hash21(cell_id + vec2(41.2, 17.6)) + clump_g * 0.25 - 0.12, 0.0, 1.0);
     } else {
-        // Nordic shrub clusters.
+        // Nordic shrub clusters (enriched in moist valleys and beneath spruce groves).
+        float grove_s = grove_noise(world_xz * 0.0038) * 0.5 + (wear < 0.50 ? 0.25 : 0.0);
         keep = (h > water_level + 2.2) && (h < 335.0) && (slope < 0.46)
-            && (r > mix(0.78, 0.26, grove_noise(world_xz * 0.024 + vec2(23.1, 7.8))));
+            && (r > mix(0.76, 0.18, clamp(grove_noise(world_xz * 0.024 + vec2(23.1, 7.8)) * 0.65 + grove_s * 0.35, 0.0, 1.0)));
         scale = mix(0.65, 1.45, hash21(cell_id + vec2(11.3, 2.5)))
             * mix(1.0, 0.65, smoothstep(0.28, 0.46, slope));
         sink = -0.22 * scale;
@@ -167,22 +211,29 @@ void main() {
     }
 
     // Bounding-sphere frustum check in clip space.
-    float bound_r = (pc.archetype == 0u) ? (6.8 * scale) : ((pc.archetype == 6u) ? (3.2 * scale) : (2.2 * scale));
-    float center_y = (pc.archetype == 0u) ? (h + 4.8 * scale) : ((pc.archetype == 6u) ? (h + 0.8 * scale) : (h + 0.6 * scale));
-    vec4 clip = u_frame.view_proj * vec4(world_xz.x, center_y, world_xz.y, 1.0);
-    if (clip.w < -bound_r) {
-        return;
-    }
-    if (clip.w > 0.1) {
-        vec2 ndc = clip.xy / clip.w;
-        float pad = (bound_r / clip.w) * 1.65;
-        if (abs(ndc.x) > 1.08 + pad || abs(ndc.y) > 1.08 + pad) {
+    // Keep nearby shadow-casting trees and boulders alive so panning never pops shadows.
+    bool is_shadow_caster = (pc.archetype == 0u) || (pc.archetype == 6u);
+    bool skip_frustum = is_shadow_caster && (dist < 70.0);
+    if (!skip_frustum) {
+        float bound_r = (pc.archetype == 0u) ? (6.8 * scale) : ((pc.archetype == 6u) ? (3.2 * scale) : (2.2 * scale));
+        float center_y = (pc.archetype == 0u) ? (h + 4.8 * scale) : ((pc.archetype == 6u) ? (h + 0.8 * scale) : (h + 0.6 * scale));
+        vec4 clip = u_frame.view_proj * vec4(world_xz.x, center_y, world_xz.y, 1.0);
+        if (clip.w < -bound_r) {
             return;
+        }
+        if (clip.w > 0.1) {
+            vec2 ndc = clip.xy / clip.w;
+            float pad = (bound_r / clip.w) * 1.65;
+            float horiz_limit = (is_shadow_caster && dist < 240.0) ? 1.45 : 1.08;
+            if (abs(ndc.x) > horiz_limit + pad || abs(ndc.y) > 1.08 + pad) {
+                return;
+            }
         }
     }
 
     // Conservative current-frame reversed-Z occlusion culling against terrain depth pre-pass.
-    if (dist > 45.0) {
+    float occ_min_dist = is_shadow_caster ? 70.0 : 45.0;
+    if (pc.archetype != 8u && dist > occ_min_dist) {
         float top_h = (pc.archetype == 0u) ? (11.2 * scale) : ((pc.archetype == 6u) ? (2.6 * scale) : (1.5 * scale));
         float side_r = (pc.archetype == 0u) ? (2.8 * scale) : ((pc.archetype == 6u) ? (1.8 * scale) : (1.5 * scale));
         vec3 occ_pts[3] = vec3[3](
@@ -215,9 +266,39 @@ void main() {
             target_arch = uint(floor(hash21(cell_id + vec2(31.7, 11.9)) * 4.0)) & 3u;
         } else if (dist < 345.0) {
             target_arch = 4u;
-        } else {
+        } else if (pc.archetype == 8u) {
+        // Near-field Nordic meadow grass tufts (zero cost when flying high).
+        float dist3d = length(vec3(world_xz.x, h, world_xz.y) - cam_pos);
+        if (dist3d > 38.0) {
+            return;
+        }
+        float clump_g = grove_noise(world_xz * 0.085);
+        float grove_macro = grove_noise(world_xz * 0.0038);
+        float density = clump_g - grove_macro * 0.18;
+        keep = (h > water_level + 2.4) && (h < 275.0) && (slope < 0.36) && (wear < 0.60)
+            && (density > 0.22) && (r > mix(0.62, 0.08, clamp(density, 0.0, 1.0)));
+        float hs = hash21(cell_id + vec2(5.3, 9.7));
+        scale = mix(0.68, 1.35, hs) * (1.0 - smoothstep(24.0, 38.0, dist3d));
+        sink = -0.05;
+        biome_var = clamp(hash21(cell_id + vec2(41.2, 17.6)) + clump_g * 0.25 - 0.12, 0.0, 1.0);
+    } else {
             target_arch = 5u;
         }
+    } else if (pc.archetype == 8u) {
+        // Near-field Nordic meadow grass tufts (zero cost when flying high).
+        float dist3d = length(vec3(world_xz.x, h, world_xz.y) - cam_pos);
+        if (dist3d > 38.0) {
+            return;
+        }
+        float clump_g = grove_noise(world_xz * 0.085);
+        float grove_macro = grove_noise(world_xz * 0.0038);
+        float density = clump_g - grove_macro * 0.18;
+        keep = (h > water_level + 2.4) && (h < 275.0) && (slope < 0.36) && (wear < 0.60)
+            && (density > 0.22) && (r > mix(0.62, 0.08, clamp(density, 0.0, 1.0)));
+        float hs = hash21(cell_id + vec2(5.3, 9.7));
+        scale = mix(0.68, 1.35, hs) * (1.0 - smoothstep(24.0, 38.0, dist3d));
+        sink = -0.05;
+        biome_var = clamp(hash21(cell_id + vec2(41.2, 17.6)) + clump_g * 0.25 - 0.12, 0.0, 1.0);
     } else {
         target_arch = pc.archetype;
     }
@@ -228,13 +309,13 @@ void main() {
     }
 
     if (pc.archetype == 0u && target_arch < 5u) {
-        atomicMax(u_indirect.cmds[8u + target_arch].instanceCount, local_idx + 1u);
+        atomicMax(u_indirect.cmds[9u + target_arch].instanceCount, local_idx + 1u);
     }
 
     uint write_idx = target_arch * pc.max_per_type + local_idx;
     float yaw = hash21(cell_id + vec2(13.7, 5.1)) * 6.2831853;
 
-    if (pc.archetype == 6u || pc.archetype == 7u) {
+    if (pc.archetype == 6u || pc.archetype == 7u || pc.archetype == 8u) {
         uint qx = uint(clamp((n.x * 0.7 + 0.5) * 63.0, 0.0, 63.0));
         uint qz = uint(clamp((n.z * 0.7 + 0.5) * 63.0, 0.0, 63.0));
         biome_var = 2.0 + float(qx * 64u + qz) + clamp(biome_var, 0.0, 0.95);

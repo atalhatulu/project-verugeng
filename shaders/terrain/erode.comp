@@ -41,7 +41,7 @@ void main() {
         avg8 += neighbor * weights[i];
 
         float dist = cell_m * dists[i];
-        float talus = dist * 0.58;
+        float talus = dist * 0.64;
         float diff = h - neighbor;
         if (diff > talus) {
             total_excess += (diff - talus) * weights[i];
@@ -50,8 +50,8 @@ void main() {
         }
     }
 
-    // 1. 8-neighbor thermal talus transport.
-    float delta = (deposit - total_excess) * 0.42;
+    // 1. 8-neighbor thermal talus transport (preserves steep granite faces ~32.6 deg repose).
+    float delta = (deposit - total_excess) * 0.32;
 
     // 2. Hydraulic stream-power incision & alluvial valley deposition.
     float gx = (nh[1] - nh[0]) / max(2.0 * cell_m, 0.1);
@@ -60,17 +60,20 @@ void main() {
 
     // Positive concavity means cell sits in a converging gully/channel.
     float concavity = avg8 - h;
-    float channel_mask = smoothstep(0.0, cell_m * 0.24, concavity);
-    float incision = channel_mask * smoothstep(0.22, 0.75, slope) * cell_m * 0.008;
-    float alluvium = channel_mask * (1.0 - smoothstep(0.12, 0.30, slope)) * concavity * 0.14;
+    float channel_mask = smoothstep(0.0, cell_m * 0.18, concavity);
+    float ridge_protect = 1.0 - smoothstep(-cell_m * 0.08, -cell_m * 0.32, concavity);
+    float incision = channel_mask * smoothstep(0.18, 0.72, slope) * cell_m * 0.022;
+    float alluvium = channel_mask * (1.0 - smoothstep(0.10, 0.28, slope)) * concavity * 0.18;
 
-    delta += alluvium - incision;
+    delta += (alluvium - incision) * ridge_protect;
 
-    // Slight ridge preservation smoothing against checkerboard/sawtooth noise.
+    // Clamp max per-step change; only damp extreme 1-texel numerical spikes (no global blur).
     float max_step = cell_m * 0.28;
     delta = clamp(delta, -max_step, max_step);
     float next_h = h + delta;
-    next_h = mix(next_h, avg8, 0.025);
+    if (abs(h - avg8) > cell_m * 0.55) {
+        next_h = mix(next_h, avg8, 0.08);
+    }
 
     imageStore(o_dst_height, coord, vec4(next_h, 0.0, 0.0, 0.0));
 }

@@ -54,6 +54,7 @@ pub struct VulkanContext {
     pub hdr_format: vk::Format,
     pub device_name: String,
     pub wireframe_supported: bool,
+    pub anisotropy_supported: bool,
     pub validation_enabled: bool,
     pub validation: ValidationCounters,
     allocator_dropped: bool,
@@ -165,8 +166,10 @@ impl VulkanContext {
             .shader_demote_to_helper_invocation(true);
         let supported_features = unsafe { instance.get_physical_device_features(physical_device) };
         let wireframe_supported = supported_features.fill_mode_non_solid == vk::TRUE;
-        let features =
-            vk::PhysicalDeviceFeatures::default().fill_mode_non_solid(wireframe_supported);
+        let anisotropy_supported = supported_features.sampler_anisotropy == vk::TRUE;
+        let features = vk::PhysicalDeviceFeatures::default()
+            .fill_mode_non_solid(wireframe_supported)
+            .sampler_anisotropy(anisotropy_supported);
 
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_info)
@@ -210,6 +213,7 @@ impl VulkanContext {
             hdr_format,
             device_name,
             wireframe_supported,
+            anisotropy_supported,
             validation_enabled: validation_available,
             validation,
             allocator_dropped: false,

@@ -232,12 +232,9 @@ impl ShadowSystem {
         let cam_moved = (dx * dx + dz * dz) > (20.0 * 20.0);
         let force_all =
             !self.initialized || !draw_enabled || dot_sun < 0.002_f32.cos() || cam_moved;
+        let _ = frame_counter;
         let was_initialized = self.initialized;
-        let update = [
-            true,
-            force_all || frame_counter.is_multiple_of(2),
-            force_all || frame_counter.is_multiple_of(4),
-        ];
+        let update = [true, true, true];
         if force_all {
             self.initialized = true;
             self.last_sun_dir = sun_dir;

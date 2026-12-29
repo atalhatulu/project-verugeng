@@ -20,6 +20,7 @@ pub enum KeyAction {
     UnlockOrExit,
     ToggleCursorLock,
     ToggleHud,
+    ToggleMenu,
     ReloadShaders,
 }
 
@@ -27,6 +28,7 @@ pub enum KeyAction {
 pub struct InputState {
     keys: HashSet<KeyCode>,
     pub cursor_locked: bool,
+    pub cursor_pos: (f32, f32),
     right_mouse_down: bool,
     mouse_delta: (f32, f32),
     last_space_press: Option<Instant>,
@@ -66,6 +68,16 @@ impl InputState {
                         }
                         KeyCode::F5 => {
                             return KeyAction::ReloadShaders;
+                        }
+                        KeyCode::KeyM => {
+                            return KeyAction::ToggleMenu;
+                        }
+                        KeyCode::KeyC | KeyCode::F6 => {
+                            scene.dof_enabled = !scene.dof_enabled;
+                            log::info!(
+                                "DoF / Autofocus mode (C): {}",
+                                if scene.dof_enabled { "ON" } else { "OFF" }
+                            );
                         }
                         KeyCode::KeyG => {
                             scene.show_terrain = !scene.show_terrain;
@@ -120,6 +132,10 @@ impl InputState {
             self.mouse_delta.0 += dx as f32;
             self.mouse_delta.1 += dy as f32;
         }
+    }
+
+    pub fn on_cursor_moved(&mut self, x: f64, y: f64) {
+        self.cursor_pos = (x as f32, y as f32);
     }
 
     pub fn apply_to_scene(&mut self, scene: &mut SceneState, dt_sec: f32) {

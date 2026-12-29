@@ -66,9 +66,10 @@ void main() {
     vec3 rd = normalize(far_pt.xyz / far_pt.w - u_frame.camera_pos_and_near.xyz);
     vec3 world_pos = u_frame.camera_pos_and_near.xyz + rd * dist;
 
-    // Height-exponential alpine valley mist.
-    float height_falloff = exp(-max(world_pos.y - 195.0, 0.0) * 0.0075);
-    float density = 0.00014 * height_falloff;
+    // Two-component physical alpine aerial perspective: valley mist + Rayleigh air haze.
+    float valley_mist = 0.00011 * exp(-max(world_pos.y - 190.0, 0.0) * 0.0045);
+    float air_haze = 0.00015 * exp(-max(world_pos.y - 180.0, 0.0) * 0.00085);
+    float density = valley_mist + air_haze;
 
     vec3 sun_dir = normalize(u_frame.sun_dir_and_intensity.xyz);
     float vis = sample_csm_visibility(world_pos, dist);
@@ -76,8 +77,8 @@ void main() {
     vec3 sun_t = texture(u_transmittance, transmittance_uv(r_cam, sun_dir.y)).rgb;
     float phase = min(hg_phase(dot(rd, sun_dir), 0.62), 1.8);
 
-    vec3 sky_amb = texture(u_sky_view, sky_view_uv(vec3(rd.x, max(rd.y, 0.05), rd.z))).rgb;
-    vec3 in_scatter = (sun_t * vis * phase * 1.15 + sky_amb * 0.10) * density;
+    vec3 sky_amb = texture(u_sky_view, sky_view_uv(vec3(rd.x, max(rd.y, 0.06), rd.z))).rgb;
+    vec3 in_scatter = (sun_t * vis * phase * 0.88 + sky_amb * 0.42) * density;
 
     imageStore(o_raw_vol, coord, vec4(in_scatter, density));
 }

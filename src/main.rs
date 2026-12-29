@@ -6,7 +6,10 @@ use verugeng::app::window_app::run_windowed;
 use verugeng::core::config::EngineConfig;
 
 fn main() -> ExitCode {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,calloop::loop_logic=error"),
+    )
+    .init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let config = EngineConfig::default();
@@ -26,6 +29,11 @@ fn main() -> ExitCode {
     let initial_time_hours = parse_time_hours(&args);
     let camera_override = parse_camera_override(&args);
     let tree_lab = args.iter().any(|a| a == "--tree-lab");
+    let enable_dof = args.iter().any(|a| a == "--dof");
+    let walk_mode = args.iter().any(|a| a == "--walk");
+    let no_crosshair = args.iter().any(|a| a == "--no-crosshair");
+    let open_menu = args.iter().any(|a| a == "--menu");
+    let debug_view = parse_debug_view(&args);
     match run_windowed(
         config,
         smoke_frames,
@@ -33,6 +41,11 @@ fn main() -> ExitCode {
         initial_time_hours,
         camera_override,
         tree_lab,
+        enable_dof,
+        walk_mode,
+        no_crosshair,
+        open_menu,
+        debug_view,
     ) {
         Ok(outcome) => {
             log::info!(
@@ -47,6 +60,29 @@ fn main() -> ExitCode {
             log::error!("engine failed: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn parse_debug_view(args: &[String]) -> Option<verugeng::scene::world::DebugViewMode> {
+    use verugeng::scene::world::DebugViewMode;
+    let mut iter = args.iter();
+    let raw = loop {
+        let arg = iter.next()?;
+        if arg == "--debug-view" {
+            break iter.next()?.as_str();
+        }
+        if let Some(rest) = arg.strip_prefix("--debug-view=") {
+            break rest;
+        }
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "off" => Some(DebugViewMode::Off),
+        "albedo" => Some(DebugViewMode::Albedo),
+        "normal" => Some(DebugViewMode::Normal),
+        "rough" | "roughness" => Some(DebugViewMode::Roughness),
+        "ao" => Some(DebugViewMode::Ao),
+        "wear" | "erosion" => Some(DebugViewMode::Wear),
+        _ => None,
     }
 }
 

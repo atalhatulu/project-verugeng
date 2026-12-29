@@ -14,10 +14,20 @@ layout(std430, set = 0, binding = 4) readonly buffer ExposureState {
     float _pad0;
     float _pad1;
 } u_exp;
+layout(set = 0, binding = 5) uniform sampler2D u_depth;
+layout(set = 0, binding = 6) uniform sampler2D u_dof_bokeh;
+layout(std430, set = 0, binding = 7) readonly buffer DofFocusState {
+    float focus_dist;
+    float coc_scale;
+    float _pad0;
+    float _pad1;
+} u_dof;
 
 layout(push_constant) uniform TonemapPush {
     uint encode_srgb;
     float exposure_override;
+    float inspect_dof_strength; // 0.0 in free-flight, ~0.45 in tree_lab_mode
+    float _pad;
 } u_push;
 
 // Blender 4.0 / Troy Sobotka AgX approximation with Punchy look.
@@ -81,20 +91,73 @@ float hash12(vec2 p) {
     return fract((p3.x + p3.y) * p3.z);
 }
 
+float linear_depth_dof(float d) {
+    if (d <= 1e-5) {
+        return 800.0;
+    }
+    float near_m = max(u_frame.camera_pos_and_near.w, 0.05);
+    return clamp(near_m / d, 0.5, 800.0);
+}
+
+vec3 sample_inspect_dof(vec2 uv, float strength) {
+    vec3 sharp_hdr = texture(u_hdr_color, uv).rgb;
+    if (strength <= 0.001) {
+        return sharp_hdr;
+    }
+
+    float focus_dist = max(u_dof.focus_dist, 1.2);
+    float coc_scale = max(u_dof.coc_scale, 0.001);
+    ivec2 depth_size = textureSize(u_depth, 0);
+    ivec2 px = clamp(ivec2(gl_FragCoord.xy), ivec2(0), depth_size - 1);
+    float center_dist = linear_depth_dof(texelFetch(u_depth, px, 0).r);
+    float raw_coc = clamp(((center_dist - focus_dist) / max(center_dist, 0.5)) * coc_scale, -1.0, 1.0);
+    float abs_coc = pow(abs(raw_coc), 1.25);
+
+    vec4 dof = texture(u_dof_bokeh, uv);
+    float bg_blend = smoothstep(0.10, 0.58, abs_coc);
+    float fg_blend = smoothstep(0.14, 0.68, dof.a);
+    float blend = min(max(bg_blend, fg_blend), 0.85);
+    return mix(sharp_hdr, dof.rgb, clamp(blend * strength, 0.0, 1.0));
+}
+
 void main() {
-    vec3 hdr = texture(u_hdr_color, v_uv).rgb;
+    vec3 hdr = sample_inspect_dof(v_uv, u_push.inspect_dof_strength);
     vec3 bloom = texture(u_bloom, v_uv).rgb;
-    vec3 combined = hdr + bloom * 0.045;
+    vec3 combined = hdr + bloom * vec3(1.06, 0.98, 0.92) * 0.026;
     float ev = u_atmo.ground_albedo_and_exposure.w + u_push.exposure_override;
     float auto_exp = clamp(u_exp.current_exposure, 0.25, 4.0);
     vec3 exposed = combined * auto_exp * exp2(ev);
 
+    // Smooth luminance-preserving highlight roll-off before AgX inset.
+    float lum = dot(exposed, vec3(0.2126, 0.7152, 0.0722));
+    const float knee = 1.5;
+    if (lum > knee) {
+        float new_lum = knee + (lum - knee) / (1.0 + (lum - knee) / 10.5);
+        exposed *= new_lum / max(lum, 1e-4);
+    }
+
     // AgX output is encoded in display gamma ~2.2 space.
     vec3 display_rgb = agx_tonemap(exposed);
 
+    // Soft optical vignette (< 8% corner darkening).
+    vec2 p = v_uv * 2.0 - 1.0;
+    p.x *= u_frame.resolution_and_time.x / max(u_frame.resolution_and_time.y, 1.0) * 0.5625;
+    float vig = 1.0 - 0.075 * smoothstep(0.35, 1.35, dot(p, p));
+    display_rgb *= vig;
+
+    // Luminance-masked fine animated film grain (breaks sky/water banding).
+    float display_luma = dot(display_rgb, vec3(0.2126, 0.7152, 0.0722));
+    float frame_seed = fract(u_frame.jitter_and_dt.w * 0.61803399);
+    float grain_n = hash12(gl_FragCoord.xy + frame_seed * 173.0)
+                  + hash12(gl_FragCoord.xy - frame_seed * 97.0)
+                  - 1.0;
+    float grain_mask = smoothstep(0.02, 0.14, display_luma)
+                     * (1.0 - smoothstep(0.55, 0.92, display_luma));
+    float grain = grain_n * grain_mask * 0.0055;
+
     // Subtle dithering prevents visible 8-bit banding across sky gradients.
     float dither = (hash12(gl_FragCoord.xy) - 0.5) / 255.0;
-    display_rgb = clamp(display_rgb + vec3(dither), 0.0, 1.0);
+    display_rgb = clamp(display_rgb + vec3(grain + dither), 0.0, 1.0);
 
     vec3 out_rgb = (u_push.encode_srgb == 1u)
         ? linear_to_srgb(pow(display_rgb, vec3(2.2)))

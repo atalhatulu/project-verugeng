@@ -1,0 +1,50 @@
+#version 460
+
+#include "frame_constants.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1) uniform sampler2D u_depth;
+layout(std430, set = 0, binding = 2) buffer DofFocusState {
+    float focus_dist;
+    float coc_scale;
+    float _pad0;
+    float _pad1;
+} u_dof;
+
+void main() {
+    float near_m = max(u_frame.camera_pos_and_near.w, 0.05);
+    float sum_d = 0.0;
+    float sum_w = 0.0;
+
+    // 3x3 center-weighted reticle around (0.5, 0.5) covering ~3% of viewport.
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec2 uv = vec2(0.5) + vec2(float(x), float(y)) * 0.015;
+            float d = texture(u_depth, uv).r;
+            if (d > 1e-5) {
+                float dist = clamp(near_m / d, 1.2, 450.0);
+                float w = (x == 0 && y == 0) ? 2.0 : 1.0;
+                sum_d += dist * w;
+                sum_w += w;
+            }
+        }
+    }
+
+    float target_dist = (sum_w > 0.0) ? (sum_d / sum_w) : 450.0;
+    float dt = max(u_frame.jitter_and_dt.z, 0.001);
+
+    float next_focus;
+    if (u_dof.focus_dist <= 0.0) {
+        next_focus = target_dist;
+    } else {
+        float cur_log = log2(clamp(u_dof.focus_dist, 1.2, 450.0));
+        float tgt_log = log2(clamp(target_dist, 1.2, 450.0));
+        float adapt = 1.0 - exp(-dt * 5.5);
+        float delta = clamp((tgt_log - cur_log) * adapt, -2.5 * dt, 2.5 * dt);
+        next_focus = clamp(exp2(cur_log + delta), 1.2, 450.0);
+    }
+
+    u_dof.focus_dist = next_focus;
+    u_dof.coc_scale = 8.5 / (next_focus + 6.0);
+}

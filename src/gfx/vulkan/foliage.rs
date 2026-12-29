@@ -35,8 +35,8 @@ const FOLIAGE_SHADOW_FRAG_SPV: &[u8] = include_bytes!(concat!(
 ));
 
 pub const MAX_INSTANCES_PER_TYPE: u32 = 16384;
-const ARCHETYPE_COUNT: usize = 8;
-const INDIRECT_CMD_COUNT: usize = 13;
+const ARCHETYPE_COUNT: usize = 9;
+const INDIRECT_CMD_COUNT: usize = 14;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -127,6 +127,9 @@ impl FoliageSystem {
         weather_view: vk::ImageView,
         weather_sampler: vk::Sampler,
         depth_view: vk::ImageView,
+        pbr_albedo_view: vk::ImageView,
+        pbr_norm_orm_view: vk::ImageView,
+        pbr_sampler: vk::Sampler,
         wireframe_supported: bool,
     ) -> Result<Self, EngineError> {
         let (verts, indices, base_cmds) = build_procedural_meshes();
@@ -326,7 +329,7 @@ impl FoliageSystem {
 
         let bark_pixels = build_spruce_bark_texture();
         let bark_extent = vk::Extent2D {
-            width: 256,
+            width: 512,
             height: 512,
         };
         let bark_tex = GpuImage::new(
@@ -457,8 +460,8 @@ impl FoliageSystem {
 
         let rock_pixels = build_granite_rock_texture();
         let rock_extent = vk::Extent2D {
-            width: 256,
-            height: 256,
+            width: 512,
+            height: 512,
         };
         let rock_tex = GpuImage::new(
             device,
@@ -721,7 +724,7 @@ impl FoliageSystem {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 40,
+                descriptor_count: 44,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -783,6 +786,8 @@ impl FoliageSystem {
                 b_desc(14, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
                 b_desc(15, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
                 b_desc(16, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
+                b_desc(17, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
+                b_desc(18, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
             ],
         )?;
         let draw_pipe_layout = create_pipe_layout(device, draw_layout, &[])?;
@@ -847,6 +852,8 @@ impl FoliageSystem {
         let bark_info = [img_info(bark_sampler, bark_tex.view)];
         let rock_info = [img_info(bark_sampler, rock_tex.view)];
         let impostor_info = [img_info(branch_sampler, impostor_tex.view)];
+        let pbr_albedo_info = [img_info(pbr_sampler, pbr_albedo_view)];
+        let pbr_norm_orm_info = [img_info(pbr_sampler, pbr_norm_orm_view)];
         let depth_info = [vk::DescriptorImageInfo {
             sampler: depth_sampler,
             image_view: depth_view,
@@ -881,6 +888,8 @@ impl FoliageSystem {
                 w_samp(draw_sets[i], 14, &bark_info),
                 w_samp(draw_sets[i], 15, &impostor_info),
                 w_samp(draw_sets[i], 16, &rock_info),
+                w_samp(draw_sets[i], 17, &pbr_albedo_info),
+                w_samp(draw_sets[i], 18, &pbr_norm_orm_info),
             ];
             unsafe { device.update_descriptor_sets(&sw, &[]) };
         }
@@ -940,6 +949,7 @@ impl FoliageSystem {
         cmd: vk::CommandBuffer,
         frame_idx: usize,
         cam_xz: [f32; 2],
+        include_grass: bool,
     ) {
         // Reset instanceCount fields while keeping index/vertex offsets intact.
         unsafe {
@@ -979,8 +989,12 @@ impl FoliageSystem {
             (0u32, 6.2_f32, 256u32),
             (6u32, 8.0_f32, 144u32),
             (7u32, 5.0_f32, 168u32),
+            (8u32, 0.36_f32, 192u32),
         ];
         for (archetype, spacing, side) in passes {
+            if archetype == 8 && !include_grass {
+                continue;
+            }
             let push = ScatterPush {
                 center_xz: cam_xz,
                 grid_spacing: spacing,
@@ -1282,7 +1296,7 @@ impl FoliageSystem {
                     (0u64, 4u32)
                 } else {
                     (
-                        (8 * std::mem::size_of::<DrawIndexedIndirectCommand>()) as u64,
+                        (9 * std::mem::size_of::<DrawIndexedIndirectCommand>()) as u64,
                         5u32,
                     )
                 };
@@ -1522,19 +1536,31 @@ fn build_procedural_meshes() -> (
     };
 
     // 7: Nordic Shrub Cluster (14-card / 28-tri splayed dome reusing u_branch_tex)
-    let grass_fi = indices.len() as u32;
+    let shrub_fi = indices.len() as u32;
     push_nordic_shrub_cluster(&mut verts, &mut indices);
-    let grass_ic = indices.len() as u32 - grass_fi;
+    let shrub_ic = indices.len() as u32 - shrub_fi;
     cmds[7] = DrawIndexedIndirectCommand {
-        index_count: grass_ic,
+        index_count: shrub_ic,
         instance_count: 0,
-        first_index: grass_fi,
+        first_index: shrub_fi,
         vertex_offset: 0,
         first_instance: 7 * MAX_INSTANCES_PER_TYPE,
     };
 
+    // 8: 3D Grass Clump (7 curved, tapered blades = 35 tris, zero discard)
+    let grass_fi = indices.len() as u32;
+    push_grass_clump(&mut verts, &mut indices);
+    let grass_ic = indices.len() as u32 - grass_fi;
+    cmds[8] = DrawIndexedIndirectCommand {
+        index_count: grass_ic,
+        instance_count: 0,
+        first_index: grass_fi,
+        vertex_offset: 0,
+        first_instance: 8 * MAX_INSTANCES_PER_TYPE,
+    };
+
     for arch in 0..5usize {
-        cmds[8 + arch] = DrawIndexedIndirectCommand {
+        cmds[9 + arch] = DrawIndexedIndirectCommand {
             index_count: cmds[5].index_count,
             instance_count: 0,
             first_index: cmds[5].first_index,
@@ -1736,7 +1762,7 @@ fn build_spruce_branch_texture() -> Vec<u8> {
 }
 
 fn build_granite_rock_texture() -> Vec<u8> {
-    let size = 256usize;
+    let size = 512usize;
     let mut px = vec![0u8; size * size * 4];
 
     let hash2 = |ix: i32, iy: i32, seed: u32| -> (f32, f32) {
@@ -1801,10 +1827,10 @@ fn build_granite_rock_texture() -> Vec<u8> {
     };
 
     let ridged_fbm = |u: f32, v: f32| -> f32 {
-        let r1 = 1.0 - (value_noise_tile(u, v, 8, 17) * 2.0 - 1.0).abs();
-        let r2 = 1.0 - (value_noise_tile(u, v, 16, 43) * 2.0 - 1.0).abs();
-        let r3 = 1.0 - (value_noise_tile(u, v, 32, 91) * 2.0 - 1.0).abs();
-        (r1 * 0.52 + r2 * 0.30 + r3 * 0.18).clamp(0.0, 1.0)
+        let r1 = 1.0 - (value_noise_tile(u, v, 16, 17) * 2.0 - 1.0).abs();
+        let r2 = 1.0 - (value_noise_tile(u, v, 32, 43) * 2.0 - 1.0).abs();
+        let r3 = 1.0 - (value_noise_tile(u, v, 64, 91) * 2.0 - 1.0).abs();
+        (r1 * 0.50 + r2 * 0.30 + r3 * 0.20).clamp(0.0, 1.0)
     };
 
     let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
@@ -1817,41 +1843,60 @@ fn build_granite_rock_texture() -> Vec<u8> {
             let u = x as f32 / size as f32;
             let v = y as f32 / size as f32;
 
-            // Tileable Voronoi/Worley cellular facets (period 6 and 12)
-            let w6 = worley_edge(u, v, 6, 101);
-            let w12 = worley_edge(u, v, 12, 211);
-            let crack6 = smoothstep(0.0, 0.16, w6);
-            let crack12 = smoothstep(0.0, 0.14, w12);
-            let cell_block = (crack6 * 0.68 + crack12 * 0.32).clamp(0.0, 1.0);
+            // Domain warp so strata and hairline fissures flow organically (never a grid).
+            let wx = (value_noise_tile(u, v, 4, 13) - 0.5) * 0.14
+                + (value_noise_tile(u, v, 8, 29) - 0.5) * 0.06;
+            let wy = (value_noise_tile(u, v, 4, 37) - 0.5) * 0.14
+                + (value_noise_tile(u, v, 8, 61) - 0.5) * 0.06;
+            let wu = (u + wx).rem_euclid(1.0);
+            let wv = (v + wy).rem_euclid(1.0);
 
-            // 3-octave tileable ridged fBm
-            let rfbm = ridged_fbm(u, v);
+            // Layered directional Nordic granite / gneiss foliation & cleavage bands.
+            let strata_macro = value_noise_tile(wu, wv * 2.0, 6, 71);
+            let strata_mid = value_noise_tile(wu, wv * 2.0, 14, 113);
+            let strata_fine = value_noise_tile(wu, wv * 2.0, 28, 157);
+            let strata =
+                (strata_macro * 0.52 + strata_mid * 0.30 + strata_fine * 0.18).clamp(0.0, 1.0);
 
-            // Fine salt-and-pepper mineral speckle (quartz / feldspar / biotite)
+            // Ridged micro-roughness for chiseled granite surface relief.
+            let rfbm = ridged_fbm(wu, wv);
+
+            // Sparse, clustered irregular hairline fissures (not cobblestone Voronoi).
+            let frac_mask = smoothstep(0.42, 0.72, value_noise_tile(u, v, 4, 193));
+            let w_edge = worley_edge(wu, wv, 5, 101);
+            let hairline = smoothstep(0.0, 0.055, w_edge);
+            let fissure = 1.0 - (1.0 - hairline) * frac_mask * 0.85;
+
+            // Fine mineral crystal speckle (subtle quartz / biotite grain at 512x512).
             let sp = hash2(x as i32, y as i32, 733).0;
-            let quartz = smoothstep(0.84, 0.98, sp);
-            let biotite = 1.0 - smoothstep(0.02, 0.16, sp);
+            let quartz = smoothstep(0.82, 0.99, sp) * 0.22;
+            let biotite = (1.0 - smoothstep(0.01, 0.18, sp)) * 0.24;
 
-            // High-contrast POM heightmap (0..1): deep fracture cracks, elevated granite blocks
-            let height = (cell_block * (0.48 + 0.52 * rfbm) + quartz * 0.06 - biotite * 0.08)
+            // High-contrast rock relief alpha for POM & micro-normal perturbation.
+            let height = ((strata * 0.44 + rfbm * 0.56) * (0.28 + 0.72 * fissure) + quartz * 0.12
+                - biotite * 0.10)
                 .clamp(0.0, 1.0);
 
-            // Authentic matte Nordic granite palette:
-            // [32, 34, 38] deep fracture cracks -> [145, 142, 136] weathered feldspar -> [210, 206, 198] quartz flecks
-            let t_mid = (height * 1.15 - 0.10).clamp(0.0, 1.0);
-            let mut r = 32.0 + (145.0 - 32.0) * t_mid;
-            let mut g = 34.0 + (142.0 - 34.0) * t_mid;
-            let mut b = 38.0 + (136.0 - 38.0) * t_mid;
+            // Weathered Nordic granite palette: deep dark slate crevices -> pale granite feldspar.
+            let t_mid = (height * 1.12 - 0.08).clamp(0.0, 1.0);
+            let mut r = 26.0 + (192.0 - 26.0) * t_mid;
+            let mut g = 28.0 + (188.0 - 28.0) * t_mid;
+            let mut b = 32.0 + (180.0 - 32.0) * t_mid;
 
-            // Quartz flecks
-            r += (210.0 - r) * quartz * 0.85;
-            g += (206.0 - g) * quartz * 0.85;
-            b += (198.0 - b) * quartz * 0.85;
+            // Subtle crevice lichen / iron weathering tint.
+            let lichen_m = (1.0 - smoothstep(0.15, 0.65, fissure))
+                * smoothstep(0.35, 0.75, value_noise_tile(u, v, 10, 311));
+            r = r + (74.0 - r) * lichen_m * 0.45;
+            g = g + (78.0 - g) * lichen_m * 0.45;
+            b = b + (58.0 - b) * lichen_m * 0.45;
 
-            // Biotite dark mica specks
-            r *= 1.0 - biotite * 0.45;
-            g *= 1.0 - biotite * 0.45;
-            b *= 1.0 - biotite * 0.45;
+            // Subtle mineral grain modulation.
+            r += (188.0 - r) * quartz;
+            g += (186.0 - g) * quartz;
+            b += (182.0 - b) * quartz;
+            r *= 1.0 - biotite;
+            g *= 1.0 - biotite;
+            b *= 1.0 - biotite;
 
             let i = (y * size + x) * 4;
             px[i] = r.clamp(0.0, 255.0) as u8;
@@ -1864,7 +1909,7 @@ fn build_granite_rock_texture() -> Vec<u8> {
 }
 
 fn build_spruce_bark_texture() -> Vec<u8> {
-    const W: usize = 256;
+    const W: usize = 512;
     const H: usize = 512;
     let mut pixels = vec![0u8; W * H * 4];
 
@@ -1975,7 +2020,7 @@ fn push_spruce_lod(
     var: &SpruceVariant,
     is_lod1: bool,
 ) {
-    let trunk_top = var.height * 0.84;
+    let trunk_top = var.height * 0.94;
     let seed = (var.seed_off * 1000.0) as u32;
     if is_lod1 {
         push_bent_trunk(verts, indices, var.height, var.lean, 5, 5);
@@ -2185,8 +2230,8 @@ fn push_spruce_lod(
         }
     }
 
-    // Seamless tapered spire apex (0.86..1.00 * height) with 3 crossed tapered vertical frond cards
-    let crown_y0 = var.height * 0.86;
+    // Seamless tapered spire apex (0.82..1.00 * height) with 3 crossed tapered vertical frond cards
+    let crown_y0 = var.height * 0.82;
     let crown_y1 = var.height * 1.00;
     let t0 = (crown_y0 / trunk_top).clamp(0.0, 1.0);
     let t1 = (crown_y1 / trunk_top).clamp(0.0, 1.0);
@@ -2245,9 +2290,9 @@ fn push_bent_trunk(
 ) {
     let base = verts.len() as u32;
     let y_min = -0.55_f32;
-    let y_max = height * 0.84;
+    let y_max = height * 0.94;
     let r0 = 0.30_f32;
-    let r1 = 0.025_f32;
+    let r1 = 0.015_f32;
     let c0 = [0.085_f32, 0.058, 0.036];
     let c1 = [0.125_f32, 0.082, 0.050];
 
@@ -2269,8 +2314,9 @@ fn push_bent_trunk(
             0.30 + 0.70 * (y / 1.4).clamp(0.0, 1.0)
         };
         let flare_t = ((0.6 - y) / (0.6 - y_min)).clamp(0.0, 1.0);
-        for i in 0..sides {
-            let a = (i as f32 / sides as f32) * std::f32::consts::TAU;
+        for i in 0..=sides {
+            let u = i as f32 / sides as f32;
+            let a = u * std::f32::consts::TAU;
             let (s, c) = a.sin_cos();
             let ridge = 1.0 + 0.09 * (a * 5.0 + y * 1.9).sin();
             let buttress = 1.0 + 0.58 * flare_t * flare_t * (0.65 + 0.35 * (6.0 * a).cos());
@@ -2286,18 +2332,18 @@ fn push_bent_trunk(
                 pos: [cx + c * r, y, cz + s * r],
                 normal: n.to_array(),
                 color_sway: [col[0], col[1], col[2], sway],
-                uv: [2.0 + (i as f32 / sides as f32) * 2.0, t * 4.0],
+                uv: [2.0 + u, t * 4.0],
             });
         }
     }
 
+    let stride = sides + 1;
     for v in 0..v_segs {
         for i in 0..sides {
-            let ni = (i + 1) % sides;
-            let b0 = base + v * sides + i;
-            let b1 = base + v * sides + ni;
-            let t0 = base + (v + 1) * sides + i;
-            let t1 = base + (v + 1) * sides + ni;
+            let b0 = base + v * stride + i;
+            let b1 = b0 + 1;
+            let t0 = base + (v + 1) * stride + i;
+            let t1 = t0 + 1;
             indices.extend_from_slice(&[b0, b1, t0, t0, b1, t1]);
         }
     }
@@ -2515,9 +2561,9 @@ fn build_spruce_impostor_texture(
                 let rgb = if u >= 1.5 {
                     let bu = (u - 2.0).rem_euclid(1.0);
                     let bv = v.rem_euclid(1.0);
-                    let tx = (bu * 255.0).round() as usize;
+                    let tx = (bu * 511.0).round() as usize;
                     let ty = (bv * 511.0).round() as usize;
-                    let sidx = (ty.min(511) * 256 + tx.min(255)) * 4;
+                    let sidx = (ty.min(511) * 512 + tx.min(511)) * 4;
                     [
                         bark_pixels[sidx] as f32 * 0.78,
                         bark_pixels[sidx + 1] as f32 * 0.78,
@@ -2672,33 +2718,33 @@ fn push_fractured_granite_boulder(verts: &mut Vec<FoliageVertex>, indices: &mut 
         (vs, ts)
     };
 
-    // Subdivide 2x -> 320 triangles
-    let (mut ico_v, ico_t) = subdivide(base_v.to_vec(), base_t.to_vec(), 2);
+    // Subdivide 3x -> 1280 triangles
+    let (mut ico_v, ico_t) = subdivide(base_v.to_vec(), base_t.to_vec(), 3);
 
-    // 10 sharp beveled geological cleavage planes + subtle ridged rock roughness
-    let cuts: [(Vec3, f32); 10] = [
-        (Vec3::new(0.84, 0.46, 0.28).normalize(), 0.62),
-        (Vec3::new(-0.76, 0.54, -0.36).normalize(), 0.60),
-        (Vec3::new(0.18, 0.94, -0.29).normalize(), 0.56),
-        (Vec3::new(-0.26, 0.32, 0.91).normalize(), 0.64),
-        (Vec3::new(0.56, -0.14, -0.81).normalize(), 0.64),
-        (Vec3::new(-0.91, -0.10, 0.40).normalize(), 0.62),
-        (Vec3::new(0.08, -0.96, 0.26).normalize(), 0.52),
-        (Vec3::new(0.42, 0.68, -0.60).normalize(), 0.61),
-        (Vec3::new(-0.48, 0.22, -0.85).normalize(), 0.63),
-        (Vec3::new(0.62, 0.18, 0.76).normalize(), 0.62),
-    ];
+    // 16 sharp plane-clipped granite fracture planes that flatten faces into crisp chiseled slabs
+    let mut cuts: [(Vec3, f32); 16] = [(Vec3::Y, 1.0); 16];
+    for (i, slot) in cuts.iter_mut().enumerate() {
+        let u = variant_hash(427, i as u32, 0);
+        let v = variant_hash(427, i as u32, 1);
+        let w = variant_hash(427, i as u32, 2);
+        let z = u * 2.0 - 1.0;
+        let phi = v * std::f32::consts::TAU;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let pn = Vec3::new(r * phi.cos(), z, r * phi.sin()).normalize();
+        let lim = 0.52 + w * 0.22;
+        *slot = (pn, lim);
+    }
     for p in &mut ico_v {
         let dir = *p;
         // Subtle ridged rock roughness before cleavage cuts
         let r1 = 1.0 - (dir.x * 3.7 + dir.y * 5.3 + dir.z * 2.9).sin().abs();
         let r2 = 1.0 - (dir.x * 7.9 - dir.y * 4.1 + dir.z * 6.7).cos().abs();
-        let disp = (r1 - 0.5) * 0.055 + (r2 - 0.5) * 0.028;
+        let disp = (r1 - 0.5) * 0.045 + (r2 - 0.5) * 0.022;
         *p = dir * (1.0 + disp);
         for &(pn, lim) in &cuts {
             let d = p.dot(pn);
             if d > lim {
-                *p -= pn * (d - lim) * 0.92;
+                *p -= pn * (d - lim) * 0.96;
             }
         }
         // Base skirt extending to y = -0.50 so rocks never float on slopes
@@ -2707,44 +2753,48 @@ fn push_fractured_granite_boulder(verts: &mut Vec<FoliageVertex>, indices: &mut 
         }
     }
 
-    let emit_smooth = |out_v: &mut Vec<FoliageVertex>,
-                       out_i: &mut Vec<u32>,
-                       src_v: &[Vec3],
-                       src_t: &[[usize; 3]]| {
-        let mut normals = vec![Vec3::ZERO; src_v.len()];
+    let emit_faceted = |out_v: &mut Vec<FoliageVertex>,
+                        out_i: &mut Vec<u32>,
+                        src_v: &[Vec3],
+                        src_t: &[[usize; 3]]| {
+        let mut smooth_n = vec![Vec3::ZERO; src_v.len()];
         for tri in src_t {
             let p0 = src_v[tri[0]];
             let p1 = src_v[tri[1]];
             let p2 = src_v[tri[2]];
-            // Area-weighted face normal (cross product without normalizing)
             let wn = (p1 - p0).cross(p2 - p0);
-            normals[tri[0]] += wn;
-            normals[tri[1]] += wn;
-            normals[tri[2]] += wn;
+            smooth_n[tri[0]] += wn;
+            smooth_n[tri[1]] += wn;
+            smooth_n[tri[2]] += wn;
         }
-        let base = out_v.len() as u32;
-        for (p, n_acc) in src_v.iter().zip(normals.iter()) {
-            let n = n_acc.normalize_or_zero();
-            let ao = 0.38 + ((p.y + 0.50) / 1.40).clamp(0.0, 1.0) * (1.0 - 0.38);
-            out_v.push(FoliageVertex {
-                pos: p.to_array(),
-                normal: n.to_array(),
-                color_sway: [ao, ao, ao, 0.0],
-                uv: [-1.0, -1.0],
-            });
+        for n in &mut smooth_n {
+            *n = n.normalize_or_zero();
         }
+        // Emit unshared triangle vertices with 75% flat-face + 25% smooth vertex normals
         for tri in src_t {
-            out_i.extend_from_slice(&[
-                base + tri[0] as u32,
-                base + tri[1] as u32,
-                base + tri[2] as u32,
-            ]);
+            let p0 = src_v[tri[0]];
+            let p1 = src_v[tri[1]];
+            let p2 = src_v[tri[2]];
+            let face_n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+            let base = out_v.len() as u32;
+            for &vi in tri {
+                let p = src_v[vi];
+                let n = (face_n * 0.75 + smooth_n[vi] * 0.25).normalize_or_zero();
+                let ao = 0.38 + ((p.y + 0.50) / 1.40).clamp(0.0, 1.0) * (1.0 - 0.38);
+                out_v.push(FoliageVertex {
+                    pos: p.to_array(),
+                    normal: n.to_array(),
+                    color_sway: [ao, ao, ao, 0.0],
+                    uv: [-1.0, -1.0],
+                });
+            }
+            out_i.extend_from_slice(&[base, base + 1, base + 2]);
         }
     };
 
-    emit_smooth(verts, indices, &ico_v, &ico_t);
+    emit_faceted(verts, indices, &ico_v, &ico_t);
 
-    // 1 companion rock shard (1x subdivided = 80 tris, smooth normals)
+    // 1 companion rock shard (1x subdivided = 80 tris, faceted normals)
     let shard_offset = Vec3::new(0.76, -0.20, 0.36);
     let shard_scale = 0.40_f32;
     let shard_cuts: [(Vec3, f32); 3] = [
@@ -2765,7 +2815,7 @@ fn push_fractured_granite_boulder(verts: &mut Vec<FoliageVertex>, indices: &mut 
         }
         *p = *p * shard_scale + shard_offset;
     }
-    emit_smooth(verts, indices, &shard_v, &shard_t);
+    emit_faceted(verts, indices, &shard_v, &shard_t);
 }
 
 fn push_nordic_shrub_cluster(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
@@ -2820,6 +2870,77 @@ fn push_nordic_shrub_cluster(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u
         push_frond_card(
             verts, indices, root, az, len, width, tip_dy, 0.10, roll, 0.0, 0.50, 1, 1,
         );
+    }
+}
+
+fn push_grass_clump(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
+    // 9 slender, varied-height curved 3D grass/sedge blades (3 vertical segments: 2 quads + 1 tip tri = 45 tris).
+    const BLADE_COUNT: u32 = 9;
+    const SEGMENTS: usize = 3;
+
+    for i in 0..BLADE_COUNT {
+        let h0 = variant_hash(1301, i, 0);
+        let h1 = variant_hash(1301, i, 1);
+        let h2 = variant_hash(1301, i, 2);
+        let h3 = variant_hash(1301, i, 3);
+
+        let az = (i as f32 / BLADE_COUNT as f32) * std::f32::consts::TAU + (h0 - 0.5) * 0.72;
+        let outward = Vec3::new(az.cos(), 0.0, az.sin());
+        let side = Vec3::new(-az.sin(), 0.0, az.cos());
+
+        let radial = 0.03 + 0.25 * h1;
+        let root = outward * radial;
+        let height = 0.30 + 0.42 * h2;
+        let base_half_w = (0.022 + 0.012 * h3) * 0.5;
+        let bend = 0.10 + 0.26 * h0;
+
+        let normal = (outward * 0.45 + Vec3::Y * 0.9).normalize().to_array();
+        let base_vert = verts.len() as u32;
+
+        // Segments 0, 1, 2 produce vertex pairs (left, right) at t = 0/3, 1/3, 2/3.
+        for s in 0..SEGMENTS {
+            let t = s as f32 / SEGMENTS as f32;
+            let curve = t * t;
+            let center = root + outward * (bend * curve) + Vec3::Y * (height * t);
+            let half_w = base_half_w * (1.0 - t);
+            let shade = 0.35 + (1.0 - 0.35) * t;
+            let color_sway = [shade, shade, shade, t * t];
+
+            let left = center - side * half_w;
+            let right = center + side * half_w;
+
+            verts.push(FoliageVertex {
+                pos: left.to_array(),
+                normal,
+                color_sway,
+                uv: [-1.0, -1.0],
+            });
+            verts.push(FoliageVertex {
+                pos: right.to_array(),
+                normal,
+                color_sway,
+                uv: [-1.0, -1.0],
+            });
+        }
+
+        // Tip vertex at t = 1.0
+        let tip = root + outward * bend + Vec3::Y * height;
+        verts.push(FoliageVertex {
+            pos: tip.to_array(),
+            normal,
+            color_sway: [1.0, 1.0, 1.0, 1.0],
+            uv: [-1.0, -1.0],
+        });
+
+        // 2 quads (4 tris)
+        for s in 0..(SEGMENTS as u32 - 1) {
+            let b = base_vert + s * 2;
+            indices.extend_from_slice(&[b, b + 1, b + 3, b, b + 3, b + 2]);
+        }
+        // 1 tip triangle
+        let last_pair = base_vert + (SEGMENTS as u32 - 1) * 2;
+        let tip_idx = last_pair + 2;
+        indices.extend_from_slice(&[last_pair, last_pair + 1, tip_idx]);
     }
 }
 

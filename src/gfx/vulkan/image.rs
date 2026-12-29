@@ -70,6 +70,35 @@ impl GpuImage {
         aspect: vk::ImageAspectFlags,
         category: VramCategory,
     ) -> Result<Self, EngineError> {
+        Self::new_2d_array_mips(
+            device,
+            allocator,
+            budget,
+            name,
+            extent,
+            array_layers,
+            1,
+            format,
+            usage,
+            aspect,
+            category,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_2d_array_mips(
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        budget: &mut VramBudgetTracker,
+        name: &str,
+        extent: vk::Extent2D,
+        array_layers: u32,
+        mip_levels: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+        category: VramCategory,
+    ) -> Result<Self, EngineError> {
         Self::create_internal(
             device,
             allocator,
@@ -82,7 +111,7 @@ impl GpuImage {
                 depth: 1,
             },
             format,
-            1,
+            mip_levels.max(1),
             array_layers.max(1),
             usage,
             aspect,

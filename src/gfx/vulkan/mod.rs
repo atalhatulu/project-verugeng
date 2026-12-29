@@ -7,6 +7,7 @@ pub mod foliage;
 pub mod hot_reload;
 pub mod hud;
 pub mod image;
+pub mod materials;
 pub mod physics;
 pub mod pipeline;
 pub mod post;
@@ -37,6 +38,7 @@ use crate::gfx::vulkan::foliage::FoliageSystem;
 use crate::gfx::vulkan::hot_reload::compile_glsl_to_spv;
 use crate::gfx::vulkan::hud::{GpuPassTimings, HudMetrics, HudSystem};
 use crate::gfx::vulkan::image::GpuImage;
+use crate::gfx::vulkan::materials::MaterialLibrary;
 use crate::gfx::vulkan::physics::PhysicsSystem;
 use crate::gfx::vulkan::post::PostProcessSystem;
 use crate::gfx::vulkan::shadows::ShadowSystem;
@@ -64,6 +66,7 @@ pub struct VulkanRenderer {
     shadow_ubos: [GpuBuffer; FRAMES_IN_FLIGHT],
     sky: SkySystem,
     terrain: TerrainSystem,
+    materials: MaterialLibrary,
     shadows: ShadowSystem,
     clouds: CloudSystem,
     water: WaterSystem,
@@ -165,6 +168,14 @@ impl VulkanRenderer {
             swapchain.format,
         )?;
 
+        let materials = MaterialLibrary::new(
+            &context.device,
+            context.graphics_queue,
+            sync.frames[0].command_pool,
+            &mut context.allocator,
+            &mut budget,
+            context.anisotropy_supported,
+        )?;
         let mut terrain = TerrainSystem::new(
             &context.device,
             &mut context.allocator,
@@ -180,6 +191,9 @@ impl VulkanRenderer {
             scene.terrain.clipmap_rings,
             scene.terrain.base_cell_size_m,
             scene.terrain.world_coverage_m(),
+            materials.albedo_height.view,
+            materials.normal_orm.view,
+            materials.sampler,
             context.wireframe_supported,
         )?;
 
@@ -307,6 +321,9 @@ impl VulkanRenderer {
             clouds.weather_2d.view,
             clouds.repeat_sampler,
             depth.view,
+            materials.albedo_height.view,
+            materials.normal_orm.view,
+            materials.sampler,
             context.wireframe_supported,
         )?;
 
@@ -318,6 +335,9 @@ impl VulkanRenderer {
             post.taa_history[1].view,
             post.bloom_chain.mip_views[0],
             post.exposure_buf.buffer,
+            depth.view,
+            post.dof_bokeh.view,
+            post.dof_focus_buf.buffer,
             post.linear_sampler,
         );
 
@@ -368,6 +388,7 @@ impl VulkanRenderer {
             shadow_ubos,
             sky,
             terrain,
+            materials,
             shadows,
             clouds,
             water,
@@ -642,6 +663,9 @@ impl VulkanRenderer {
             self.post.taa_history[1].view,
             self.post.bloom_chain.mip_views[0],
             self.post.exposure_buf.buffer,
+            self.depth.view,
+            self.post.dof_bokeh.view,
+            self.post.dof_focus_buf.buffer,
             self.post.linear_sampler,
         );
 
@@ -869,11 +893,16 @@ impl VulkanRenderer {
         if scene.tree_lab_mode {
             self.foliage.record_tree_lab(device, cmd);
         } else if scene.show_terrain && scene.show_foliage {
+            let ground_y = scene
+                .terrain_heights
+                .sample_height_m(scene.camera.position.x, scene.camera.position.z);
+            let include_grass = (scene.camera.position.y - ground_y) < 38.0;
             self.foliage.record_scatter(
                 device,
                 cmd,
                 frame_idx,
                 [scene.camera.position.x, scene.camera.position.z],
+                include_grass,
             );
             self.foliage
                 .record_shadows(device, cmd, frame_idx, &self.shadows.csm_map, updated_csm);
@@ -996,9 +1025,10 @@ impl VulkanRenderer {
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_SAMPLED_READ,
         );
+        let dof_active = scene.is_dof_active();
         let taa_out_idx = self
             .post
-            .record_taa_exposure_bloom(device, cmd, frame_idx, extent);
+            .record_taa_exposure_bloom(device, cmd, frame_idx, extent, dof_active);
 
         // 7. AgX tonemap from resolved TAA output + Bloom + Auto-Exposure into swapchain.
         let sc_image = self.swapchain.images[image_index as usize];
@@ -1015,6 +1045,7 @@ impl VulkanRenderer {
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
         );
+        let inspect_dof = if dof_active { 1.0 } else { 0.0 };
         self.sky.record_tonemap(
             device,
             cmd,
@@ -1022,10 +1053,11 @@ impl VulkanRenderer {
             sc_view,
             extent,
             self.swapchain.is_srgb,
+            inspect_dof,
         );
 
-        // 8. Optional minimal top-left FPS/telemetry HUD overlay (toggle with F3).
-        if scene.show_hud {
+        // 8. Optional minimal top-left FPS/telemetry HUD overlay (F3), menu (M) & center crosshair dot.
+        if scene.show_hud || scene.show_crosshair || scene.show_menu {
             self.hud
                 .record(device, cmd, frame_idx, sc_view, extent, hud_metrics)?;
         }
@@ -1282,6 +1314,11 @@ impl Drop for VulkanRenderer {
             &mut self.budget,
         );
         self.depth.destroy(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+        );
+        self.materials.destroy(
             &self.context.device,
             &mut self.context.allocator,
             &mut self.budget,

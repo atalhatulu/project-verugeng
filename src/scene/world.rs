@@ -6,6 +6,41 @@ use crate::scene::terrain::{TerrainConfig, TerrainHeightField};
 
 const INITIAL_TIME_OF_DAY_HOURS: f64 = 7.55;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DebugViewMode {
+    #[default]
+    Off = 0,
+    Albedo = 1,
+    Normal = 2,
+    Roughness = 3,
+    Ao = 4,
+    Wear = 5,
+}
+
+impl DebugViewMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Albedo,
+            Self::Albedo => Self::Normal,
+            Self::Normal => Self::Roughness,
+            Self::Roughness => Self::Ao,
+            Self::Ao => Self::Wear,
+            Self::Wear => Self::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Albedo => "ALBEDO",
+            Self::Normal => "NORMAL",
+            Self::Roughness => "ROUGH",
+            Self::Ao => "AO",
+            Self::Wear => "WEAR",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SceneState {
     pub camera: FreeCamera,
@@ -17,10 +52,14 @@ pub struct SceneState {
     pub show_terrain: bool,
     pub show_foliage: bool,
     pub tree_lab_mode: bool,
+    pub dof_enabled: bool,
     pub enable_physics_sim: bool,
     pub show_hud: bool,
+    pub show_menu: bool,
+    pub show_crosshair: bool,
     pub wireframe_mode: bool,
     pub wind_storm_mode: bool,
+    pub debug_view: DebugViewMode,
     pub time_of_day_hours: f64,
     pub time_speed_index: usize,
     pub orbit_auto_enabled: bool,
@@ -44,10 +83,14 @@ impl SceneState {
             show_terrain: true,
             show_foliage: true,
             tree_lab_mode: false,
+            dof_enabled: false,
             enable_physics_sim: false,
             show_hud: true,
+            show_menu: false,
+            show_crosshair: true,
             wireframe_mode: false,
             wind_storm_mode: false,
+            debug_view: DebugViewMode::Off,
             time_of_day_hours: INITIAL_TIME_OF_DAY_HOURS,
             time_speed_index: 0,
             orbit_auto_enabled: true,
@@ -61,6 +104,10 @@ impl SceneState {
 
     pub fn cycle_time_speed(&mut self) {
         self.time_speed_index = (self.time_speed_index + 1) % TIME_SPEED_PRESETS.len();
+    }
+
+    pub fn is_dof_active(&self) -> bool {
+        self.tree_lab_mode || self.dof_enabled
     }
 
     pub fn set_tree_lab_mode(&mut self, enabled: bool) {

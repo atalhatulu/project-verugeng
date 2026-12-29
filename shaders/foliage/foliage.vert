@@ -56,10 +56,13 @@ void main() {
     float dist_cam = length(base_pos.xz - u_frame.camera_pos_and_near.xz);
     bool is_tree = archetype < 5.5;
     bool is_rock = archetype > 5.5 && archetype < 6.5;
-    bool is_shrub = archetype > 6.5;
-    float fade_start = is_tree ? 1220.0 : (is_rock ? 470.0 : 330.0);
-    float fade_end = is_tree ? 1400.0 : (is_rock ? 570.0 : 420.0);
-    scale *= 1.0 - smoothstep(fade_start, fade_end, dist_cam);
+    bool is_shrub = archetype > 6.5 && archetype < 7.5;
+    bool is_grass = archetype > 7.5;
+    if (!is_grass) {
+        float fade_start = is_tree ? 1220.0 : (is_rock ? 470.0 : 330.0);
+        float fade_end = is_tree ? 1400.0 : (is_rock ? 570.0 : 420.0);
+        scale *= 1.0 - smoothstep(fade_start, fade_end, dist_cam);
+    }
 
     vec3 local_pos = i_pos * scale;
     vec3 world_normal = normalize(rot_y * i_normal);
@@ -113,7 +116,14 @@ void main() {
     float sway = i_color_sway.a;
     float phase = t * 1.9 + base_pos.x * 0.08 + base_pos.z * 0.06 + seed * 6.28;
     float gust = sin(phase) * 0.7 + sin(phase * 2.3 + 1.1) * 0.3;
-    if (is_tree) {
+    if (is_grass) {
+        vec2 wind_dir = normalize(vec2(0.86, 0.51));
+        float wave_coord = dot(base_pos.xz, wind_dir) * 0.14 - t * 2.4;
+        float gust_wave = sin(wave_coord) * 0.55 + sin(wave_coord * 1.9 + 1.3) * 0.30 + 0.35;
+        float flutter = sin(t * 5.2 + base_pos.x * 1.7 + base_pos.z * 1.3 + i_pos.x * 7.0 + seed * 6.28) * 0.08;
+        local_pos.xz += wind_dir * (gust_wave * 0.24 + flutter) * sway * scale;
+        local_pos.y -= abs(gust_wave) * 0.09 * sway * scale;
+    } else if (is_tree) {
         float h_norm = clamp(i_pos.y / 10.6, 0.0, 1.0);
         float bend = h_norm * h_norm;
         local_pos.x += gust * 0.28 * bend * scale;
@@ -131,8 +141,9 @@ void main() {
     }
 
     vec3 world_offset = rot_y * local_pos;
-    if (is_rock || is_shrub) {
-        vec3 up_a = normalize(mix(vec3(0.0, 1.0, 0.0), ground_n, is_rock ? 0.65 : 0.80));
+    if (is_rock || is_shrub || is_grass) {
+        float align_w = is_grass ? 0.55 : (is_rock ? 0.65 : 0.80);
+        vec3 up_a = normalize(mix(vec3(0.0, 1.0, 0.0), ground_n, align_w));
         vec3 ref_a = (abs(up_a.z) < 0.95) ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
         vec3 right_a = normalize(cross(up_a, ref_a));
         vec3 fwd_a = cross(right_a, up_a);
@@ -159,13 +170,17 @@ void main() {
         v_color = i_color_sway.rgb * vec3(mix(0.84, 1.14, seed));
     }
     v_archetype = archetype;
-    v_crown_ao = is_tree
-        ? clamp(0.42 + length(i_pos.xz) * 0.22 + i_pos.y * 0.055, 0.38, 1.0)
-        : clamp(0.65 + i_pos.y * 0.35, 0.55, 1.0);
+    v_tip_weight = is_grass
+        ? clamp(i_pos.y / 0.72, 0.0, 1.0)
+        : (is_tree
+            ? smoothstep(0.45, 2.4, length(i_pos.xz))
+            : (is_rock ? 0.0 : smoothstep(0.2, 0.9, i_pos.y)));
+    v_crown_ao = is_grass
+        ? clamp(0.45 + v_tip_weight * 0.55, 0.40, 1.0)
+        : (is_tree
+            ? clamp(0.42 + length(i_pos.xz) * 0.22 + i_pos.y * 0.055, 0.38, 1.0)
+            : clamp(0.65 + i_pos.y * 0.35, 0.55, 1.0));
     v_local_pos = i_pos;
-    v_tip_weight = is_tree
-        ? smoothstep(0.45, 2.4, length(i_pos.xz))
-        : (is_rock ? 0.0 : smoothstep(0.2, 0.9, i_pos.y));
     v_uv = i_uv;
     v_biome_var = biome_var;
 

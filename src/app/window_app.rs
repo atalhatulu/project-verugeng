@@ -16,7 +16,7 @@ use crate::core::config::EngineConfig;
 use crate::core::error::EngineError;
 use crate::gfx::gpu_types::FrameUniforms;
 use crate::gfx::vulkan::VulkanRenderer;
-use crate::gfx::vulkan::hud::{HudLabel, HudMetrics};
+use crate::gfx::vulkan::hud::{HudLabel, HudMenuItem, HudMetrics};
 use crate::scene::world::SceneState;
 
 pub struct RunOutcome {
@@ -25,6 +25,7 @@ pub struct RunOutcome {
     pub validation_warnings: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_windowed(
     config: EngineConfig,
     smoke_frames: Option<u32>,
@@ -32,6 +33,11 @@ pub fn run_windowed(
     initial_time_hours: Option<f64>,
     camera_override: Option<([f32; 3], f32, f32)>,
     tree_lab: bool,
+    enable_dof: bool,
+    walk_mode: bool,
+    no_crosshair: bool,
+    open_menu: bool,
+    debug_view: Option<crate::scene::world::DebugViewMode>,
 ) -> Result<RunOutcome, EngineError> {
     config.validate()?;
     let event_loop =
@@ -45,11 +51,27 @@ pub fn run_windowed(
     if tree_lab {
         scene.set_tree_lab_mode(true);
     }
+    if enable_dof {
+        scene.dof_enabled = true;
+    }
+    if walk_mode {
+        scene.camera.mode = crate::scene::camera::MovementMode::Walking;
+    }
+    if no_crosshair {
+        scene.show_crosshair = false;
+    }
+    if open_menu {
+        scene.show_menu = true;
+    }
+    if let Some(dv) = debug_view {
+        scene.debug_view = dv;
+    }
     let mut app = VerugengApp {
         config,
         smoke_frames,
         screenshot_path,
         camera_override,
+        walk_mode,
         screenshot_taken: false,
         window: None,
         renderer: None,
@@ -101,6 +123,7 @@ struct VerugengApp {
     smoke_frames: Option<u32>,
     screenshot_path: Option<PathBuf>,
     camera_override: Option<([f32; 3], f32, f32)>,
+    walk_mode: bool,
     screenshot_taken: bool,
     window: Option<Window>,
     renderer: Option<VulkanRenderer>,
@@ -231,7 +254,13 @@ impl ApplicationHandler for VerugengApp {
                     self.scene.camera.position = glam::Vec3::from_array(pos);
                     self.scene.camera.yaw_rad = yaw_deg.to_radians();
                     self.scene.camera.pitch_rad = pitch_deg.to_radians();
-                    self.scene.camera.mode = crate::scene::camera::MovementMode::Flying;
+                    if self.walk_mode {
+                        self.scene.camera.mode = crate::scene::camera::MovementMode::Walking;
+                        let ground_y = self.scene.terrain_heights.sample_height_m(pos[0], pos[2]);
+                        self.scene.camera.snap_to_ground(ground_y);
+                    } else {
+                        self.scene.camera.mode = crate::scene::camera::MovementMode::Flying;
+                    }
                 }
                 self.renderer = Some(renderer);
                 self.window = Some(window);
@@ -275,7 +304,9 @@ impl ApplicationHandler for VerugengApp {
                     .on_key(event.physical_key, event.state, &mut self.scene)
                 {
                     KeyAction::UnlockOrExit => {
-                        if self.input.cursor_locked {
+                        if self.scene.show_menu {
+                            self.scene.show_menu = false;
+                        } else if self.input.cursor_locked {
                             self.set_cursor_lock(false);
                         } else {
                             self.capture_validation_and_exit(event_loop);
@@ -283,6 +314,12 @@ impl ApplicationHandler for VerugengApp {
                     }
                     KeyAction::ToggleCursorLock => {
                         self.set_cursor_lock(!self.input.cursor_locked);
+                    }
+                    KeyAction::ToggleMenu => {
+                        self.scene.show_menu = !self.scene.show_menu;
+                        if self.scene.show_menu {
+                            self.set_cursor_lock(false);
+                        }
                     }
                     KeyAction::ReloadShaders => {
                         if let Some(renderer) = self.renderer.as_mut()
@@ -294,7 +331,47 @@ impl ApplicationHandler for VerugengApp {
                     KeyAction::ToggleHud | KeyAction::None => {}
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.input.on_cursor_moved(position.x, position.y);
+            }
             WindowEvent::MouseInput { button, state, .. } => {
+                if self.scene.show_menu
+                    && button == winit::event::MouseButton::Left
+                    && state == winit::event::ElementState::Pressed
+                    && let Some(sz) = self.window.as_ref().map(|w| w.inner_size())
+                {
+                    let (cx, cy) = self.input.cursor_pos;
+                    let (panel, items) = build_menu_items(sz.width as f32, &self.scene, (cx, cy));
+                    let mut hit_action = None;
+                    for item in &items {
+                        if !item.is_header
+                            && cx >= item.x
+                            && cx <= item.x + item.w
+                            && cy >= item.y
+                            && cy <= item.y + item.h
+                        {
+                            hit_action = item.action;
+                            break;
+                        }
+                    }
+                    if let Some(action) = hit_action {
+                        if apply_menu_action(action, &mut self.scene)
+                            && let Some(renderer) = self.renderer.as_mut()
+                            && let Err(err) = renderer.reload_shaders()
+                        {
+                            log::error!("shader hot-reload failed (keeping previous):\n{err}");
+                        }
+                        return;
+                    }
+                    let in_panel = cx >= panel[0]
+                        && cx <= panel[0] + panel[2]
+                        && cy >= panel[1]
+                        && cy <= panel[1] + panel[3];
+                    if !in_panel {
+                        self.scene.show_menu = false;
+                    }
+                    return;
+                }
                 if self.input.on_mouse_button(button, state) {
                     self.set_cursor_lock(true);
                 }
@@ -391,6 +468,27 @@ impl ApplicationHandler for VerugengApp {
                             }
                         }
                     }
+                    let (menu_panel, owned_menu) = if self.scene.show_menu
+                        && let Some(sz) = size
+                    {
+                        build_menu_items(sz.width as f32, &self.scene, self.input.cursor_pos)
+                    } else {
+                        ([0.0; 4], Vec::new())
+                    };
+                    let menu_items: Vec<HudMenuItem<'_>> = owned_menu
+                        .iter()
+                        .map(|m| HudMenuItem {
+                            x: m.x,
+                            y: m.y,
+                            w: m.w,
+                            h: m.h,
+                            label: m.label,
+                            value: m.value.as_str(),
+                            active: m.active,
+                            hovered: m.hovered,
+                            is_header: m.is_header,
+                        })
+                        .collect();
                     let hud_metrics = HudMetrics {
                         fps: self.smoothed_fps,
                         frame_ms: self.smoothed_frame_ms,
@@ -405,6 +503,12 @@ impl ApplicationHandler for VerugengApp {
                         vram_budget_mib,
                         shader_status: &status,
                         wireframe: self.scene.wireframe_mode,
+                        show_telemetry: self.scene.show_hud,
+                        show_crosshair: self.scene.show_crosshair,
+                        dof_active: self.scene.is_dof_active(),
+                        menu_open: self.scene.show_menu,
+                        menu_panel,
+                        menu_items: &menu_items,
                         gpu_timings: renderer.gpu_timings(),
                         labels: &labels,
                     };
@@ -465,4 +569,289 @@ impl ApplicationHandler for VerugengApp {
             window.request_redraw();
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum MenuAction {
+    ToggleFlightMode,
+    ToggleTreeLab,
+    ToggleDof,
+    ToggleCrosshair,
+    ToggleHud,
+    ToggleTerrain,
+    ToggleFoliage,
+    ToggleWireframe,
+    ToggleWindStorm,
+    CycleDebugView,
+    CycleTimeSpeed,
+    SetTime(f64),
+    ReloadShaders,
+}
+
+struct OwnedMenuItem {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &'static str,
+    value: String,
+    active: bool,
+    hovered: bool,
+    is_header: bool,
+    action: Option<MenuAction>,
+}
+
+fn on_off(v: bool) -> String {
+    if v { "ON" } else { "OFF" }.to_string()
+}
+
+fn build_menu_items(
+    viewport_w: f32,
+    scene: &SceneState,
+    cursor_pos: (f32, f32),
+) -> ([f32; 4], Vec<OwnedMenuItem>) {
+    let pw = 308.0_f32;
+    let px = (viewport_w - pw - 12.0).max(12.0);
+    let py = 12.0_f32;
+    let pad = 10.0_f32;
+    let row_w = pw - pad * 2.0;
+    let row_h = 26.0_f32;
+    let header_h = 24.0_f32;
+    let gap = 4.0_f32;
+
+    let mut y = py + pad;
+    let mut items = Vec::with_capacity(20);
+
+    let push_hdr = |items: &mut Vec<OwnedMenuItem>, y: &mut f32, label: &'static str| {
+        items.push(OwnedMenuItem {
+            x: px + pad,
+            y: *y,
+            w: row_w,
+            h: header_h,
+            label,
+            value: String::new(),
+            active: false,
+            hovered: false,
+            is_header: true,
+            action: None,
+        });
+        *y += header_h + gap;
+    };
+
+    let push_btn = |items: &mut Vec<OwnedMenuItem>,
+                    y: &mut f32,
+                    label: &'static str,
+                    value: String,
+                    active: bool,
+                    action: MenuAction| {
+        let bx = px + pad;
+        let hovered = cursor_pos.0 >= bx
+            && cursor_pos.0 <= bx + row_w
+            && cursor_pos.1 >= *y
+            && cursor_pos.1 <= *y + row_h;
+        items.push(OwnedMenuItem {
+            x: bx,
+            y: *y,
+            w: row_w,
+            h: row_h,
+            label,
+            value,
+            active,
+            hovered,
+            is_header: false,
+            action: Some(action),
+        });
+        *y += row_h + gap;
+    };
+
+    let is_fly = matches!(
+        scene.camera.mode,
+        crate::scene::camera::MovementMode::Flying
+    );
+
+    push_hdr(&mut items, &mut y, "VERUGENG MENU [M]");
+    push_hdr(&mut items, &mut y, "CAMERA / VIEW");
+    push_btn(
+        &mut items,
+        &mut y,
+        "MODE",
+        if is_fly { "FLY" } else { "WALK" }.to_string(),
+        is_fly,
+        MenuAction::ToggleFlightMode,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "TREE LAB",
+        on_off(scene.tree_lab_mode),
+        scene.tree_lab_mode,
+        MenuAction::ToggleTreeLab,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "DOF FOCUS",
+        on_off(scene.dof_enabled),
+        scene.dof_enabled,
+        MenuAction::ToggleDof,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "CROSSHAIR",
+        on_off(scene.show_crosshair),
+        scene.show_crosshair,
+        MenuAction::ToggleCrosshair,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "HUD STATS",
+        on_off(scene.show_hud),
+        scene.show_hud,
+        MenuAction::ToggleHud,
+    );
+
+    push_hdr(&mut items, &mut y, "WORLD / RENDER");
+    push_btn(
+        &mut items,
+        &mut y,
+        "TERRAIN",
+        on_off(scene.show_terrain),
+        scene.show_terrain,
+        MenuAction::ToggleTerrain,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "FOLIAGE",
+        on_off(scene.show_foliage),
+        scene.show_foliage,
+        MenuAction::ToggleFoliage,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "WIREFRAME",
+        on_off(scene.wireframe_mode),
+        scene.wireframe_mode,
+        MenuAction::ToggleWireframe,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "WIND STORM",
+        on_off(scene.wind_storm_mode),
+        scene.wind_storm_mode,
+        MenuAction::ToggleWindStorm,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "DEBUG VIEW",
+        scene.debug_view.label().to_string(),
+        scene.debug_view != crate::scene::world::DebugViewMode::Off,
+        MenuAction::CycleDebugView,
+    );
+
+    push_hdr(&mut items, &mut y, "TIME / SUN");
+    push_btn(
+        &mut items,
+        &mut y,
+        "TIME SPEED",
+        format!("{:.0}X", scene.time_speed_multiplier()),
+        scene.time_speed_multiplier() > 1.0,
+        MenuAction::CycleTimeSpeed,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "07:33 MORNING",
+        String::new(),
+        (scene.time_of_day_hours - 7.55).abs() < 0.15,
+        MenuAction::SetTime(7.55),
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "12:00 NOON",
+        String::new(),
+        (scene.time_of_day_hours - 12.0).abs() < 0.15,
+        MenuAction::SetTime(12.0),
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "18:45 SUNSET",
+        String::new(),
+        (scene.time_of_day_hours - 18.75).abs() < 0.15,
+        MenuAction::SetTime(18.75),
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "23:30 NIGHT",
+        String::new(),
+        (scene.time_of_day_hours - 23.5).abs() < 0.15,
+        MenuAction::SetTime(23.5),
+    );
+
+    push_hdr(&mut items, &mut y, "ENGINE");
+    push_btn(
+        &mut items,
+        &mut y,
+        "RELOAD SHADERS",
+        "RUN".to_string(),
+        false,
+        MenuAction::ReloadShaders,
+    );
+
+    let ph = y - py + pad - gap;
+    ([px, py, pw, ph], items)
+}
+
+/// Returns `true` if shaders should be reloaded.
+fn apply_menu_action(action: MenuAction, scene: &mut SceneState) -> bool {
+    match action {
+        MenuAction::ToggleFlightMode => {
+            scene.camera.toggle_flight_mode();
+        }
+        MenuAction::ToggleTreeLab => {
+            scene.set_tree_lab_mode(!scene.tree_lab_mode);
+        }
+        MenuAction::ToggleDof => {
+            scene.dof_enabled = !scene.dof_enabled;
+        }
+        MenuAction::ToggleCrosshair => {
+            scene.show_crosshair = !scene.show_crosshair;
+        }
+        MenuAction::ToggleHud => {
+            scene.show_hud = !scene.show_hud;
+        }
+        MenuAction::ToggleTerrain => {
+            scene.show_terrain = !scene.show_terrain;
+        }
+        MenuAction::ToggleFoliage => {
+            scene.show_foliage = !scene.show_foliage;
+        }
+        MenuAction::ToggleWireframe => {
+            scene.wireframe_mode = !scene.wireframe_mode;
+        }
+        MenuAction::ToggleWindStorm => {
+            scene.wind_storm_mode = !scene.wind_storm_mode;
+        }
+        MenuAction::CycleDebugView => {
+            scene.debug_view = scene.debug_view.next();
+        }
+        MenuAction::CycleTimeSpeed => {
+            scene.cycle_time_speed();
+            scene.orbit_auto_enabled = true;
+        }
+        MenuAction::SetTime(hours) => {
+            scene.set_time_of_day(hours);
+            scene.orbit_auto_enabled = true;
+        }
+        MenuAction::ReloadShaders => return true,
+    }
+    false
 }

@@ -162,7 +162,12 @@ impl AtmosphereUniforms {
                 a.ground_albedo.z,
                 a.exposure_ev,
             ],
-            radii_km: [a.planet_radius_km, a.atmosphere_radius_km, 0.0, 0.0],
+            radii_km: [
+                a.planet_radius_km,
+                a.atmosphere_radius_km,
+                scene.debug_view as u32 as f32,
+                0.0,
+            ],
         }
     }
 }
@@ -252,23 +257,27 @@ pub fn compute_csm_matrices(
         Vec3::Y
     };
 
+    let base_view = Mat4::look_at_rh(light_dir, Vec3::ZERO, up);
+    let base_inv = base_view.inverse();
+
     let mut out = [Mat4::IDENTITY; CSM_CASCADE_COUNT];
     let cam_fwd = camera.forward();
     let cam_pos = camera.position;
 
     for (i, &split_far) in splits.iter().enumerate() {
-        let radius = split_far * 0.68;
-        let center_offset = split_far * 0.36;
+        let (radius, center_offset) = if i == 0 {
+            (split_far * 0.78, split_far * 0.20)
+        } else {
+            (split_far * 0.68, split_far * 0.36)
+        };
         let center = cam_pos + cam_fwd * center_offset;
 
-        let light_view = Mat4::look_at_rh(center + light_dir * (radius * 2.5), center, up);
         let world_units_per_texel = (radius * 2.0) / map_size as f32;
-
-        let mut center_ls = light_view.transform_point3(center);
+        let mut center_ls = base_view.transform_point3(center);
         center_ls.x = (center_ls.x / world_units_per_texel).floor() * world_units_per_texel;
         center_ls.y = (center_ls.y / world_units_per_texel).floor() * world_units_per_texel;
 
-        let snapped_world_center = light_view.inverse().transform_point3(center_ls);
+        let snapped_world_center = base_inv.transform_point3(center_ls);
         let final_view = Mat4::look_at_rh(
             snapped_world_center + light_dir * (radius * 2.5),
             snapped_world_center,
@@ -348,6 +357,32 @@ mod tests {
         }
         let j = halton_jitter_ndc(3, 1920, 1080);
         assert!(j[0].abs() < 0.01 && j[1].abs() < 0.01);
+    }
+
+    #[test]
+    fn csm_texel_snapping_locks_grid_across_sub_texel_camera_motion() {
+        let mut cam = FreeCamera::default();
+        let sun_dir = Vec3::new(0.4, 0.7, -0.5).normalize();
+        let mats_a = compute_csm_matrices(&cam, 16.0 / 9.0, sun_dir, CSM_SPLITS_M, CSM_MAP_SIZE);
+        cam.position += Vec3::new(0.37, 0.11, -0.29);
+        let mats_b = compute_csm_matrices(&cam, 16.0 / 9.0, sun_dir, CSM_SPLITS_M, CSM_MAP_SIZE);
+
+        let anchor = Vec3::new(12.0, 260.0, -35.0);
+        let half_res = CSM_MAP_SIZE as f32 * 0.5;
+        for i in 0..CSM_CASCADE_COUNT {
+            let pa = mats_a[i].project_point3(anchor);
+            let pb = mats_b[i].project_point3(anchor);
+            let dtx = (pb.x - pa.x) * half_res;
+            let dty = (pb.y - pa.y) * half_res;
+            assert!(
+                (dtx - dtx.round()).abs() < 1e-2,
+                "cascade {i} fractional X texel drift: {dtx}"
+            );
+            assert!(
+                (dty - dty.round()).abs() < 1e-2,
+                "cascade {i} fractional Y texel drift: {dty}"
+            );
+        }
     }
 
     #[test]

@@ -32,18 +32,47 @@ void main() {
     barrier();
 
     if (i == 0u) {
-        float sum_w = 0.0;
         uint total = 0u;
         for (uint k = 0u; k < 64u; k++) {
-            sum_w += s_weighted[k];
             total += s_counts[k];
         }
-        float avg_log = (total > 0u) ? (sum_w / float(total)) : 0.0;
+
+        // Discard bottom 2% and top 5% of pixel counts so sun-disc or water-glint spikes
+        // cannot pump the exposure.
+        float lo_cut = float(total) * 0.02;
+        float hi_cut = float(total) * 0.95;
+        float accum = 0.0;
+        float sum_w = 0.0;
+        float sum_c = 0.0;
+        for (uint k = 0u; k < 64u; k++) {
+            float c = float(s_counts[k]);
+            float next_accum = accum + c;
+            float kept_lo = max(accum, lo_cut);
+            float kept_hi = min(next_accum, hi_cut);
+            float kept = max(kept_hi - kept_lo, 0.0);
+            if (kept > 0.0) {
+                float bin_log = MIN_LOG_LUM + (float(k) + 0.5) / 64.0 * LOG_LUM_RANGE;
+                sum_w += bin_log * kept;
+                sum_c += kept;
+            }
+            accum = next_accum;
+        }
+
+        float avg_log = (sum_c > 0.0) ? (sum_w / sum_c) : 0.0;
         float avg_lum = clamp(exp2(avg_log), 0.04, 16.0);
         float target_exp = clamp(0.23 / avg_lum, 0.25, 4.0);
         float dt = max(u_frame.jitter_and_dt.z, 0.001);
-        float adapt = 1.0 - exp(-dt * 1.6);
+
+        // Adapt in log2 (EV) space with asymmetric speeds and per-frame EV clamp.
+        float cur_exp = clamp(u_exp.current_exposure, 0.25, 4.0);
+        float cur_ev = log2(cur_exp);
+        float target_ev = log2(target_exp);
+        float speed = (target_ev < cur_ev) ? 1.6 : 0.65;
+        float adapt = 1.0 - exp(-dt * speed);
+        float delta_ev = clamp((target_ev - cur_ev) * adapt, -0.6 * dt, 0.6 * dt);
+        float next_exp = clamp(exp2(cur_ev + delta_ev), 0.25, 4.0);
+
         u_exp.avg_luma = avg_lum;
-        u_exp.current_exposure = mix(u_exp.current_exposure, target_exp, adapt);
+        u_exp.current_exposure = next_exp;
     }
 }

@@ -124,16 +124,16 @@ void main() {
     float valley_bowl = smoothstep(0.15, 1.65, dist_km);
 
     float h_norm = base_hills * 0.34 + ridges * (0.31 + 0.65 * valley_bowl);
-    // Softly carve branching chutes on mid/high mountain flanks without aliasing.
-    h_norm -= (1.0 - gullies) * 0.022 * smoothstep(0.22, 0.72, h_norm) * (0.35 + 0.65 * valley_bowl);
-    h_norm += crags * 0.038 * smoothstep(0.24, 0.72, h_norm) * (1.0 - 0.55 * smoothstep(0.70, 0.95, h_norm));
+    // Carve branching drainage chutes and faceted alpine crags on mid/high mountain flanks.
+    h_norm -= (1.0 - gullies) * 0.048 * smoothstep(0.22, 0.72, h_norm) * (0.35 + 0.65 * valley_bowl);
+    h_norm += crags * 0.062 * smoothstep(0.24, 0.72, h_norm) * (1.0 - 0.55 * smoothstep(0.70, 0.95, h_norm));
 
-    // Subtle geological strata terracing on mid-high rock flanks.
+    // Geological strata terracing on steep mid-high rock flanks.
     float terrace = floor(h_norm * 16.0) / 16.0;
-    h_norm = mix(h_norm, terrace, 0.11 * smoothstep(0.30, 0.72, h_norm));
+    h_norm = mix(h_norm, terrace, 0.15 * smoothstep(0.28, 0.75, h_norm));
 
     // Fine rocky micro-relief so foreground hills lose their smooth look.
-    h_norm += detail * 0.052 * (0.45 + 0.55 * valley_bowl);
+    h_norm += detail * 0.064 * (0.45 + 0.55 * valley_bowl);
 
     float height_m = max(h_norm, 0.0) * u_terrain.world_size_and_elevation.y * 0.72;
     float water_level = u_terrain.detail_params.w;

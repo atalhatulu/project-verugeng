@@ -48,6 +48,8 @@ const TONEMAP_AGX_FRAG_SPV: &[u8] = include_bytes!(concat!(
 struct TonemapPush {
     encode_srgb: u32,
     exposure_override: f32,
+    inspect_dof_strength: f32,
+    _pad: f32,
 }
 
 pub struct SkySystem {
@@ -154,11 +156,11 @@ impl SkySystem {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: (FRAMES_IN_FLIGHT * 10) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * 12) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: (FRAMES_IN_FLIGHT * 2) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * 4) as u32,
             },
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
@@ -240,6 +242,9 @@ impl SkySystem {
                 sampler_binding(2, vk::ShaderStageFlags::FRAGMENT),
                 sampler_binding(3, vk::ShaderStageFlags::FRAGMENT),
                 ssbo_binding(4, vk::ShaderStageFlags::FRAGMENT),
+                sampler_binding(5, vk::ShaderStageFlags::FRAGMENT),
+                sampler_binding(6, vk::ShaderStageFlags::FRAGMENT),
+                ssbo_binding(7, vk::ShaderStageFlags::FRAGMENT),
             ],
         )?;
         let tonemap_pipeline_layout =
@@ -357,6 +362,7 @@ impl SkySystem {
         Ok([old_sky_view, old_sky_hdr, old_tonemap])
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn attach_post_outputs(
         &self,
         device: &ash::Device,
@@ -364,14 +370,29 @@ impl SkySystem {
         taa_view_1: vk::ImageView,
         bloom_view: vk::ImageView,
         exposure_buf: vk::Buffer,
+        depth_view: vk::ImageView,
+        dof_bokeh_view: vk::ImageView,
+        dof_focus_buf: vk::Buffer,
         post_sampler: vk::Sampler,
     ) {
         let bloom_info = [vk::DescriptorImageInfo::default()
             .sampler(post_sampler)
             .image_view(bloom_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let depth_info = [vk::DescriptorImageInfo::default()
+            .sampler(post_sampler)
+            .image_view(depth_view)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+        let dof_bokeh_info = [vk::DescriptorImageInfo::default()
+            .sampler(post_sampler)
+            .image_view(dof_bokeh_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         let exp_info = [vk::DescriptorBufferInfo::default()
             .buffer(exposure_buf)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let dof_focus_info = [vk::DescriptorBufferInfo::default()
+            .buffer(dof_focus_buf)
             .offset(0)
             .range(vk::WHOLE_SIZE)];
         let taa_views = [taa_view_0, taa_view_1];
@@ -388,6 +409,13 @@ impl SkySystem {
                     .dst_binding(4)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .buffer_info(&exp_info),
+                write_sampler(self.tonemap_sets[i], 5, &depth_info),
+                write_sampler(self.tonemap_sets[i], 6, &dof_bokeh_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.tonemap_sets[i])
+                    .dst_binding(7)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&dof_focus_info),
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }
@@ -660,6 +688,7 @@ impl SkySystem {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_tonemap(
         &self,
         device: &ash::Device,
@@ -668,6 +697,7 @@ impl SkySystem {
         swapchain_view: vk::ImageView,
         swapchain_extent: vk::Extent2D,
         swapchain_is_srgb: bool,
+        inspect_dof_strength: f32,
     ) {
         let color_att = [vk::RenderingAttachmentInfo::default()
             .image_view(swapchain_view)
@@ -685,6 +715,8 @@ impl SkySystem {
         let push = TonemapPush {
             encode_srgb: if swapchain_is_srgb { 0 } else { 1 },
             exposure_override: 0.0,
+            inspect_dof_strength,
+            _pad: 0.0,
         };
 
         unsafe {

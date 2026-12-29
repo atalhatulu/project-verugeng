@@ -44,6 +44,12 @@ const BLOOM_DOWN_SPV: &[u8] = include_bytes!(concat!(
 ));
 const BLOOM_UP_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/post/bloom_up.comp.spv"));
+const DOF_AF_SPV: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shaders/post/dof_autofocus.comp.spv"
+));
+const DOF_BOKEH_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/post/dof_bokeh.comp.spv"));
 
 pub struct PostProcessSystem {
     pub linear_sampler: vk::Sampler,
@@ -53,8 +59,10 @@ pub struct PostProcessSystem {
     pub froxel_integrated: GpuImage,
     pub taa_history: [GpuImage; 2],
     pub bloom_chain: GpuImage,
+    pub dof_bokeh: GpuImage,
     pub histogram_buf: GpuBuffer,
     pub exposure_buf: GpuBuffer,
+    pub dof_focus_buf: GpuBuffer,
 
     pool: vk::DescriptorPool,
 
@@ -101,8 +109,19 @@ pub struct PostProcessSystem {
     bloom_down_sets: [[vk::DescriptorSet; BLOOM_MIPS as usize]; 2],
     bloom_up_sets: [vk::DescriptorSet; (BLOOM_MIPS - 1) as usize],
 
+    dof_af_layout: vk::DescriptorSetLayout,
+    dof_af_pipe_layout: vk::PipelineLayout,
+    dof_af_pipe: vk::Pipeline,
+    dof_af_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+
+    dof_bokeh_layout: vk::DescriptorSetLayout,
+    dof_bokeh_pipe_layout: vk::PipelineLayout,
+    dof_bokeh_pipe: vk::Pipeline,
+    dof_bokeh_sets: [[vk::DescriptorSet; 2]; FRAMES_IN_FLIGHT],
+
     pub taa_write_idx: usize,
     pub taa_history_valid: bool,
+    dof_bokeh_initialized: bool,
     hdr_format: vk::Format,
 }
 
@@ -144,6 +163,7 @@ impl PostProcessSystem {
         let (froxel_raw, froxel_integrated) = create_froxel_images(device, allocator, budget)?;
         let taa_history = create_taa_images(device, allocator, budget, extent, hdr_format)?;
         let bloom_chain = create_bloom_image(device, allocator, budget, half, hdr_format)?;
+        let dof_bokeh = create_dof_bokeh_image(device, allocator, budget, half)?;
 
         let mut histogram_buf = GpuBuffer::new_host_visible(
             device,
@@ -167,6 +187,17 @@ impl PostProcessSystem {
         )?;
         exposure_buf.write_slice(&[1.0_f32, 0.18, 0.0, 0.0])?;
 
+        let mut dof_focus_buf = GpuBuffer::new_host_visible(
+            device,
+            allocator,
+            budget,
+            "dof_focus_state",
+            16,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            VramCategory::Misc,
+        )?;
+        dof_focus_buf.write_slice(&[0.0_f32, 0.0, 0.0, 0.0])?;
+
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
@@ -182,13 +213,13 @@ impl PostProcessSystem {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 16,
+                descriptor_count: 24,
             },
         ];
         let pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(48)
+                    .max_sets(64)
                     .pool_sizes(&pool_sizes),
                 None,
             )
@@ -262,6 +293,17 @@ impl PostProcessSystem {
         let bloom_up_pipe_layout = create_pipe_layout(device, bloom_layout, &[])?;
         let bloom_up_pipe = create_compute_pipeline(device, bloom_up_pipe_layout, BLOOM_UP_SPV)?;
 
+        let dof_af_layout = create_layout(device, &[b_ubo(0), b_samp(1), b_ssbo(2)])?;
+        let dof_af_pipe_layout = create_pipe_layout(device, dof_af_layout, &[])?;
+        let dof_af_pipe = create_compute_pipeline(device, dof_af_pipe_layout, DOF_AF_SPV)?;
+
+        let dof_bokeh_layout = create_layout(
+            device,
+            &[b_ubo(0), b_samp(1), b_samp(2), b_ssbo(3), b_store(4)],
+        )?;
+        let dof_bokeh_pipe_layout = create_pipe_layout(device, dof_bokeh_layout, &[])?;
+        let dof_bokeh_pipe = create_compute_pipeline(device, dof_bokeh_pipe_layout, DOF_BOKEH_SPV)?;
+
         let gtao_sets = [
             alloc_set(device, pool, gtao_layout)?,
             alloc_set(device, pool, gtao_layout)?,
@@ -302,6 +344,21 @@ impl PostProcessSystem {
             *slot = alloc_set(device, pool, bloom_layout)?;
         }
 
+        let dof_af_sets = [
+            alloc_set(device, pool, dof_af_layout)?,
+            alloc_set(device, pool, dof_af_layout)?,
+        ];
+        let dof_bokeh_sets = [
+            [
+                alloc_set(device, pool, dof_bokeh_layout)?,
+                alloc_set(device, pool, dof_bokeh_layout)?,
+            ],
+            [
+                alloc_set(device, pool, dof_bokeh_layout)?,
+                alloc_set(device, pool, dof_bokeh_layout)?,
+            ],
+        ];
+
         let sys = Self {
             linear_sampler,
             ao_raw,
@@ -310,8 +367,10 @@ impl PostProcessSystem {
             froxel_integrated,
             taa_history,
             bloom_chain,
+            dof_bokeh,
             histogram_buf,
             exposure_buf,
+            dof_focus_buf,
             pool,
             gtao_layout,
             gtao_pipe_layout,
@@ -348,8 +407,17 @@ impl PostProcessSystem {
             bloom_up_pipe,
             bloom_down_sets,
             bloom_up_sets,
+            dof_af_layout,
+            dof_af_pipe_layout,
+            dof_af_pipe,
+            dof_af_sets,
+            dof_bokeh_layout,
+            dof_bokeh_pipe_layout,
+            dof_bokeh_pipe,
+            dof_bokeh_sets,
             taa_write_idx: 0,
             taa_history_valid: false,
+            dof_bokeh_initialized: false,
             hdr_format,
         };
 
@@ -387,6 +455,7 @@ impl PostProcessSystem {
         csm_view: vk::ImageView,
         csm_sampler: vk::Sampler,
     ) -> Result<(), EngineError> {
+        self.dof_bokeh.destroy(device, allocator, budget);
         self.bloom_chain.destroy(device, allocator, budget);
         for img in &mut self.taa_history {
             img.destroy(device, allocator, budget);
@@ -400,7 +469,9 @@ impl PostProcessSystem {
         self.ao_blur = ao_blur;
         self.taa_history = create_taa_images(device, allocator, budget, extent, self.hdr_format)?;
         self.bloom_chain = create_bloom_image(device, allocator, budget, half, self.hdr_format)?;
+        self.dof_bokeh = create_dof_bokeh_image(device, allocator, budget, half)?;
         self.taa_history_valid = false;
+        self.dof_bokeh_initialized = false;
         self.taa_write_idx = 0;
 
         self.write_all_descriptors(
@@ -452,6 +523,8 @@ impl PostProcessSystem {
         let csm_samp = [img_samp(csm_sampler, csm_view)];
         let hist_ssbo = [buf_info(self.histogram_buf.buffer)];
         let exp_ssbo = [buf_info(self.exposure_buf.buffer)];
+        let dof_ssbo = [buf_info(self.dof_focus_buf.buffer)];
+        let dof_store = [img_store(self.dof_bokeh.view)];
 
         for i in 0..FRAMES_IN_FLIGHT {
             let f_buf = [buf_info(frame_ubos[i].buffer)];
@@ -471,6 +544,9 @@ impl PostProcessSystem {
                 w_ubo(self.exp_adapt_sets[i], 0, &f_buf),
                 w_ssbo(self.exp_adapt_sets[i], 1, &hist_ssbo),
                 w_ssbo(self.exp_adapt_sets[i], 2, &exp_ssbo),
+                w_ubo(self.dof_af_sets[i], 0, &f_buf),
+                w_samp(self.dof_af_sets[i], 1, &depth_ro),
+                w_ssbo(self.dof_af_sets[i], 2, &dof_ssbo),
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
 
@@ -480,6 +556,10 @@ impl PostProcessSystem {
                     self.linear_sampler,
                     self.taa_history[read_idx].view,
                 )];
+                let taa_curr_samp = [img_samp(
+                    self.linear_sampler,
+                    self.taa_history[write_idx].view,
+                )];
                 let curr_store = [img_store(self.taa_history[write_idx].view)];
                 let tw = [
                     w_ubo(self.taa_sets[i][write_idx], 0, &f_buf),
@@ -487,6 +567,11 @@ impl PostProcessSystem {
                     w_samp(self.taa_sets[i][write_idx], 2, &prev_samp),
                     w_samp(self.taa_sets[i][write_idx], 3, &depth_ro),
                     w_store(self.taa_sets[i][write_idx], 4, &curr_store),
+                    w_ubo(self.dof_bokeh_sets[i][write_idx], 0, &f_buf),
+                    w_samp(self.dof_bokeh_sets[i][write_idx], 1, &taa_curr_samp),
+                    w_samp(self.dof_bokeh_sets[i][write_idx], 2, &depth_ro),
+                    w_ssbo(self.dof_bokeh_sets[i][write_idx], 3, &dof_ssbo),
+                    w_store(self.dof_bokeh_sets[i][write_idx], 4, &dof_store),
                 ];
                 unsafe { device.update_descriptor_sets(&tw, &[]) };
             }
@@ -713,13 +798,14 @@ impl PostProcessSystem {
         );
     }
 
-    /// Runs TAA -> Auto-Exposure -> 5-mip Bloom and returns the resolved TAA image index.
+    /// Runs TAA -> optional Autofocus DoF -> Auto-Exposure -> 5-mip Bloom and returns the resolved TAA image index.
     pub fn record_taa_exposure_bloom(
         &mut self,
         device: &ash::Device,
         cmd: vk::CommandBuffer,
         frame_idx: usize,
         full_extent: vk::Extent2D,
+        dof_active: bool,
     ) -> usize {
         let write_idx = self.taa_write_idx;
         let read_idx = 1 - write_idx;
@@ -794,6 +880,96 @@ impl PostProcessSystem {
             vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
             vk::AccessFlags2::SHADER_SAMPLED_READ,
         );
+
+        // Optional half-res autofocus DoF (zero dispatch cost when off).
+        if dof_active {
+            unsafe {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.dof_af_pipe);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.dof_af_pipe_layout,
+                    0,
+                    &[self.dof_af_sets[frame_idx]],
+                    &[],
+                );
+                device.cmd_dispatch(cmd, 1, 1, 1);
+            }
+            let dof_barrier = [vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                )
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+                .buffer(self.dof_focus_buf.buffer)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            unsafe {
+                device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().buffer_memory_barriers(&dof_barrier),
+                );
+            }
+            let old_dof = if self.dof_bokeh_initialized {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            } else {
+                vk::ImageLayout::UNDEFINED
+            };
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.dof_bokeh.image,
+                vk::ImageAspectFlags::COLOR,
+                old_dof,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            );
+            let half = self.dof_bokeh.extent;
+            unsafe {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.dof_bokeh_pipe);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.dof_bokeh_pipe_layout,
+                    0,
+                    &[self.dof_bokeh_sets[frame_idx][write_idx]],
+                    &[],
+                );
+                device.cmd_dispatch(cmd, half.width.div_ceil(8), half.height.div_ceil(8), 1);
+            }
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.dof_bokeh.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            );
+            self.dof_bokeh_initialized = true;
+        } else if !self.dof_bokeh_initialized {
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.dof_bokeh.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            );
+            self.dof_bokeh_initialized = true;
+        }
 
         // Auto-exposure histogram + adaptation.
         unsafe {
@@ -975,6 +1151,14 @@ impl PostProcessSystem {
         budget: &mut VramBudgetTracker,
     ) {
         unsafe {
+            device.destroy_pipeline(self.dof_bokeh_pipe, None);
+            device.destroy_pipeline_layout(self.dof_bokeh_pipe_layout, None);
+            device.destroy_descriptor_set_layout(self.dof_bokeh_layout, None);
+
+            device.destroy_pipeline(self.dof_af_pipe, None);
+            device.destroy_pipeline_layout(self.dof_af_pipe_layout, None);
+            device.destroy_descriptor_set_layout(self.dof_af_layout, None);
+
             device.destroy_pipeline(self.bloom_up_pipe, None);
             device.destroy_pipeline_layout(self.bloom_up_pipe_layout, None);
             device.destroy_pipeline(self.bloom_down_pipe, None);
@@ -1012,8 +1196,10 @@ impl PostProcessSystem {
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_sampler(self.linear_sampler, None);
         }
+        self.dof_focus_buf.destroy(device, allocator, budget);
         self.exposure_buf.destroy(device, allocator, budget);
         self.histogram_buf.destroy(device, allocator, budget);
+        self.dof_bokeh.destroy(device, allocator, budget);
         self.bloom_chain.destroy(device, allocator, budget);
         for img in &mut self.taa_history {
             img.destroy(device, allocator, budget);
@@ -1144,6 +1330,25 @@ fn create_bloom_image(
         half,
         BLOOM_MIPS,
         hdr_format,
+        vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
+        vk::ImageAspectFlags::COLOR,
+        VramCategory::HdrTargets,
+    )
+}
+
+fn create_dof_bokeh_image(
+    device: &ash::Device,
+    allocator: &mut Allocator,
+    budget: &mut VramBudgetTracker,
+    half: vk::Extent2D,
+) -> Result<GpuImage, EngineError> {
+    GpuImage::new(
+        device,
+        allocator,
+        budget,
+        "dof_bokeh",
+        half,
+        vk::Format::R16G16B16A16_SFLOAT,
         vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
         vk::ImageAspectFlags::COLOR,
         VramCategory::HdrTargets,

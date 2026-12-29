@@ -1,0 +1,105 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba8, set = 0, binding = 0) readonly uniform image2DArray u_albedo_height;
+layout(rgba8, set = 0, binding = 1) writeonly uniform image2DArray o_normal_orm;
+
+float sample_h(ivec2 p, int layer, ivec2 sz) {
+    ivec2 w = ivec2(
+        ((p.x % sz.x) + sz.x) % sz.x,
+        ((p.y % sz.y) + sz.y) % sz.y
+    );
+    return imageLoad(u_albedo_height, ivec3(w, layer)).a;
+}
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    ivec3 sz = imageSize(o_normal_orm);
+    if (gid.x >= sz.x || gid.y >= sz.y || gid.z >= sz.z) {
+        return;
+    }
+
+    int layer = gid.z;
+    ivec2 c = gid.xy;
+    float h = sample_h(c, layer, sz.xy);
+
+    // Dual-scale 3x3 Scharr gradient (1-texel micro + 3-texel bevel).
+    float tl = sample_h(c + ivec2(-1, -1), layer, sz.xy);
+    float tc = sample_h(c + ivec2( 0, -1), layer, sz.xy);
+    float tr = sample_h(c + ivec2( 1, -1), layer, sz.xy);
+    float ml = sample_h(c + ivec2(-1,  0), layer, sz.xy);
+    float mr = sample_h(c + ivec2( 1,  0), layer, sz.xy);
+    float bl = sample_h(c + ivec2(-1,  1), layer, sz.xy);
+    float bc = sample_h(c + ivec2( 0,  1), layer, sz.xy);
+    float br = sample_h(c + ivec2( 1,  1), layer, sz.xy);
+
+    float gx1 = (3.0 * (tr - tl) + 10.0 * (mr - ml) + 3.0 * (br - bl)) / 16.0;
+    float gy1 = (3.0 * (bl - tl) + 10.0 * (bc - tc) + 3.0 * (br - tr)) / 16.0;
+
+    float tl3 = sample_h(c + ivec2(-3, -3), layer, sz.xy);
+    float tc3 = sample_h(c + ivec2( 0, -3), layer, sz.xy);
+    float tr3 = sample_h(c + ivec2( 3, -3), layer, sz.xy);
+    float ml3 = sample_h(c + ivec2(-3,  0), layer, sz.xy);
+    float mr3 = sample_h(c + ivec2( 3,  0), layer, sz.xy);
+    float bl3 = sample_h(c + ivec2(-3,  3), layer, sz.xy);
+    float bc3 = sample_h(c + ivec2( 0,  3), layer, sz.xy);
+    float br3 = sample_h(c + ivec2( 3,  3), layer, sz.xy);
+
+    float gx3 = (3.0 * (tr3 - tl3) + 10.0 * (mr3 - ml3) + 3.0 * (br3 - bl3)) / 16.0;
+    float gy3 = (3.0 * (bl3 - tl3) + 10.0 * (bc3 - tc3) + 3.0 * (br3 - tr3)) / 16.0;
+
+    float gx = gx1 * 0.58 + gx3 * 0.42;
+    float gy = gy1 * 0.58 + gy3 * 0.42;
+    float strength;
+    if (layer == 0) {
+        strength = 8.2;
+    } else if (layer == 1) {
+        strength = 4.5;
+    } else if (layer == 2) {
+        strength = 7.4;
+    } else if (layer == 3) {
+        strength = 6.4;
+    } else if (layer == 4) {
+        strength = 5.8;
+    } else if (layer == 5) {
+        strength = 3.4;
+    } else if (layer == 6) {
+        strength = 6.8;
+    } else {
+        strength = 5.2;
+    }
+    vec3 n = normalize(vec3(-gx * strength, -gy * strength, 1.0));
+
+    // Multi-radius cavity AO (radius 3 & 8 texels).
+    float avg_near = (ml3 + mr3 + bc3 + tc3) * 0.25;
+    float avg_far = (
+        sample_h(c + ivec2( 8,  0), layer, sz.xy) +
+        sample_h(c + ivec2(-8,  0), layer, sz.xy) +
+        sample_h(c + ivec2( 0,  8), layer, sz.xy) +
+        sample_h(c + ivec2( 0, -8), layer, sz.xy)
+    ) * 0.25;
+    float cavity = clamp((h - avg_near) * 1.4 + (h - avg_far) * 0.9, -0.65, 0.25);
+    float ao = clamp(0.72 + cavity * 1.25, 0.20, 1.0);
+
+    float rough;
+    if (layer == 0) {
+        rough = mix(0.88, 0.58, h); // granite
+    } else if (layer == 1) {
+        rough = mix(0.95, 0.78, h); // tundra
+    } else if (layer == 2) {
+        rough = mix(0.84, 0.52, h); // scree / shingle
+    } else if (layer == 3) {
+        rough = mix(0.94, 0.75, h); // spruce bark
+    } else if (layer == 4) {
+        rough = mix(0.96, 0.80, h); // conifer forest floor
+    } else if (layer == 5) {
+        rough = mix(0.48, 0.22, h); // snow / sastrugi
+    } else if (layer == 6) {
+        rough = mix(0.48, 0.18, h); // wet coastal slate
+    } else {
+        rough = mix(0.95, 0.76, h); // alpine heather
+    }
+
+    imageStore(o_normal_orm, gid, vec4(n.xy * 0.5 + 0.5, ao, rough));
+}

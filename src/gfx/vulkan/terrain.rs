@@ -109,6 +109,9 @@ impl TerrainSystem {
         ring_count: u32,
         base_cell_size_m: f32,
         world_size_m: f32,
+        pbr_albedo_view: vk::ImageView,
+        pbr_norm_orm_view: vk::ImageView,
+        pbr_sampler: vk::Sampler,
         wireframe_supported: bool,
     ) -> Result<Self, EngineError> {
         let hm_extent = vk::Extent2D {
@@ -234,7 +237,7 @@ impl TerrainSystem {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 32,
+                descriptor_count: 40,
             },
         ];
         let pool = unsafe {
@@ -382,6 +385,16 @@ impl TerrainSystem {
                     vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                     vk::ShaderStageFlags::FRAGMENT,
                 ),
+                binding(
+                    13,
+                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ),
+                binding(
+                    14,
+                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ),
             ],
         )?;
         let push_ranges = [vk::PushConstantRange {
@@ -477,6 +490,9 @@ impl TerrainSystem {
             transmittance_view,
             sky_view_view,
             sky_sampler,
+            pbr_albedo_view,
+            pbr_norm_orm_view,
+            pbr_sampler,
         );
         Ok(sys)
     }
@@ -491,6 +507,9 @@ impl TerrainSystem {
         transmittance_view: vk::ImageView,
         sky_view_view: vk::ImageView,
         sky_sampler: vk::Sampler,
+        pbr_albedo_view: vk::ImageView,
+        pbr_norm_orm_view: vk::ImageView,
+        pbr_sampler: vk::Sampler,
     ) {
         let t_ubo_0 = [vk::DescriptorBufferInfo::default()
             .buffer(terrain_ubos[0].buffer)
@@ -585,6 +604,14 @@ impl TerrainSystem {
             .sampler(self.repeat_sampler)
             .image_view(self.noise_lut.view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let pbr_albedo_sample = [vk::DescriptorImageInfo::default()
+            .sampler(pbr_sampler)
+            .image_view(pbr_albedo_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let pbr_norm_orm_sample = [vk::DescriptorImageInfo::default()
+            .sampler(pbr_sampler)
+            .image_view(pbr_norm_orm_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
 
         for i in 0..FRAMES_IN_FLIGHT {
             let f_buf = [vk::DescriptorBufferInfo::default()
@@ -641,6 +668,16 @@ impl TerrainSystem {
                     .dst_binding(12)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(&noise_lut_sample),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.draw_sets[i])
+                    .dst_binding(13)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&pbr_albedo_sample),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.draw_sets[i])
+                    .dst_binding(14)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&pbr_norm_orm_sample),
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }

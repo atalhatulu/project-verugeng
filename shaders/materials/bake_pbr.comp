@@ -1,0 +1,215 @@
+#version 460
+
+#include "pbr_ops.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba8, set = 0, binding = 0) writeonly uniform image2DArray o_albedo_height;
+
+vec4 bake_granite(vec2 uv, ivec2 px, int res) {
+    vec2 warp_m = vec2(tile_fbm(uv, 4, 11u) - 0.5, tile_fbm(uv, 4, 29u) - 0.5) * 0.16;
+    vec2 warp_f = vec2(tile_noise(uv, 16, 43u) - 0.5, tile_noise(uv, 16, 59u) - 0.5) * 0.045;
+    vec2 warp_j = vec2(tile_noise(uv, 48, 71u) - 0.5, tile_noise(uv, 48, 83u) - 0.5) * 0.014;
+    vec2 wuv = fract(uv + warp_m + warp_f + warp_j);
+
+    float strata = tile_noise(vec2(wuv.x * 0.5, fract(wuv.y * 2.0)), 6, 131u) * 0.50
+        + tile_noise(vec2(wuv.x, fract(wuv.y * 2.0)), 14, 149u) * 0.30
+        + tile_noise(vec2(wuv.x, fract(wuv.y * 2.0)), 28, 163u) * 0.20;
+
+    float rfbm = tile_ridged(wuv, 16, 307u);
+    vec3 v1 = tile_voronoi(wuv, 6, 101u);
+    vec3 v2 = tile_voronoi(wuv, 14, 203u);
+    float crack_major = smoothstep(0.0, 0.065, v1.y + (rfbm - 0.5) * 0.04);
+    float crack_minor = smoothstep(0.0, 0.050, v2.y + (rfbm - 0.5) * 0.03);
+    float block_step = mix(0.32, 1.0, v1.z) * 0.52 + mix(0.58, 1.0, v2.z) * 0.48;
+
+    float sp = hash21(px, res, 733u);
+    float quartz = smoothstep(0.80, 0.99, sp) * 0.26;
+    float biotite = (1.0 - smoothstep(0.01, 0.22, sp)) * 0.34;
+
+    float h = (block_step * 0.44 + strata * 0.24 + rfbm * 0.32)
+        * (0.24 + 0.76 * crack_major) * (0.58 + 0.42 * crack_minor);
+    h = clamp(h + quartz * 0.10 - biotite * 0.08, 0.0, 1.0);
+
+    vec3 crevice = vec3(20.0, 22.0, 26.0) / 255.0;
+    vec3 mid_grey = vec3(102.0, 100.0, 96.0) / 255.0;
+    vec3 ridge = vec3(154.0, 150.0, 142.0) / 255.0;
+    vec3 col = (h < 0.55)
+        ? mix(crevice, mid_grey, clamp(h / 0.55, 0.0, 1.0))
+        : mix(mid_grey, ridge, clamp((h - 0.55) / 0.45, 0.0, 1.0));
+
+    float weather_m = tile_fbm(uv, 6, 409u);
+    col = mix(col, col * (vec3(64.0, 72.0, 82.0) / 102.0), smoothstep(0.55, 0.85, weather_m) * 0.38);
+    col = mix(col, vec3(118.0, 92.0, 68.0) / 255.0, smoothstep(0.60, 0.90, strata) * 0.22);
+
+    float lichen = (1.0 - smoothstep(0.14, 0.48, crack_major)) * smoothstep(0.42, 0.78, tile_fbm(uv, 8, 509u));
+    col = mix(col, vec3(106.0, 114.0, 68.0) / 255.0, lichen * 0.48);
+
+    col = mix(col, vec3(198.0, 194.0, 186.0) / 255.0, quartz * 0.75);
+    col *= (1.0 - biotite);
+    return vec4(clamp(col, 0.0, 1.0), h);
+}
+
+vec4 bake_tundra(vec2 uv, ivec2 px, int res) {
+    vec2 warp = vec2(tile_noise(uv, 8, 401u) - 0.5, tile_noise(uv, 8, 409u) - 0.5) * 0.08;
+    vec2 wuv = fract(uv + warp);
+    float tussock = tile_fbm(wuv, 10, 419u);
+
+    float s1 = tile_noise(vec2(fract(wuv.x * 2.0 + wuv.y * 0.7), wuv.y), 32, 457u);
+    float s2 = tile_noise(vec2(wuv.x, fract(wuv.y * 2.0 - wuv.x * 0.6)), 64, 467u);
+    float s3 = tile_noise(vec2(fract(uv.x + uv.y), fract(uv.x - uv.y)), 96, 479u);
+    float fibers = clamp(s1 * 0.36 + s2 * 0.36 + s3 * 0.28, 0.0, 1.0);
+
+    float grit = hash21(px, res, 503u);
+    float pebble = (tussock < 0.32 && grit > 0.85) ? clamp((grit - 0.85) / 0.15, 0.0, 1.0) : 0.0;
+    float h = clamp(tussock * 0.50 + fibers * 0.50 + pebble * 0.08, 0.0, 1.0);
+
+    vec3 humus = vec3(24.0, 28.0, 16.0) / 255.0;
+    vec3 moss = vec3(58.0, 84.0, 32.0) / 255.0;
+    vec3 olive = vec3(96.0, 110.0, 46.0) / 255.0;
+    vec3 straw = vec3(142.0, 124.0, 64.0) / 255.0;
+    vec3 col = (h < 0.5) ? mix(humus, moss, h * 2.0) : mix(moss, olive, (h - 0.5) * 2.0);
+    float dry = clamp((fibers - 0.56) / 0.44, 0.0, 1.0) * clamp((tussock - 0.30) / 0.70, 0.0, 1.0);
+    col = mix(col, straw, dry * 0.64);
+    col = mix(col, vec3(122.0, 120.0, 112.0) / 255.0, pebble * 0.72);
+    return vec4(clamp(col, 0.0, 1.0), h);
+}
+
+vec4 bake_scree(vec2 uv, ivec2 px, int res) {
+    vec3 st1 = tile_sampler_stones(uv, 10, 701u);
+    vec3 st2 = tile_sampler_stones(fract(uv + vec2(0.37, 0.19)), 20, 809u);
+    float use_1 = step(st2.x * 0.84, st1.x);
+    float h_stone = max(st1.x, st2.x * 0.84);
+    float sid = mix(st2.y, st1.y, use_1);
+    float micro = tile_ridged(uv, 40, 911u);
+    float h = clamp(h_stone * (0.78 + 0.22 * micro) + (hash21(px, res, 947u) - 0.5) * 0.04, 0.0, 1.0);
+
+    vec3 grit_dark = vec3(28.0, 26.0, 24.0) / 255.0;
+    vec3 basalt = vec3(58.0, 60.0, 64.0) / 255.0;
+    vec3 granite = vec3(128.0, 126.0, 120.0) / 255.0;
+    vec3 quartzite = vec3(152.0, 138.0, 116.0) / 255.0;
+    vec3 stone_col = mix(basalt, mix(granite, quartzite, sid), smoothstep(0.08, 0.92, sid));
+    vec3 col = mix(grit_dark, stone_col, smoothstep(0.06, 0.34, h_stone));
+    col *= mix(0.76, 1.12, micro);
+    return vec4(clamp(col, 0.0, 1.0), h);
+}
+
+vec4 bake_bark(vec2 uv) {
+    float warp = (tile_noise(uv, 6, 1011u) - 0.5) * 0.09;
+    vec2 wuv = vec2(fract(uv.x + warp), uv.y);
+    float f1 = tile_noise(vec2(wuv.x, uv.y), 16, 1021u);
+    float f2 = tile_noise(vec2(fract(uv.x + warp * 0.5), uv.y), 32, 1031u);
+    float f3 = tile_noise(uv, 64, 1049u);
+    float fissure = clamp(f1 * 0.52 + f2 * 0.30 + f3 * 0.18, 0.0, 1.0);
+    float h_crack = tile_noise(vec2(uv.x, fract(uv.y * 4.0)), 16, 1061u);
+    float h_mask = smoothstep(0.14, 0.34, h_crack);
+    float h = clamp(fissure * (0.28 + 0.72 * h_mask), 0.0, 1.0);
+
+    vec3 furrow = vec3(18.0, 14.0, 12.0) / 255.0;
+    vec3 cinnamon = vec3(96.0, 62.0, 42.0) / 255.0;
+    vec3 grey_plate = vec3(86.0, 78.0, 70.0) / 255.0;
+    vec3 plate = mix(cinnamon, grey_plate, clamp(tile_noise(uv, 12, 1087u) * 0.7 + 0.15, 0.0, 1.0));
+    vec3 col = mix(furrow, plate, pow(h, 0.88));
+
+    float lichen = step(0.76, tile_noise(uv, 24, 1097u)) * smoothstep(0.45, 0.78, h);
+    col = mix(col, vec3(124.0, 138.0, 108.0) / 255.0, lichen * 0.45);
+    float moss = smoothstep(0.28, 0.0, uv.y) * smoothstep(0.35, 0.78, tile_noise(uv, 16, 1103u));
+    col = mix(col, vec3(32.0, 52.0, 22.0) / 255.0, moss * 0.75);
+    return vec4(clamp(col, 0.0, 1.0), h);
+}
+
+vec4 bake_forest_floor(vec2 uv) {
+    vec3 n1 = tile_sampler_needles(uv, 18, 1201u);
+    vec3 n2 = tile_sampler_needles(fract(uv + vec2(0.41, 0.27)), 32, 1303u);
+    float use_1 = step(n2.x * 0.86, n1.x);
+    float h = max(n1.x, n2.x * 0.86);
+    float nid = mix(n2.y, n1.y, use_1);
+    float twig = max(n1.z * use_1, n2.z * (1.0 - use_1));
+
+    vec3 humus = vec3(22.0, 18.0, 13.0) / 255.0;
+    vec3 needle_warm = vec3(92.0, 64.0, 34.0) / 255.0;
+    vec3 needle_dry = vec3(116.0, 86.0, 44.0) / 255.0;
+    vec3 twig_col = vec3(74.0, 58.0, 42.0) / 255.0;
+    vec3 col = mix(humus, mix(needle_warm, needle_dry, nid), smoothstep(0.08, 0.42, h));
+    col = mix(col, twig_col, twig * 0.85);
+    float moss_p = smoothstep(0.58, 0.85, tile_fbm(uv, 6, 1409u));
+    col = mix(col, vec3(44.0, 64.0, 26.0) / 255.0, moss_p * 0.42);
+    return vec4(clamp(col, 0.0, 1.0), clamp(h, 0.0, 1.0));
+}
+
+vec4 bake_snow(vec2 uv, ivec2 px, int res) {
+    // Wind-carved anisotropic sastrugi ridges.
+    vec2 w_uv = vec2(fract(uv.x * 1.0), fract(uv.y * 2.0));
+    float sas1 = tile_fbm(w_uv, 6, 1511u);
+    float sas2 = tile_ridged(w_uv, 14, 1543u);
+    float crust = tile_noise(uv, 48, 1571u);
+    float sparkle = smoothstep(0.96, 1.0, hash21(px, res, 1601u)) * 0.14;
+    float h = clamp(sas1 * 0.52 + sas2 * 0.34 + crust * 0.14 + sparkle, 0.0, 1.0);
+
+    vec3 trough = vec3(204.0, 216.0, 232.0) / 255.0;
+    vec3 crest = vec3(246.0, 248.0, 252.0) / 255.0;
+    vec3 col = mix(trough, crest, smoothstep(0.18, 0.88, h));
+    col += vec3(sparkle * 0.6);
+    return vec4(clamp(col, 0.0, 1.0), h);
+}
+
+vec4 bake_coastal_slate(vec2 uv) {
+    vec2 warp = vec2(tile_fbm(uv, 4, 1709u) - 0.5, tile_fbm(uv, 4, 1723u) - 0.5) * 0.08;
+    vec2 wuv = fract(uv + warp);
+    float ledge = tile_noise(vec2(wuv.x * 0.5, fract(wuv.y * 3.0)), 8, 1741u) * 0.55
+        + tile_ridged(vec2(wuv.x, fract(wuv.y * 2.0)), 16, 1777u) * 0.45;
+    vec3 v = tile_voronoi(wuv, 8, 1801u);
+    float crack = smoothstep(0.0, 0.07, v.y);
+    float h = clamp(ledge * (0.35 + 0.65 * crack), 0.0, 1.0);
+
+    vec3 dark_slate = vec3(26.0, 30.0, 36.0) / 255.0;
+    vec3 wet_slate = vec3(84.0, 92.0, 102.0) / 255.0;
+    vec3 col = mix(dark_slate, wet_slate, h);
+    float algae = (1.0 - smoothstep(0.12, 0.48, crack)) * smoothstep(0.45, 0.80, tile_fbm(uv, 8, 1847u));
+    col = mix(col, vec3(32.0, 52.0, 34.0) / 255.0, algae * 0.55);
+    return vec4(clamp(col, 0.0, 1.0), h);
+}
+
+vec4 bake_heather(vec2 uv) {
+    vec2 warp = vec2(tile_noise(uv, 8, 1901u) - 0.5, tile_noise(uv, 8, 1931u) - 0.5) * 0.10;
+    vec2 wuv = fract(uv + warp);
+    float clump = tile_fbm(wuv, 10, 1951u);
+    float stems = tile_ridged(wuv, 24, 1987u) * 0.60 + tile_noise(uv, 64, 2003u) * 0.40;
+    float h = clamp(clump * 0.48 + stems * 0.52, 0.0, 1.0);
+
+    vec3 base_c = vec3(42.0, 48.0, 24.0) / 255.0;
+    vec3 dry_sedge = vec3(118.0, 86.0, 46.0) / 255.0;
+    vec3 blossom = vec3(104.0, 72.0, 62.0) / 255.0;
+    vec3 col = mix(base_c, dry_sedge, smoothstep(0.22, 0.78, h));
+    float b_mask = smoothstep(0.62, 0.90, tile_noise(uv, 16, 2027u)) * smoothstep(0.45, 0.82, stems);
+    col = mix(col, blossom, b_mask * 0.55);
+    return vec4(clamp(col, 0.0, 1.0), h);
+}
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    ivec3 sz = imageSize(o_albedo_height);
+    if (gid.x >= sz.x || gid.y >= sz.y || gid.z >= sz.z) {
+        return;
+    }
+    vec2 uv = (vec2(gid.xy) + 0.5) / vec2(sz.xy);
+    vec4 out_val;
+    if (gid.z == 0) {
+        out_val = bake_granite(uv, gid.xy, sz.x);
+    } else if (gid.z == 1) {
+        out_val = bake_tundra(uv, gid.xy, sz.x);
+    } else if (gid.z == 2) {
+        out_val = bake_scree(uv, gid.xy, sz.x);
+    } else if (gid.z == 3) {
+        out_val = bake_bark(uv);
+    } else if (gid.z == 4) {
+        out_val = bake_forest_floor(uv);
+    } else if (gid.z == 5) {
+        out_val = bake_snow(uv, gid.xy, sz.x);
+    } else if (gid.z == 6) {
+        out_val = bake_coastal_slate(uv);
+    } else {
+        out_val = bake_heather(uv);
+    }
+    imageStore(o_albedo_height, gid, out_val);
+}

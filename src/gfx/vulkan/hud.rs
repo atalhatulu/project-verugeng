@@ -14,7 +14,7 @@ use crate::gfx::vulkan::sync::{FRAMES_IN_FLIGHT, cmd_image_barrier};
 const HUD_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/hud/hud.vert.spv"));
 const HUD_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/hud/hud.frag.spv"));
 
-const MAX_HUD_VERTS: usize = 6 * 768;
+const MAX_HUD_VERTS: usize = 6 * 3072;
 const ATLAS_COLS: u32 = 16;
 const ATLAS_ROWS: u32 = 5;
 const CELL_W: u32 = 6;
@@ -57,6 +57,19 @@ pub struct HudLabel<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub struct HudMenuItem<'a> {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub label: &'a str,
+    pub value: &'a str,
+    pub active: bool,
+    pub hovered: bool,
+    pub is_header: bool,
+}
+
+#[derive(Clone, Copy)]
 pub struct HudMetrics<'a> {
     pub fps: f32,
     pub frame_ms: f32,
@@ -71,6 +84,12 @@ pub struct HudMetrics<'a> {
     pub vram_budget_mib: u64,
     pub shader_status: &'a str,
     pub wireframe: bool,
+    pub show_telemetry: bool,
+    pub show_crosshair: bool,
+    pub dof_active: bool,
+    pub menu_open: bool,
+    pub menu_panel: [f32; 4],
+    pub menu_items: &'a [HudMenuItem<'a>],
     pub gpu_timings: GpuPassTimings,
     pub labels: &'a [HudLabel<'a>],
 }
@@ -278,9 +297,10 @@ impl HudSystem {
                 metrics.vram_used_mib, metrics.vram_budget_mib
             ),
             format!(
-                "SHDR {}  [F2 {}  F3 HUD  F5 RLD]",
+                "SHDR {}  [M MENU  F2 {}  F3 HUD  C {}]",
                 metrics.shader_status,
-                if metrics.wireframe { "WIRE:ON" } else { "WIRE" }
+                if metrics.wireframe { "WIRE:ON" } else { "WIRE" },
+                if metrics.dof_active { "DOF:ON" } else { "DOF" }
             ),
             format!(
                 "GPU  TER {:.2} AOF {:.2} CLD {:.2} WTR {:.2}",
@@ -310,50 +330,85 @@ impl HudSystem {
         let box_w = max_len * char_adv + pad_x * 2.0;
         let box_h = lines.len() as f32 * line_h + pad_y * 2.0 - 2.0 * scale;
 
-        // Solid white pixel at bottom-right cell (row 4, col 15) for background quad.
+        // Solid white pixel at bottom-right cell (row 4, col 15) for background quad & crosshair.
         let white_uv = [
             ((15 * CELL_W + 2) as f32) / ATLAS_W as f32,
             ((4 * CELL_H + 2) as f32) / ATLAS_H as f32,
         ];
-        push_quad(
-            &mut verts,
-            origin_x,
-            origin_y,
-            box_w,
-            box_h,
-            white_uv,
-            white_uv,
-            [0.04, 0.05, 0.07, 0.62],
-        );
 
-        let text_color = [0.92, 0.96, 1.0, 0.96];
-        for (row, line) in lines.iter().enumerate() {
-            let y = origin_y + pad_y + row as f32 * line_h;
-            for (col, ch) in line.chars().enumerate() {
-                let c = ch.to_ascii_uppercase();
-                let code = c as u32;
-                if !(32..=95).contains(&code) {
-                    continue;
+        if metrics.show_telemetry {
+            push_quad(
+                &mut verts,
+                origin_x,
+                origin_y,
+                box_w,
+                box_h,
+                white_uv,
+                white_uv,
+                [0.04, 0.05, 0.07, 0.62],
+            );
+
+            let text_color = [0.92, 0.96, 1.0, 0.96];
+            for (row, line) in lines.iter().enumerate() {
+                let y = origin_y + pad_y + row as f32 * line_h;
+                for (col, ch) in line.chars().enumerate() {
+                    let c = ch.to_ascii_uppercase();
+                    let code = c as u32;
+                    if !(32..=95).contains(&code) {
+                        continue;
+                    }
+                    let idx = code - 32;
+                    let gx = idx % ATLAS_COLS;
+                    let gy = idx / ATLAS_COLS;
+                    let u0 = (gx * CELL_W) as f32 / ATLAS_W as f32;
+                    let v0 = (gy * CELL_H) as f32 / ATLAS_H as f32;
+                    let u1 = (gx * CELL_W + 5) as f32 / ATLAS_W as f32;
+                    let v1 = (gy * CELL_H + 7) as f32 / ATLAS_H as f32;
+                    let x = origin_x + pad_x + col as f32 * char_adv;
+                    push_quad(
+                        &mut verts,
+                        x,
+                        y,
+                        5.0 * scale,
+                        7.0 * scale,
+                        [u0, v0],
+                        [u1, v1],
+                        text_color,
+                    );
                 }
-                let idx = code - 32;
-                let gx = idx % ATLAS_COLS;
-                let gy = idx / ATLAS_COLS;
-                let u0 = (gx * CELL_W) as f32 / ATLAS_W as f32;
-                let v0 = (gy * CELL_H) as f32 / ATLAS_H as f32;
-                let u1 = (gx * CELL_W + 5) as f32 / ATLAS_W as f32;
-                let v1 = (gy * CELL_H + 7) as f32 / ATLAS_H as f32;
-                let x = origin_x + pad_x + col as f32 * char_adv;
-                push_quad(
-                    &mut verts,
-                    x,
-                    y,
-                    5.0 * scale,
-                    7.0 * scale,
-                    [u0, v0],
-                    [u1, v1],
-                    text_color,
-                );
             }
+        }
+
+        if metrics.show_crosshair {
+            let cx = extent.width as f32 * 0.5;
+            let cy = extent.height as f32 * 0.5;
+            // Outer dark outline (5x5 px) for contrast against bright sky/snow.
+            push_quad(
+                &mut verts,
+                cx - 2.5,
+                cy - 2.5,
+                5.0,
+                5.0,
+                white_uv,
+                white_uv,
+                [0.02, 0.03, 0.05, 0.65],
+            );
+            // Inner bright center dot (3x3 px), warm-tinted when DoF / focus is active.
+            let dot_col = if metrics.dof_active {
+                [1.0, 0.90, 0.64, 0.95]
+            } else {
+                [0.98, 0.99, 1.0, 0.92]
+            };
+            push_quad(
+                &mut verts,
+                cx - 1.5,
+                cy - 1.5,
+                3.0,
+                3.0,
+                white_uv,
+                white_uv,
+                dot_col,
+            );
         }
 
         for label in metrics.labels {
@@ -400,6 +455,110 @@ impl HudSystem {
                     [u1, v1],
                     [1.0, 1.0, 1.0, 1.0],
                 );
+            }
+        }
+
+        if metrics.menu_open && metrics.menu_panel[2] > 0.0 && metrics.menu_panel[3] > 0.0 {
+            let [px, py, pw, ph] = metrics.menu_panel;
+            // Panel background + subtle border accent.
+            push_quad(
+                &mut verts,
+                px,
+                py,
+                pw,
+                ph,
+                white_uv,
+                white_uv,
+                [0.04, 0.06, 0.09, 0.86],
+            );
+            let border = [0.24, 0.42, 0.62, 0.72];
+            push_quad(&mut verts, px, py, pw, 2.0, white_uv, white_uv, border);
+            push_quad(
+                &mut verts,
+                px,
+                py + ph - 1.0,
+                pw,
+                1.0,
+                white_uv,
+                white_uv,
+                border,
+            );
+            push_quad(&mut verts, px, py, 1.0, ph, white_uv, white_uv, border);
+            push_quad(
+                &mut verts,
+                px + pw - 1.0,
+                py,
+                1.0,
+                ph,
+                white_uv,
+                white_uv,
+                border,
+            );
+
+            let mscale = 2.0_f32;
+            let madv = 6.0 * mscale;
+            let mtext_h = 7.0 * mscale;
+
+            for item in metrics.menu_items {
+                if item.is_header {
+                    let ty = item.y + (item.h - mtext_h) * 0.5;
+                    push_text(
+                        &mut verts,
+                        item.x + 6.0,
+                        ty,
+                        mscale,
+                        item.label,
+                        [0.58, 0.78, 0.98, 0.95],
+                    );
+                    push_quad(
+                        &mut verts,
+                        item.x + 4.0,
+                        item.y + item.h - 2.0,
+                        item.w - 8.0,
+                        1.0,
+                        white_uv,
+                        white_uv,
+                        [0.24, 0.36, 0.50, 0.55],
+                    );
+                    continue;
+                }
+
+                let bg = if item.hovered {
+                    [0.18, 0.28, 0.40, 0.94]
+                } else if item.active {
+                    [0.09, 0.22, 0.19, 0.88]
+                } else {
+                    [0.08, 0.11, 0.15, 0.78]
+                };
+                push_quad(
+                    &mut verts, item.x, item.y, item.w, item.h, white_uv, white_uv, bg,
+                );
+
+                let ty = item.y + (item.h - mtext_h) * 0.5;
+                push_text(
+                    &mut verts,
+                    item.x + 8.0,
+                    ty,
+                    mscale,
+                    item.label,
+                    [0.92, 0.96, 1.0, 0.98],
+                );
+                if !item.value.is_empty() {
+                    let vw = item.value.len() as f32 * madv - mscale;
+                    let val_col = if item.active {
+                        [0.45, 0.95, 0.65, 1.0]
+                    } else {
+                        [0.78, 0.82, 0.88, 0.88]
+                    };
+                    push_text(
+                        &mut verts,
+                        item.x + item.w - vw - 8.0,
+                        ty,
+                        mscale,
+                        item.value,
+                        val_col,
+                    );
+                }
             }
         }
 
@@ -516,6 +675,34 @@ fn push_quad(
         color,
     };
     out.extend_from_slice(&[v00, v01, v10, v10, v01, v11]);
+}
+
+fn push_text(out: &mut Vec<HudVertex>, x: f32, y: f32, scale: f32, text: &str, color: [f32; 4]) {
+    let char_adv = 6.0 * scale;
+    for (col, ch) in text.chars().enumerate() {
+        let c = ch.to_ascii_uppercase();
+        let code = c as u32;
+        if !(32..=95).contains(&code) {
+            continue;
+        }
+        let idx = code - 32;
+        let gx = idx % ATLAS_COLS;
+        let gy = idx / ATLAS_COLS;
+        let u0 = (gx * CELL_W) as f32 / ATLAS_W as f32;
+        let v0 = (gy * CELL_H) as f32 / ATLAS_H as f32;
+        let u1 = (gx * CELL_W + 5) as f32 / ATLAS_W as f32;
+        let v1 = (gy * CELL_H + 7) as f32 / ATLAS_H as f32;
+        push_quad(
+            out,
+            x + col as f32 * char_adv,
+            y,
+            5.0 * scale,
+            7.0 * scale,
+            [u0, v0],
+            [u1, v1],
+            color,
+        );
+    }
 }
 
 fn upload_atlas(
