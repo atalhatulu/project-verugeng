@@ -10,9 +10,13 @@ use crate::gfx::budget::{VramBudgetTracker, VramCategory};
 pub struct GpuImage {
     pub image: vk::Image,
     pub view: vk::ImageView,
+    pub layer_views: Vec<vk::ImageView>,
+    pub mip_views: Vec<vk::ImageView>,
     allocation: Option<Allocation>,
     pub format: vk::Format,
     pub extent: vk::Extent2D,
+    pub mip_levels: u32,
+    pub array_layers: u32,
     pub category: VramCategory,
     pub size_bytes: u64,
 }
@@ -30,16 +34,160 @@ impl GpuImage {
         aspect: vk::ImageAspectFlags,
         category: VramCategory,
     ) -> Result<Self, EngineError> {
-        let image_info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(format)
-            .extent(vk::Extent3D {
+        Self::create_internal(
+            device,
+            allocator,
+            budget,
+            name,
+            vk::ImageType::TYPE_2D,
+            vk::Extent3D {
                 width: extent.width.max(1),
                 height: extent.height.max(1),
                 depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
+            },
+            format,
+            1,
+            1,
+            usage,
+            aspect,
+            vk::ImageViewType::TYPE_2D,
+            false,
+            false,
+            category,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_2d_array(
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        budget: &mut VramBudgetTracker,
+        name: &str,
+        extent: vk::Extent2D,
+        array_layers: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+        category: VramCategory,
+    ) -> Result<Self, EngineError> {
+        Self::create_internal(
+            device,
+            allocator,
+            budget,
+            name,
+            vk::ImageType::TYPE_2D,
+            vk::Extent3D {
+                width: extent.width.max(1),
+                height: extent.height.max(1),
+                depth: 1,
+            },
+            format,
+            1,
+            array_layers.max(1),
+            usage,
+            aspect,
+            vk::ImageViewType::TYPE_2D_ARRAY,
+            true,
+            false,
+            category,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_3d(
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        budget: &mut VramBudgetTracker,
+        name: &str,
+        extent: vk::Extent3D,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+        category: VramCategory,
+    ) -> Result<Self, EngineError> {
+        Self::create_internal(
+            device,
+            allocator,
+            budget,
+            name,
+            vk::ImageType::TYPE_3D,
+            vk::Extent3D {
+                width: extent.width.max(1),
+                height: extent.height.max(1),
+                depth: extent.depth.max(1),
+            },
+            format,
+            1,
+            1,
+            usage,
+            aspect,
+            vk::ImageViewType::TYPE_3D,
+            false,
+            false,
+            category,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_mip_chain(
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        budget: &mut VramBudgetTracker,
+        name: &str,
+        extent: vk::Extent2D,
+        mip_levels: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+        category: VramCategory,
+    ) -> Result<Self, EngineError> {
+        Self::create_internal(
+            device,
+            allocator,
+            budget,
+            name,
+            vk::ImageType::TYPE_2D,
+            vk::Extent3D {
+                width: extent.width.max(1),
+                height: extent.height.max(1),
+                depth: 1,
+            },
+            format,
+            mip_levels.max(1),
+            1,
+            usage,
+            aspect,
+            vk::ImageViewType::TYPE_2D,
+            false,
+            true,
+            category,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_internal(
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        budget: &mut VramBudgetTracker,
+        name: &str,
+        image_type: vk::ImageType,
+        extent3d: vk::Extent3D,
+        format: vk::Format,
+        mip_levels: u32,
+        array_layers: u32,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+        view_type: vk::ImageViewType,
+        create_layer_views: bool,
+        create_mip_views: bool,
+        category: VramCategory,
+    ) -> Result<Self, EngineError> {
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(image_type)
+            .format(format)
+            .extent(extent3d)
+            .mip_levels(mip_levels)
+            .array_layers(array_layers)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
@@ -79,14 +227,14 @@ impl GpuImage {
 
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
-            .view_type(vk::ImageViewType::TYPE_2D)
+            .view_type(view_type)
             .format(format)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: aspect,
                 base_mip_level: 0,
-                level_count: 1,
+                level_count: mip_levels,
                 base_array_layer: 0,
-                layer_count: 1,
+                layer_count: array_layers,
             });
 
         let view = match unsafe { device.create_image_view(&view_info, None) } {
@@ -101,12 +249,63 @@ impl GpuImage {
             }
         };
 
+        let mut layer_views = Vec::new();
+        if create_layer_views {
+            for layer in 0..array_layers {
+                let info = vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: aspect,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: layer,
+                        layer_count: 1,
+                    });
+                let lv = unsafe { device.create_image_view(&info, None) }.map_err(|e| {
+                    EngineError::Vulkan(format!(
+                        "create layer view {layer} for `{name}` failed: {e}"
+                    ))
+                })?;
+                layer_views.push(lv);
+            }
+        }
+
+        let mut mip_views = Vec::new();
+        if create_mip_views {
+            for mip in 0..mip_levels {
+                let info = vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: aspect,
+                        base_mip_level: mip,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    });
+                let mv = unsafe { device.create_image_view(&info, None) }.map_err(|e| {
+                    EngineError::Vulkan(format!("create mip view {mip} for `{name}` failed: {e}"))
+                })?;
+                mip_views.push(mv);
+            }
+        }
+
         Ok(Self {
             image,
             view,
+            layer_views,
+            mip_views,
             allocation: Some(allocation),
             format,
-            extent,
+            extent: vk::Extent2D {
+                width: extent3d.width,
+                height: extent3d.height,
+            },
+            mip_levels,
+            array_layers,
             category,
             size_bytes: requirements.size,
         })
@@ -120,6 +319,12 @@ impl GpuImage {
     ) {
         if let Some(allocation) = self.allocation.take() {
             unsafe {
+                for lv in self.layer_views.drain(..) {
+                    device.destroy_image_view(lv, None);
+                }
+                for mv in self.mip_views.drain(..) {
+                    device.destroy_image_view(mv, None);
+                }
                 device.destroy_image_view(self.view, None);
                 device.destroy_image(self.image, None);
             }

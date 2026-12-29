@@ -1,34 +1,52 @@
 //! Vulkan 1.3 renderer orchestration (`dynamicRendering`, `synchronization2`, `timelineSemaphore`).
 
 pub mod buffer;
+pub mod clouds;
 pub mod context;
+pub mod foliage;
 pub mod hot_reload;
 pub mod hud;
 pub mod image;
+pub mod physics;
 pub mod pipeline;
+pub mod post;
+pub mod shadows;
 pub mod sky;
 pub mod swapchain;
 pub mod sync;
 pub mod terrain;
+pub mod water;
+
+use std::path::Path;
 
 use ash::vk;
+use glam::Mat4;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 use crate::core::config::EngineConfig;
 use crate::core::error::EngineError;
 use crate::gfx::budget::{VramBudgetTracker, VramCategory};
-use crate::gfx::gpu_types::{AtmosphereUniforms, FrameUniforms, TerrainUniforms};
+use crate::gfx::gpu_types::{
+    AtmosphereUniforms, FrameUniforms, ShadowUniforms, TerrainUniforms, halton_jitter_ndc,
+};
+use crate::gfx::png_writer::write_rgba_png;
 use crate::gfx::vulkan::buffer::GpuBuffer;
+use crate::gfx::vulkan::clouds::CloudSystem;
 use crate::gfx::vulkan::context::VulkanContext;
+use crate::gfx::vulkan::foliage::FoliageSystem;
 use crate::gfx::vulkan::hot_reload::compile_glsl_to_spv;
-use crate::gfx::vulkan::hud::{HudMetrics, HudSystem};
+use crate::gfx::vulkan::hud::{GpuPassTimings, HudMetrics, HudSystem};
 use crate::gfx::vulkan::image::GpuImage;
+use crate::gfx::vulkan::physics::PhysicsSystem;
+use crate::gfx::vulkan::post::PostProcessSystem;
+use crate::gfx::vulkan::shadows::ShadowSystem;
 use crate::gfx::vulkan::sky::SkySystem;
 use crate::gfx::vulkan::swapchain::SwapchainState;
 use crate::gfx::vulkan::sync::{
     DeferredDeletionQueue, FRAMES_IN_FLIGHT, SyncState, cmd_image_barrier,
 };
 use crate::gfx::vulkan::terrain::{HEIGHTMAP_RES, TerrainSystem};
+use crate::gfx::vulkan::water::WaterSystem;
 use crate::scene::terrain::TerrainHeightField;
 use crate::scene::world::SceneState;
 
@@ -43,9 +61,22 @@ pub struct VulkanRenderer {
     frame_ubos: [GpuBuffer; FRAMES_IN_FLIGHT],
     atmo_ubos: [GpuBuffer; FRAMES_IN_FLIGHT],
     terrain_ubos: [GpuBuffer; FRAMES_IN_FLIGHT],
+    shadow_ubos: [GpuBuffer; FRAMES_IN_FLIGHT],
     sky: SkySystem,
     terrain: TerrainSystem,
+    shadows: ShadowSystem,
+    clouds: CloudSystem,
+    water: WaterSystem,
+    foliage: FoliageSystem,
+    physics: PhysicsSystem,
+    post: PostProcessSystem,
     hud: HudSystem,
+    query_pools: [vk::QueryPool; FRAMES_IN_FLIGHT],
+    timestamp_period_ms: f64,
+    query_written: [bool; FRAMES_IN_FLIGHT],
+    gpu_timings: GpuPassTimings,
+    prev_view_proj: Mat4,
+    frame_counter: u64,
     vsync: bool,
     pub needs_resize: bool,
     pub shader_status: String,
@@ -111,6 +142,13 @@ impl VulkanRenderer {
             "terrain_ubo",
             std::mem::size_of::<TerrainUniforms>() as u64,
         )?;
+        let shadow_ubos = create_ubos(
+            &mut context,
+            &mut budget,
+            "shadow_ubo",
+            std::mem::size_of::<ShadowUniforms>() as u64,
+        )?;
+
         let initial_terrain_u = TerrainUniforms::from_scene(scene, HEIGHTMAP_RES);
         for ubo in &mut terrain_ubos {
             ubo.write_pod(&initial_terrain_u)?;
@@ -153,6 +191,133 @@ impl VulkanRenderer {
             scene.terrain.static_erosion_iterations,
         )?;
 
+        let shadows = ShadowSystem::new(
+            &context.device,
+            &mut context.allocator,
+            &mut budget,
+            &terrain_ubos,
+            &shadow_ubos,
+            terrain.heightmap_view(),
+            terrain.sampler(),
+        )?;
+
+        let clouds = CloudSystem::new(
+            &context.device,
+            &mut context.allocator,
+            &mut budget,
+            swapchain.extent,
+            hdr_color.format,
+            depth.format,
+            &frame_ubos,
+            &atmo_ubos,
+            depth.view,
+            sky.transmittance_view(),
+            sky.sky_view_view(),
+            sky.sampler(),
+        )?;
+        clouds.generate_static_textures(
+            &context.device,
+            context.graphics_queue,
+            sync.frames[0].command_pool,
+        )?;
+
+        let post = PostProcessSystem::new(
+            &context.device,
+            &mut context.allocator,
+            &mut budget,
+            swapchain.extent,
+            hdr_color.format,
+            &frame_ubos,
+            &atmo_ubos,
+            &shadow_ubos,
+            hdr_color.view,
+            depth.view,
+            sky.transmittance_view(),
+            sky.sky_view_view(),
+            sky.sampler(),
+            shadows.csm_map.view,
+            shadows.sampler,
+        )?;
+
+        terrain.attach_phase2a_resources(
+            &context.device,
+            &shadow_ubos,
+            shadows.csm_map.view,
+            shadows.sampler,
+            post.ao_blur.view,
+            post.froxel_integrated.view,
+            post.linear_sampler,
+        );
+        terrain.attach_cloud_weather(
+            &context.device,
+            clouds.weather_2d.view,
+            clouds.repeat_sampler,
+        );
+
+        let water = WaterSystem::new(
+            &context.device,
+            &mut context.allocator,
+            &mut budget,
+            swapchain.extent,
+            hdr_color.format,
+            depth.format,
+            scene.terrain.world_coverage_m(),
+            &frame_ubos,
+            &atmo_ubos,
+            &terrain_ubos,
+            &shadow_ubos,
+            depth.view,
+            terrain.heightmap_view(),
+            terrain.sampler(),
+            sky.transmittance_view(),
+            sky.sky_view_view(),
+            sky.sampler(),
+            shadows.csm_map.view,
+            shadows.sampler,
+            post.froxel_integrated.view,
+            post.linear_sampler,
+            clouds.weather_2d.view,
+            clouds.repeat_sampler,
+        )?;
+
+        let foliage = FoliageSystem::new(
+            &context.device,
+            context.graphics_queue,
+            sync.frames[0].command_pool,
+            &mut context.allocator,
+            &mut budget,
+            hdr_color.format,
+            depth.format,
+            &frame_ubos,
+            &atmo_ubos,
+            &terrain_ubos,
+            &shadow_ubos,
+            terrain.heightmap_view(),
+            terrain.normal_wear_view(),
+            terrain.sampler(),
+            sky.transmittance_view(),
+            sky.sky_view_view(),
+            sky.sampler(),
+            shadows.csm_map.view,
+            shadows.sampler,
+            post.froxel_integrated.view,
+            post.linear_sampler,
+            clouds.weather_2d.view,
+            clouds.repeat_sampler,
+            depth.view,
+        )?;
+
+        let physics = PhysicsSystem::new(&context.device, &mut context.allocator, &mut budget)?;
+
+        sky.attach_post_outputs(
+            &context.device,
+            post.taa_history[0].view,
+            post.taa_history[1].view,
+            post.bloom_chain.mip_views[0],
+            post.exposure_buf.buffer,
+            post.linear_sampler,
+        );
+
         let hud = HudSystem::new(
             &context.device,
             context.graphics_queue,
@@ -161,6 +326,30 @@ impl VulkanRenderer {
             &mut budget,
             swapchain.format,
         )?;
+
+        let timestamp_period_ms = unsafe {
+            context
+                .instance
+                .get_physical_device_properties(context.physical_device)
+                .limits
+                .timestamp_period
+        } as f64
+            * 1e-6;
+        let query_info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(22);
+        let query_pools = [
+            unsafe { context.device.create_query_pool(&query_info, None) }
+                .map_err(|e| EngineError::Vulkan(format!("create_query_pool[0] failed: {e}")))?,
+            unsafe { context.device.create_query_pool(&query_info, None) }
+                .map_err(|e| EngineError::Vulkan(format!("create_query_pool[1] failed: {e}")))?,
+        ];
+
+        let prev_view_proj = FrameUniforms::unjittered_view_proj(
+            scene,
+            swapchain.extent.width,
+            swapchain.extent.height,
+        );
 
         Ok(Self {
             context,
@@ -173,9 +362,22 @@ impl VulkanRenderer {
             frame_ubos,
             atmo_ubos,
             terrain_ubos,
+            shadow_ubos,
             sky,
             terrain,
+            shadows,
+            clouds,
+            water,
+            foliage,
+            physics,
+            post,
             hud,
+            query_pools,
+            timestamp_period_ms,
+            query_written: [false; FRAMES_IN_FLIGHT],
+            gpu_timings: GpuPassTimings::default(),
+            prev_view_proj,
+            frame_counter: 0,
             vsync: config.window.vsync,
             needs_resize: false,
             shader_status: "OK".to_string(),
@@ -191,6 +393,10 @@ impl VulkanRenderer {
         &self.context.device_name
     }
 
+    pub fn gpu_timings(&self) -> GpuPassTimings {
+        self.gpu_timings
+    }
+
     pub fn validation_counts(&self) -> (u64, u64) {
         self.context.validation.counts()
     }
@@ -201,8 +407,6 @@ impl VulkanRenderer {
         (used_mib, budget_mib)
     }
 
-    /// Manually triggered by F5. Keeps old pipelines alive on compile failure and
-    /// retires replaced pipelines via timeline semaphore without `vkDeviceWaitIdle`.
     pub fn reload_shaders(&mut self) -> Result<(), String> {
         let sky_view_spv = compile_glsl_to_spv("sky/sky_view.comp")?;
         let fullscreen_vert_spv = compile_glsl_to_spv("sky/fullscreen.vert")?;
@@ -210,6 +414,12 @@ impl VulkanRenderer {
         let tonemap_frag_spv = compile_glsl_to_spv("post/tonemap_agx.frag")?;
         let terrain_vert_spv = compile_glsl_to_spv("terrain/clipmap.vert")?;
         let terrain_frag_spv = compile_glsl_to_spv("terrain/clipmap.frag")?;
+        let clouds_comp_spv = compile_glsl_to_spv("clouds/clouds.comp")?;
+        let cloud_comp_frag_spv = compile_glsl_to_spv("clouds/cloud_composite.frag")?;
+        let water_vert_spv = compile_glsl_to_spv("water/water.vert")?;
+        let water_frag_spv = compile_glsl_to_spv("water/water.frag")?;
+        let foliage_vert_spv = compile_glsl_to_spv("foliage/foliage.vert")?;
+        let foliage_frag_spv = compile_glsl_to_spv("foliage/foliage.frag")?;
 
         let new_terrain_pipe = self
             .terrain
@@ -238,11 +448,59 @@ impl VulkanRenderer {
             }
         };
 
+        let old_cloud_pipes = match self.clouds.reload_pipelines(
+            &self.context.device,
+            &clouds_comp_spv,
+            &fullscreen_vert_spv,
+            &cloud_comp_frag_spv,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe { self.context.device.destroy_pipeline(new_terrain_pipe, None) };
+                self.shader_status = "ERR".to_string();
+                return Err(format!("{e}"));
+            }
+        };
+
+        let old_water_pipe =
+            match self
+                .water
+                .reload_pipeline(&self.context.device, &water_vert_spv, &water_frag_spv)
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    unsafe { self.context.device.destroy_pipeline(new_terrain_pipe, None) };
+                    self.shader_status = "ERR".to_string();
+                    return Err(format!("{e}"));
+                }
+            };
+
+        let old_foliage_pipe = match self.foliage.reload_pipeline(
+            &self.context.device,
+            &foliage_vert_spv,
+            &foliage_frag_spv,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe { self.context.device.destroy_pipeline(new_terrain_pipe, None) };
+                self.shader_status = "ERR".to_string();
+                return Err(format!("{e}"));
+            }
+        };
+
         let retire_after = self.sync.latest_submitted_timeline_value();
         let old_terrain_pipe = self.terrain.swap_draw_pipeline(new_terrain_pipe);
         self.deferred_deletions
             .push_pipeline(retire_after, old_terrain_pipe);
+        self.deferred_deletions
+            .push_pipeline(retire_after, old_foliage_pipe);
+        self.deferred_deletions
+            .push_pipeline(retire_after, old_water_pipe);
         for old_pipe in old_sky_pipes {
+            self.deferred_deletions
+                .push_pipeline(retire_after, old_pipe);
+        }
+        for old_pipe in old_cloud_pipes {
             self.deferred_deletions
                 .push_pipeline(retire_after, old_pipe);
         }
@@ -285,12 +543,81 @@ impl VulkanRenderer {
         self.hdr_color = hdr_color;
         self.depth = depth;
 
+        self.clouds.resize(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+            self.swapchain.extent,
+            &self.frame_ubos,
+            &self.atmo_ubos,
+            self.depth.view,
+            self.sky.transmittance_view(),
+            self.sky.sky_view_view(),
+            self.sky.sampler(),
+        )?;
+
+        self.post.resize(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+            self.swapchain.extent,
+            &self.frame_ubos,
+            &self.atmo_ubos,
+            &self.shadow_ubos,
+            self.hdr_color.view,
+            self.depth.view,
+            self.sky.transmittance_view(),
+            self.sky.sky_view_view(),
+            self.sky.sampler(),
+            self.shadows.csm_map.view,
+            self.shadows.sampler,
+        )?;
+
+        self.water.resize(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+            self.swapchain.extent,
+            &self.frame_ubos,
+            &self.atmo_ubos,
+            &self.terrain_ubos,
+            &self.shadow_ubos,
+            self.depth.view,
+            self.terrain.heightmap_view(),
+            self.terrain.sampler(),
+            self.sky.transmittance_view(),
+            self.sky.sky_view_view(),
+            self.sky.sampler(),
+            self.shadows.csm_map.view,
+            self.shadows.sampler,
+            self.post.froxel_integrated.view,
+            self.post.linear_sampler,
+            self.clouds.weather_2d.view,
+            self.clouds.repeat_sampler,
+        )?;
+
+        self.terrain.update_ao_view(
+            &self.context.device,
+            self.post.ao_blur.view,
+            self.post.linear_sampler,
+        );
+        self.foliage
+            .update_depth_view(&self.context.device, self.depth.view);
         self.sky.update_hdr_target(
             &self.context.device,
             &self.frame_ubos,
             &self.atmo_ubos,
             &self.hdr_color,
         );
+        self.sky.attach_post_outputs(
+            &self.context.device,
+            self.post.taa_history[0].view,
+            self.post.taa_history[1].view,
+            self.post.bloom_chain.mip_views[0],
+            self.post.exposure_buf.buffer,
+            self.post.linear_sampler,
+        );
+
         self.needs_resize = false;
         Ok(())
     }
@@ -299,6 +626,7 @@ impl VulkanRenderer {
         &mut self,
         scene: &SceneState,
         hud_metrics: HudMetrics<'_>,
+        screenshot_path: Option<&Path>,
     ) -> Result<(), EngineError> {
         let completed = self.sync.completed_timeline_value(&self.context.device)?;
         self.deferred_deletions
@@ -306,6 +634,48 @@ impl VulkanRenderer {
 
         self.sync.wait_for_current_frame(&self.context.device)?;
         let frame_idx = self.sync.current_frame;
+        let query_pool = self.query_pools[frame_idx];
+        if self.query_written[frame_idx] {
+            let mut ts = [0u64; 22];
+            let res = unsafe {
+                self.context.device.get_query_pool_results(
+                    query_pool,
+                    0,
+                    &mut ts,
+                    vk::QueryResultFlags::TYPE_64,
+                )
+            };
+            if res.is_ok() {
+                let dt = |a: usize, b: usize| -> f32 {
+                    (ts[b].saturating_sub(ts[a]) as f64 * self.timestamp_period_ms) as f32
+                };
+                let sample = GpuPassTimings {
+                    sky_ms: dt(0, 1) + dt(12, 13),
+                    shadow_ms: dt(2, 3),
+                    terrain_ms: dt(4, 5) + dt(10, 11),
+                    clouds_ms: dt(6, 7) + dt(16, 17),
+                    foliage_ms: dt(8, 9) + dt(14, 15),
+                    water_ms: dt(18, 19),
+                    post_ms: dt(20, 21),
+                    total_gpu_ms: dt(0, 21),
+                };
+                if self.gpu_timings.total_gpu_ms == 0.0 {
+                    self.gpu_timings = sample;
+                } else {
+                    let blend = |old: f32, new: f32| old * 0.85 + new * 0.15;
+                    self.gpu_timings = GpuPassTimings {
+                        sky_ms: blend(self.gpu_timings.sky_ms, sample.sky_ms),
+                        shadow_ms: blend(self.gpu_timings.shadow_ms, sample.shadow_ms),
+                        terrain_ms: blend(self.gpu_timings.terrain_ms, sample.terrain_ms),
+                        clouds_ms: blend(self.gpu_timings.clouds_ms, sample.clouds_ms),
+                        foliage_ms: blend(self.gpu_timings.foliage_ms, sample.foliage_ms),
+                        water_ms: blend(self.gpu_timings.water_ms, sample.water_ms),
+                        post_ms: blend(self.gpu_timings.post_ms, sample.post_ms),
+                        total_gpu_ms: blend(self.gpu_timings.total_gpu_ms, sample.total_gpu_ms),
+                    };
+                }
+            }
+        }
         let image_available = self.sync.frames[frame_idx].image_available;
         let cmd = self.sync.frames[frame_idx].command_buffer;
 
@@ -335,12 +705,29 @@ impl VulkanRenderer {
         }
 
         let extent = self.swapchain.extent;
-        let frame_uniform = FrameUniforms::from_scene(scene, extent.width, extent.height);
+        let jitter = halton_jitter_ndc(self.frame_counter, extent.width, extent.height);
+        let dt_sec = (hud_metrics.frame_ms * 0.001).clamp(0.001, 0.25);
+        let frame_uniform = FrameUniforms::from_scene_temporal(
+            scene,
+            extent.width,
+            extent.height,
+            self.prev_view_proj,
+            jitter,
+            dt_sec,
+            self.frame_counter,
+        );
+        self.prev_view_proj =
+            FrameUniforms::unjittered_view_proj(scene, extent.width, extent.height);
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+
         let atmo_uniform = AtmosphereUniforms::from_scene(scene);
         let terrain_uniform = TerrainUniforms::from_scene(scene, HEIGHTMAP_RES);
+        let shadow_uniform = ShadowUniforms::from_scene(scene, extent.width, extent.height);
+
         self.frame_ubos[frame_idx].write_pod(&frame_uniform)?;
         self.atmo_ubos[frame_idx].write_pod(&atmo_uniform)?;
         self.terrain_ubos[frame_idx].write_pod(&terrain_uniform)?;
+        self.shadow_ubos[frame_idx].write_pod(&shadow_uniform)?;
 
         let device = &self.context.device;
         unsafe {
@@ -354,24 +741,50 @@ impl VulkanRenderer {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| EngineError::Vulkan(format!("begin_command_buffer failed: {e}")))?;
+            device.cmd_reset_query_pool(cmd, query_pool, 0, 22);
         }
+        let write_ts = |idx: u32| unsafe {
+            device.cmd_write_timestamp2(
+                cmd,
+                vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                query_pool,
+                idx,
+            );
+        };
 
-        // 1. Compute Hillaire (2020) sky LUTs.
+        // 1. Sky LUTs + optional Phase 3 GPU physics step.
+        write_ts(0);
         self.sky.record_luts(device, cmd, frame_idx);
+        if scene.enable_physics_sim {
+            let gust_boost = if scene.wind_storm_mode { 2.4 } else { 1.0 };
+            self.physics
+                .record_step(device, cmd, scene.elapsed_sec as f32, dt_sec, gust_boost);
+        }
+        write_ts(1);
 
-        // 2. Render procedural PBR Geometry Clipmap terrain (clears HDR + reversed-Z depth).
-        cmd_image_barrier(
+        // 2. 3-cascade texel-snapped shadow map (CSM).
+        write_ts(2);
+        self.shadows.record_csm(
             device,
             cmd,
-            self.hdr_color.image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::PipelineStageFlags2::TOP_OF_PIPE,
-            vk::AccessFlags2::NONE,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            frame_idx,
+            self.terrain.vertex_buffer.buffer,
+            self.terrain.solid_index_buffer.buffer,
+            self.terrain.solid_index_count,
+            self.terrain.ring_index_buffer.buffer,
+            self.terrain.ring_index_count,
+            self.terrain.ring_count,
+            self.terrain.base_cell_size_m,
+            64,
+            [scene.camera.position.x, scene.camera.position.z],
+            scene.show_terrain && !scene.tree_lab_mode,
+            self.frame_counter,
+            scene.sun.direction().to_array(),
         );
+        write_ts(3);
+
+        // 3. Terrain depth pre-pass + GTAO + Froxels.
+        write_ts(4);
         cmd_image_barrier(
             device,
             cmd,
@@ -385,6 +798,68 @@ impl VulkanRenderer {
                 | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
             vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
         );
+        self.terrain.record_depth_prepass(
+            device,
+            cmd,
+            frame_idx,
+            &self.depth,
+            [scene.camera.position.x, scene.camera.position.z],
+            scene.show_terrain && !scene.tree_lab_mode,
+        );
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.depth.image,
+            vk::ImageAspectFlags::DEPTH,
+            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER
+                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+            vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+        );
+        self.post.record_gtao_and_froxels(device, cmd, frame_idx);
+        write_ts(5);
+
+        // 4. Half-res clouds compute.
+        write_ts(6);
+        let cloud_idx = if scene.tree_lab_mode {
+            0
+        } else {
+            self.clouds.record_clouds(device, cmd, frame_idx)
+        };
+        write_ts(7);
+
+        // 4b. GPU foliage scatter / tree_lab.
+        write_ts(8);
+        if scene.tree_lab_mode {
+            self.foliage.record_tree_lab(device, cmd);
+        } else if scene.show_terrain && scene.show_foliage {
+            self.foliage.record_scatter(
+                device,
+                cmd,
+                frame_idx,
+                [scene.camera.position.x, scene.camera.position.z],
+            );
+        }
+        write_ts(9);
+
+        // 5. Forward PBR Terrain (read-only depth EQUAL, zero overdraw).
+        write_ts(10);
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.hdr_color.image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags2::TOP_OF_PIPE,
+            vk::AccessFlags2::NONE,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        );
         self.terrain.record_terrain(
             device,
             cmd,
@@ -392,14 +867,81 @@ impl VulkanRenderer {
             &self.hdr_color,
             &self.depth,
             [scene.camera.position.x, scene.camera.position.z],
-            scene.show_terrain,
+            scene.show_terrain && !scene.tree_lab_mode,
         );
+        write_ts(11);
 
-        // 3. Render physical sky only on uncovered pixels (depth == 0.0, LOAD_OP_LOAD).
+        // 5a. Sky HDR (also draws flat y = 0 reference ground in tree_lab_mode).
+        write_ts(12);
         self.sky
             .record_hdr_sky(device, cmd, frame_idx, &self.hdr_color, &self.depth);
+        write_ts(13);
 
-        // 4. AgX tonemap from HDR into swapchain image.
+        // 5b. Procedural foliage & rocks (optional, toggle with V).
+        write_ts(14);
+        if scene.tree_lab_mode || (scene.show_terrain && scene.show_foliage) {
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.depth.image,
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags2::SHADER_SAMPLED_READ,
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            );
+            self.foliage
+                .record_foliage(device, cmd, frame_idx, &self.hdr_color, &self.depth);
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.depth.image,
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER
+                    | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                vk::AccessFlags2::SHADER_SAMPLED_READ
+                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+            );
+        }
+        write_ts(15);
+
+        // 5c. Clouds composite.
+        write_ts(16);
+        if !scene.tree_lab_mode {
+            self.clouds
+                .record_composite(device, cmd, cloud_idx, &self.hdr_color, &self.depth);
+        }
+        write_ts(17);
+
+        // 5d. Water.
+        write_ts(18);
+        if !scene.tree_lab_mode {
+            self.water.record_water(
+                device,
+                cmd,
+                frame_idx,
+                &self.hdr_color,
+                &self.depth,
+                scene.terrain.water_level_m,
+            );
+        }
+        write_ts(19);
+
+        // 6. TAA -> Auto-Exposure -> 5-mip Bloom.
+        write_ts(20);
         cmd_image_barrier(
             device,
             cmd,
@@ -409,9 +951,14 @@ impl VulkanRenderer {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_SAMPLED_READ,
         );
+        let taa_out_idx = self
+            .post
+            .record_taa_exposure_bloom(device, cmd, frame_idx, extent);
+
+        // 7. AgX tonemap from resolved TAA output + Bloom + Auto-Exposure into swapchain.
         let sc_image = self.swapchain.images[image_index as usize];
         let sc_view = self.swapchain.views[image_index as usize];
         cmd_image_barrier(
@@ -429,31 +976,94 @@ impl VulkanRenderer {
         self.sky.record_tonemap(
             device,
             cmd,
-            frame_idx,
+            taa_out_idx,
             sc_view,
             extent,
             self.swapchain.is_srgb,
         );
 
-        // 5. Optional minimal top-left FPS/telemetry HUD overlay (toggle with F3).
+        // 8. Optional minimal top-left FPS/telemetry HUD overlay (toggle with F3).
         if scene.show_hud {
             self.hud
                 .record(device, cmd, frame_idx, sc_view, extent, hud_metrics)?;
         }
+        write_ts(21);
+        self.query_written[frame_idx] = true;
 
-        // 6. Transition swapchain image to present layout.
-        cmd_image_barrier(
-            device,
-            cmd,
-            sc_image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::PRESENT_SRC_KHR,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-            vk::AccessFlags2::NONE,
-        );
+        // 9. Optional screenshot copy + present transition.
+        let mut screenshot_buf =
+            if screenshot_path.is_some() && self.swapchain.supports_transfer_src {
+                let byte_len = (extent.width as u64) * (extent.height as u64) * 4;
+                let buf = GpuBuffer::new_host_visible(
+                    device,
+                    &mut self.context.allocator,
+                    &mut self.budget,
+                    "screenshot_readback",
+                    byte_len,
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                    VramCategory::Misc,
+                )?;
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    sc_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                );
+                let region = [vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: extent.width,
+                        height: extent.height,
+                        depth: 1,
+                    })];
+                unsafe {
+                    device.cmd_copy_image_to_buffer(
+                        cmd,
+                        sc_image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        buf.buffer,
+                        &region,
+                    );
+                }
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    sc_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::PRESENT_SRC_KHR,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                );
+                Some(buf)
+            } else {
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    sc_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::PRESENT_SRC_KHR,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                );
+                None
+            };
 
         unsafe { device.end_command_buffer(cmd) }
             .map_err(|e| EngineError::Vulkan(format!("end_command_buffer failed: {e}")))?;
@@ -481,6 +1091,43 @@ impl VulkanRenderer {
             device
                 .queue_submit2(self.context.graphics_queue, &submit, vk::Fence::null())
                 .map_err(|e| EngineError::Vulkan(format!("queue_submit2 failed: {e}")))?;
+        }
+
+        if let (Some(path), Some(mut buf)) = (screenshot_path, screenshot_buf.take()) {
+            let sems = [self.sync.timeline_semaphore];
+            let vals = [signal_timeline_value];
+            let wait_info = vk::SemaphoreWaitInfo::default()
+                .semaphores(&sems)
+                .values(&vals);
+            unsafe { device.wait_semaphores(&wait_info, u64::MAX) }
+                .map_err(|e| EngineError::Vulkan(format!("wait screenshot failed: {e}")))?;
+            let px_count = (extent.width as usize) * (extent.height as usize);
+            let raw_words = buf.read_slice_f32(px_count)?;
+            let mut bytes = bytemuck::cast_slice::<f32, u8>(&raw_words).to_vec();
+            let is_bgra = matches!(
+                self.swapchain.format,
+                vk::Format::B8G8R8A8_SRGB | vk::Format::B8G8R8A8_UNORM
+            );
+            if is_bgra {
+                for px in bytes.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+            }
+            for px in bytes.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            write_rgba_png(path, extent.width, extent.height, &bytes)?;
+            buf.destroy(
+                &self.context.device,
+                &mut self.context.allocator,
+                &mut self.budget,
+            );
+            log::info!(
+                "Screenshot saved: {} ({}x{})",
+                path.display(),
+                extent.width,
+                extent.height
+            );
         }
 
         let wait_sems = [render_finished];
@@ -511,7 +1158,40 @@ impl Drop for VulkanRenderer {
     fn drop(&mut self) {
         let _ = unsafe { self.context.device.device_wait_idle() };
         self.deferred_deletions.flush_all(&self.context.device);
+        for pool in self.query_pools {
+            unsafe { self.context.device.destroy_query_pool(pool, None) };
+        }
         self.hud.destroy(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+        );
+        self.post.destroy(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+        );
+        self.physics.destroy(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+        );
+        self.foliage.destroy(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+        );
+        self.water.destroy(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+        );
+        self.clouds.destroy(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+        );
+        self.shadows.destroy(
             &self.context.device,
             &mut self.context.allocator,
             &mut self.budget,
@@ -526,6 +1206,13 @@ impl Drop for VulkanRenderer {
             &mut self.context.allocator,
             &mut self.budget,
         );
+        for buf in &mut self.shadow_ubos {
+            buf.destroy(
+                &self.context.device,
+                &mut self.context.allocator,
+                &mut self.budget,
+            );
+        }
         for buf in &mut self.terrain_ubos {
             buf.destroy(
                 &self.context.device,
@@ -575,7 +1262,9 @@ fn create_render_targets(
         "hdr_color",
         extent,
         ctx.hdr_format,
-        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC,
         vk::ImageAspectFlags::COLOR,
         VramCategory::HdrTargets,
     )?;
@@ -586,7 +1275,7 @@ fn create_render_targets(
         "depth_reversed_z",
         extent,
         vk::Format::D32_SFLOAT,
-        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
         vk::ImageAspectFlags::DEPTH,
         VramCategory::HdrTargets,
     )?;

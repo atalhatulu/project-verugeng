@@ -29,6 +29,60 @@ vec3 sample_sky(vec3 rd) {
     return texture(u_sky_view, sky_view_uv(rd)).rgb;
 }
 
+float hash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+vec3 hash33(vec3 p) {
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.xxy + p.yxx) * p.zyx);
+}
+
+float noise3d(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i + vec3(0, 0, 0));
+    float n100 = hash31(i + vec3(1, 0, 0));
+    float n010 = hash31(i + vec3(0, 1, 0));
+    float n110 = hash31(i + vec3(1, 1, 0));
+    float n001 = hash31(i + vec3(0, 0, 1));
+    float n101 = hash31(i + vec3(1, 0, 1));
+    float n011 = hash31(i + vec3(0, 1, 1));
+    float n111 = hash31(i + vec3(1, 1, 1));
+    return mix(
+        mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
+        mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y),
+        u.z
+    );
+}
+
+vec3 procedural_stars(vec3 rd, float time_s) {
+    if (rd.y <= 0.02) {
+        return vec3(0.0);
+    }
+    vec3 p = rd * 165.0;
+    vec3 cell = floor(p);
+    vec3 local = fract(p) - 0.5;
+    vec3 rnd = hash33(cell);
+    vec3 star_pos = (rnd - 0.5) * 0.65;
+    float d = length(local - star_pos);
+
+    float density = hash31(cell + 17.3);
+    float mask = step(0.955, density);
+    float bright = pow(clamp((density - 0.955) / 0.045, 0.0, 1.0), 1.8);
+    float size = mix(0.07, 0.14, bright);
+    float core = smoothstep(size, 0.0, d) * mask;
+    float twinkle = 0.85 + 0.15 * sin(time_s * (1.5 + rnd.x * 3.0) + rnd.y * 62.83);
+
+    vec3 tint = mix(vec3(0.72, 0.84, 1.0), vec3(1.0, 0.88, 0.72), rnd.z);
+    float horizon_fade = smoothstep(0.02, 0.24, rd.y);
+    return tint * core * (0.4 + bright * 2.4) * twinkle * horizon_fade;
+}
+
 void main() {
     vec2 ndc = v_uv * 2.0 - 1.0;
     vec4 world_far = u_frame.inv_view_proj * vec4(ndc, 0.5, 1.0);
@@ -36,18 +90,60 @@ void main() {
     vec3 ro = u_frame.camera_pos_and_near.xyz;
     vec3 rd = normalize(world_pos - ro);
     vec3 sun_dir = normalize(u_frame.sun_dir_and_intensity.xyz);
+    float time_s = u_frame.resolution_and_time.z;
+
+    bool tree_lab_sky = u_frame.resolution_and_time.w > 0.5;
+    if (tree_lab_sky) {
+        float t_sky = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+        vec3 studio_blue = mix(vec3(0.18, 0.38, 0.72), vec3(0.36, 0.62, 0.96), t_sky);
+        gl_FragDepth = 0.0;
+        o_hdr_color = vec4(studio_blue, 1.0);
+        return;
+    }
 
     vec3 color = sample_sky(rd);
+
+    // Subtle deep-blue night sky gradient, Milky Way band, stars, and Moon disk.
+    float night = smoothstep(0.04, -0.14, sun_dir.y);
+    if (night > 0.001) {
+        vec3 zenith_night = vec3(0.0025, 0.005, 0.014);
+        vec3 horizon_night = vec3(0.007, 0.012, 0.026);
+        color += mix(horizon_night, zenith_night, clamp(rd.y * 1.4, 0.0, 1.0)) * night;
+
+        if (rd.y > 0.0) {
+            vec3 gal_axis = normalize(vec3(0.42, 0.58, 0.70));
+            float band = pow(1.0 - abs(dot(rd, gal_axis)), 6.0);
+            float mw_n = noise3d(rd * 7.5) * 0.65 + noise3d(rd * 16.0) * 0.35;
+            vec3 milky_way = vec3(0.012, 0.018, 0.036) * band * smoothstep(0.32, 0.85, mw_n) * smoothstep(0.0, 0.25, rd.y);
+            color += (milky_way + procedural_stars(rd, time_s)) * night;
+        }
+
+        vec3 moon_dir = normalize(-sun_dir);
+        if (moon_dir.y > -0.05 && rd.y > -0.02) {
+            float cos_moon = dot(rd, moon_dir);
+            float moon_cos_radius = cos(radians(0.32));
+            float moon_vis = smoothstep(-0.05, 0.08, moon_dir.y) * night;
+            // Soft lunar atmospheric halo.
+            float halo = pow(max(cos_moon, 0.0), 48.0) * 0.045 + pow(max(cos_moon, 0.0), 6.0) * 0.008;
+            color += vec3(0.45, 0.58, 0.85) * halo * moon_vis;
+            if (cos_moon > moon_cos_radius) {
+                float t_edge = clamp((cos_moon - moon_cos_radius) / (1.0 - moon_cos_radius), 0.0, 1.0);
+                float crater = 0.78 + 0.22 * noise3d(rd * 95.0);
+                float disk = smoothstep(0.0, 0.28, t_edge);
+                color += vec3(0.86, 0.90, 0.98) * disk * crater * 4.5 * moon_vis;
+            }
+        }
+    }
 
     // Physical sun disk (~0.53 deg angular diameter) with limb darkening.
     float cos_sun = dot(rd, sun_dir);
     float sun_cos_radius = cos(radians(0.265));
-    if (cos_sun > sun_cos_radius && rd.y > -0.02) {
+    if (cos_sun > sun_cos_radius && rd.y > -0.02 && sun_dir.y > -0.03) {
         float r_cam = u_atmo.radii_km.x + max(ro.y * 0.001, 0.002);
         vec3 sun_t = texture(u_transmittance, transmittance_uv(r_cam, sun_dir.y)).rgb;
         float t_edge = clamp((cos_sun - sun_cos_radius) / (1.0 - sun_cos_radius), 0.0, 1.0);
         float limb = pow(t_edge, 0.4);
-        color += sun_t * limb * 80.0;
+        color += sun_t * limb * 80.0 * smoothstep(-0.03, 0.02, sun_dir.y);
     }
 
     // Optional reference ground plane (toggle with G) to verify reversed-Z and camera fly.

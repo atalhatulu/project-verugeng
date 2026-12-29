@@ -190,13 +190,37 @@ fn create_render_finished_sems(
     Ok(sems)
 }
 
-/// Records a Synchronization2 image layout/memory barrier.
+/// Records a Synchronization2 image layout/memory barrier for a single subresource.
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_image_barrier(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
     image: vk::Image,
     aspect: vk::ImageAspectFlags,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+    src_stage: vk::PipelineStageFlags2,
+    src_access: vk::AccessFlags2,
+    dst_stage: vk::PipelineStageFlags2,
+    dst_access: vk::AccessFlags2,
+) {
+    cmd_image_barrier_range(
+        device, cmd, image, aspect, 0, 1, 0, 1, old_layout, new_layout, src_stage, src_access,
+        dst_stage, dst_access,
+    );
+}
+
+/// Records a Synchronization2 image layout/memory barrier for an explicit mip/layer range.
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_image_barrier_range(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    aspect: vk::ImageAspectFlags,
+    base_mip_level: u32,
+    level_count: u32,
+    base_array_layer: u32,
+    layer_count: u32,
     old_layout: vk::ImageLayout,
     new_layout: vk::ImageLayout,
     src_stage: vk::PipelineStageFlags2,
@@ -214,10 +238,10 @@ pub fn cmd_image_barrier(
         .image(image)
         .subresource_range(vk::ImageSubresourceRange {
             aspect_mask: aspect,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
+            base_mip_level,
+            level_count,
+            base_array_layer,
+            layer_count,
         })];
     let dep = vk::DependencyInfo::default().image_memory_barriers(&barrier);
     unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };

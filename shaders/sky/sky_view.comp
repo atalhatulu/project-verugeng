@@ -65,7 +65,9 @@ void main() {
 
     float cos_theta = dot(rd, sun_dir);
     float p_r = rayleigh_phase(cos_theta);
-    float p_m = cornette_shanks_mie_phase(cos_theta, u_atmo.ozone_absorption_and_g.w);
+    float g_eff = mix(u_atmo.ozone_absorption_and_g.w, 0.74, 0.35);
+    float p_m = cornette_shanks_mie_phase(cos_theta, g_eff);
+    float horiz_haze = mix(1.0, 1.18, smoothstep(0.28, 0.0, max(rd.y, 0.0)));
 
     const int STEPS = 32;
     float dt = t_max / float(STEPS);
@@ -87,9 +89,10 @@ void main() {
         vec3 sun_t = sample_transmittance(pr, mu_s);
         float shadow = ray_sphere_intersect(p, sun_dir, r_bottom).x > 0.0 ? 0.0 : 1.0;
 
-        vec3 phase_s = rs * p_r + ms * p_m;
+        vec3 ms_haze = ms * horiz_haze;
+        vec3 phase_s = rs * p_r + ms_haze * p_m;
         vec3 psi_ms = sample_multiscatter(pr, mu_s);
-        vec3 s_lum = phase_s * sun_t * shadow + (rs + ms) * psi_ms;
+        vec3 s_lum = phase_s * sun_t * shadow + (rs + ms_haze) * psi_ms;
 
         vec3 integ = (s_lum * (1.0 - step_t)) / max(ext, vec3(1e-6));
         lum += throughput * integ;

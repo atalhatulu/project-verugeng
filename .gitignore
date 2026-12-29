@@ -1,4 +1,5 @@
 /target
+/screenshots
 **/*.spv
 .DS_Store
 *.swp

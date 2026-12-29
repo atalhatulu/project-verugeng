@@ -12,6 +12,7 @@ pub struct SwapchainState {
     pub format: vk::Format,
     pub is_srgb: bool,
     pub extent: vk::Extent2D,
+    pub supports_transfer_src: bool,
     pub images: Vec<vk::Image>,
     pub views: Vec<vk::ImageView>,
 }
@@ -63,6 +64,15 @@ impl SwapchainState {
             image_count = caps.max_image_count;
         }
 
+        let supports_transfer_src = caps
+            .supported_usage_flags
+            .contains(vk::ImageUsageFlags::TRANSFER_SRC);
+        let image_usage = if supports_transfer_src {
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
+        } else {
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+        };
+
         let create_info = vk::SwapchainCreateInfoKHR::default()
             .surface(ctx.surface)
             .min_image_count(image_count)
@@ -70,7 +80,7 @@ impl SwapchainState {
             .image_color_space(surface_format.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .image_usage(image_usage)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
@@ -108,6 +118,7 @@ impl SwapchainState {
             format: surface_format.format,
             is_srgb,
             extent,
+            supports_transfer_src,
             images,
             views,
         })

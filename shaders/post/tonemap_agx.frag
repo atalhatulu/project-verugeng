@@ -7,6 +7,13 @@ layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 o_color;
 
 layout(set = 0, binding = 2) uniform sampler2D u_hdr_color;
+layout(set = 0, binding = 3) uniform sampler2D u_bloom;
+layout(std430, set = 0, binding = 4) readonly buffer ExposureState {
+    float current_exposure;
+    float avg_luma;
+    float _pad0;
+    float _pad1;
+} u_exp;
 
 layout(push_constant) uniform TonemapPush {
     uint encode_srgb;
@@ -76,8 +83,11 @@ float hash12(vec2 p) {
 
 void main() {
     vec3 hdr = texture(u_hdr_color, v_uv).rgb;
+    vec3 bloom = texture(u_bloom, v_uv).rgb;
+    vec3 combined = hdr + bloom * 0.045;
     float ev = u_atmo.ground_albedo_and_exposure.w + u_push.exposure_override;
-    vec3 exposed = hdr * exp2(ev);
+    float auto_exp = clamp(u_exp.current_exposure, 0.25, 4.0);
+    vec3 exposed = combined * auto_exp * exp2(ev);
 
     // AgX output is encoded in display gamma ~2.2 space.
     vec3 display_rgb = agx_tonemap(exposed);

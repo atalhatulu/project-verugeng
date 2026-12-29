@@ -1,0 +1,90 @@
+#version 460
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(r8, set = 0, binding = 0) writeonly uniform image3D o_noise;
+
+layout(push_constant) uniform NoisePush {
+    uint mode; // 0 = 128^3 Perlin-Worley shape, 1 = 32^3 Worley detail
+} pc;
+
+float hash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.zyx + 31.32);
+    return fract((p.x + p.y) * p.z);
+}
+
+vec3 hash33(vec3 p) {
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.xxy + p.yxx) * p.zyx);
+}
+
+float tileable_value_noise(vec3 x, float period) {
+    vec3 i = floor(x);
+    vec3 f = fract(x);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+
+    float n000 = hash31(mod(i + vec3(0, 0, 0), period));
+    float n100 = hash31(mod(i + vec3(1, 0, 0), period));
+    float n010 = hash31(mod(i + vec3(0, 1, 0), period));
+    float n110 = hash31(mod(i + vec3(1, 1, 0), period));
+    float n001 = hash31(mod(i + vec3(0, 0, 1), period));
+    float n101 = hash31(mod(i + vec3(1, 0, 1), period));
+    float n011 = hash31(mod(i + vec3(0, 1, 1), period));
+    float n111 = hash31(mod(i + vec3(1, 1, 1), period));
+
+    return mix(
+        mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
+        mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y),
+        u.z
+    );
+}
+
+float tileable_worley(vec3 x, float period) {
+    vec3 id = floor(x);
+    vec3 p = fract(x);
+    float min_d = 10.0;
+    for (int z = -1; z <= 1; z++) {
+        for (int y = -1; y <= 1; y++) {
+            for (int x0 = -1; x0 <= 1; x0++) {
+                vec3 offset = vec3(x0, y, z);
+                vec3 cell = mod(id + offset, period);
+                vec3 pt = offset + hash33(cell) - p;
+                min_d = min(min_d, dot(pt, pt));
+            }
+        }
+    }
+    return 1.0 - clamp(sqrt(min_d), 0.0, 1.0);
+}
+
+void main() {
+    ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 size = imageSize(o_noise);
+    if (coord.x >= size.x || coord.y >= size.y || coord.z >= size.z) {
+        return;
+    }
+
+    vec3 uvw = (vec3(coord) + 0.5) / vec3(size);
+    float val = 0.0;
+
+    if (pc.mode == 0u) {
+        float perlin =
+            tileable_value_noise(uvw * 4.0, 4.0) * 0.52 +
+            tileable_value_noise(uvw * 8.0, 8.0) * 0.28 +
+            tileable_value_noise(uvw * 16.0, 16.0) * 0.14 +
+            tileable_value_noise(uvw * 32.0, 32.0) * 0.06;
+        float w_fbm =
+            tileable_worley(uvw * 4.0, 4.0) * 0.625 +
+            tileable_worley(uvw * 8.0, 8.0) * 0.25 +
+            tileable_worley(uvw * 16.0, 16.0) * 0.125;
+        val = clamp(mix(perlin, w_fbm, 0.58) * 1.15, 0.0, 1.0);
+    } else {
+        val =
+            tileable_worley(uvw * 4.0, 4.0) * 0.625 +
+            tileable_worley(uvw * 8.0, 8.0) * 0.25 +
+            tileable_worley(uvw * 16.0, 16.0) * 0.125;
+    }
+
+    imageStore(o_noise, coord, vec4(val, 0.0, 0.0, 0.0));
+}

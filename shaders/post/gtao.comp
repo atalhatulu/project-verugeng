@@ -1,0 +1,81 @@
+#version 460
+
+#include "frame_constants.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 1) uniform sampler2D u_depth;
+layout(r8, set = 0, binding = 2) writeonly uniform image2D o_ao;
+
+const float PI = 3.14159265359;
+
+vec3 reconstruct_view_pos(vec2 uv, float depth) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 wp = u_frame.inv_view_proj * vec4(ndc, depth, 1.0);
+    vec3 world_pos = wp.xyz / wp.w;
+    return (u_frame.view * vec4(world_pos, 1.0)).xyz;
+}
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(o_ao);
+    if (coord.x >= size.x || coord.y >= size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+    float d = texture(u_depth, uv).r;
+    if (d <= 1e-6) {
+        imageStore(o_ao, coord, vec4(1.0));
+        return;
+    }
+
+    vec3 p = reconstruct_view_pos(uv, d);
+    vec2 texel = 1.0 / max(u_frame.resolution_and_time.xy, vec2(1.0));
+    float dr = texture(u_depth, clamp(uv + vec2(texel.x, 0.0), vec2(0.0), vec2(1.0))).r;
+    float du = texture(u_depth, clamp(uv + vec2(0.0, texel.y), vec2(0.0), vec2(1.0))).r;
+    vec3 pr = reconstruct_view_pos(uv + vec2(texel.x, 0.0), max(dr, 1e-6));
+    vec3 pu = reconstruct_view_pos(uv + vec2(0.0, texel.y), max(du, 1e-6));
+    vec3 n = normalize(cross(pr - p, pu - p));
+    if (dot(n, -p) < 0.0) {
+        n = -n;
+    }
+
+    float radius = 3.5;
+    float angle_base = hash12(vec2(coord)) * PI;
+    float ao = 0.0;
+
+    // 2 slices x 4 steps ground-truth style horizon occlusion.
+    for (int s = 0; s < 2; s++) {
+        float phi = angle_base + float(s) * (0.5 * PI);
+        vec2 dir = vec2(cos(phi), sin(phi));
+        float max_occ = 0.0;
+        for (int step = 1; step <= 4; step++) {
+            float frac = float(step) / 4.0;
+            vec2 offset_uv = dir * (frac * radius * 0.014);
+            vec2 suv = clamp(uv + offset_uv, vec2(0.0), vec2(1.0));
+            float sd = texture(u_depth, suv).r;
+            if (sd <= 1e-6) {
+                continue;
+            }
+            vec3 sp = reconstruct_view_pos(suv, sd);
+            vec3 diff = sp - p;
+            float dist = length(diff);
+            if (dist < 1e-4 || dist > radius * 2.5) {
+                continue;
+            }
+            float occ = max(dot(n, diff / dist) - 0.12, 0.0) * (1.0 - smoothstep(radius * 0.8, radius * 2.5, dist));
+            max_occ = max(max_occ, occ);
+        }
+        ao += 1.0 - clamp(max_occ, 0.0, 0.92);
+    }
+
+    ao *= 0.5;
+    imageStore(o_ao, coord, vec4(clamp(ao, 0.15, 1.0)));
+}

@@ -1,9 +1,19 @@
 //! Physical sun and Hillaire 2020 atmosphere baseline parameters.
 
+use std::f32::consts::TAU;
+
 use glam::Vec3;
 
-const MIN_SUN_ELEVATION_RAD: f32 = -5.0_f32.to_radians();
+/// Real-time duration of one full 24-hour in-game day (48 minutes).
+pub const GAME_DAY_SECONDS: f64 = 48.0 * 60.0;
+/// Time acceleration multipliers cycled with the `T` key.
+pub const TIME_SPEED_PRESETS: [f64; 3] = [1.0, 60.0, 240.0];
+
+const MIN_SUN_ELEVATION_RAD: f32 = -55.0_f32.to_radians();
 const MAX_SUN_ELEVATION_RAD: f32 = 88.0_f32.to_radians();
+const LATITUDE_RAD: f32 = 46.0_f32.to_radians();
+const SOLAR_DECLINATION_RAD: f32 = 15.0_f32.to_radians();
+const ORBIT_NORTH_OFFSET_RAD: f32 = -76.0_f32.to_radians();
 
 #[derive(Debug, Clone)]
 pub struct SunState {
@@ -16,10 +26,10 @@ pub struct SunState {
 impl Default for SunState {
     fn default() -> Self {
         Self {
-            azimuth_rad: 38.0_f32.to_radians(),
-            elevation_rad: 24.0_f32.to_radians(),
+            azimuth_rad: 52.0_f32.to_radians(),
+            elevation_rad: 19.0_f32.to_radians(),
             illuminance_lux: 110_000.0,
-            color_rgb: Vec3::new(1.0, 0.96, 0.90),
+            color_rgb: Vec3::new(1.0, 0.94, 0.86),
         }
     }
 }
@@ -36,6 +46,25 @@ impl SunState {
         self.azimuth_rad += delta_azimuth;
         self.elevation_rad = (self.elevation_rad + delta_elevation)
             .clamp(MIN_SUN_ELEVATION_RAD, MAX_SUN_ELEVATION_RAD);
+    }
+
+    /// Positions the sun using a 46°N Alpine latitude and +15° late-spring declination.
+    /// Sunrise is ~04:56, solar noon reaches ~+59°, sunset is ~19:04, midnight is ~-29°.
+    pub fn set_from_time_of_day(&mut self, hours: f64) {
+        let h = hours.rem_euclid(24.0);
+        let hour_angle = (((h - 12.0) / 24.0) * std::f64::consts::TAU) as f32;
+        let (sin_h, cos_h) = hour_angle.sin_cos();
+        let (sin_lat, cos_lat) = LATITUDE_RAD.sin_cos();
+        let (sin_dec, cos_dec) = SOLAR_DECLINATION_RAD.sin_cos();
+
+        let sin_e = (sin_lat * sin_dec + cos_lat * cos_dec * cos_h).clamp(-1.0, 1.0);
+        self.elevation_rad = sin_e
+            .asin()
+            .clamp(MIN_SUN_ELEVATION_RAD, MAX_SUN_ELEVATION_RAD);
+
+        let east = -cos_dec * sin_h;
+        let north = sin_dec * cos_lat - cos_dec * sin_lat * cos_h;
+        self.azimuth_rad = (east.atan2(north) + ORBIT_NORTH_OFFSET_RAD).rem_euclid(TAU);
     }
 }
 
@@ -92,5 +121,33 @@ mod tests {
         assert!(sun.elevation_rad >= MIN_SUN_ELEVATION_RAD);
         sun.adjust(0.0, 10.0);
         assert!(sun.elevation_rad <= MAX_SUN_ELEVATION_RAD);
+    }
+
+    #[test]
+    fn game_day_is_48_real_minutes() {
+        assert_eq!(GAME_DAY_SECONDS, 2880.0);
+        assert_eq!(TIME_SPEED_PRESETS, [1.0, 60.0, 240.0]);
+    }
+
+    #[test]
+    fn orbit_places_noon_high_and_midnight_below_horizon() {
+        let mut sun = SunState::default();
+        sun.set_from_time_of_day(12.0);
+        assert!(sun.elevation_rad.to_degrees() > 55.0);
+
+        sun.set_from_time_of_day(0.0);
+        assert!(sun.elevation_rad.to_degrees() < -20.0);
+
+        sun.set_from_time_of_day(5.0);
+        assert!(sun.elevation_rad.to_degrees().abs() < 3.0);
+
+        sun.set_from_time_of_day(19.0);
+        assert!(sun.elevation_rad.to_degrees().abs() < 3.0);
+
+        let mut sun_wrap = SunState::default();
+        sun.set_from_time_of_day(7.55);
+        sun_wrap.set_from_time_of_day(31.55);
+        assert!((sun.elevation_rad - sun_wrap.elevation_rad).abs() < 1e-5);
+        assert!((sun.azimuth_rad - sun_wrap.azimuth_rad).abs() < 1e-5);
     }
 }

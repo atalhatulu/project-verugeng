@@ -11,41 +11,84 @@ float hash21(vec2 p) {
     return fract(p.x * p.y);
 }
 
-float value_noise(vec2 p) {
+// Quintic value noise returning (value, d/dx, d/dz).
+vec3 noised(vec2 p) {
     vec2 i = floor(p);
     vec2 f = fract(p);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    float a = hash21(i);
+
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+
+    float a = hash21(i + vec2(0.0, 0.0));
     float b = hash21(i + vec2(1.0, 0.0));
     float c = hash21(i + vec2(0.0, 1.0));
     float d = hash21(i + vec2(1.0, 1.0));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+
+    float k0 = a;
+    float k1 = b - a;
+    float k2 = c - a;
+    float k3 = a - b - c + d;
+
+    float v = k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+    vec2 dv = du * vec2(k1 + k3 * u.y, k2 + k3 * u.x);
+    return vec3(v, dv);
 }
 
-float fbm(vec2 p, int octaves) {
+// Gradient-damped (Swiss/IQ) FBM: steep slopes stay crisp, valley floors smooth out.
+float alpine_fbm(vec2 p, int octaves) {
+    const mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    const mat2 rot_inv = mat2(0.80, 0.60, -0.60, 0.80);
+
     float value = 0.0;
     float amp = 0.5;
-    mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    vec2 dsum = vec2(0.0);
+    mat2 m = mat2(1.0, 0.0, 0.0, 1.0);
+
     for (int i = 0; i < octaves; i++) {
-        value += amp * value_noise(p);
+        vec3 n = noised(p);
+        dsum += m * n.yz;
+        value += amp * n.x / (1.0 + dot(dsum, dsum) * 1.45);
         p = rot * p * 2.03 + vec2(17.1, 31.7);
+        m = m * rot_inv * 2.03;
         amp *= 0.5;
     }
     return value;
 }
 
 float ridged_mf(vec2 p, int octaves) {
+    const mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
     float sum = 0.0;
     float amp = 0.5;
     float prev = 1.0;
-    mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+
     for (int i = 0; i < octaves; i++) {
-        float n = 1.0 - abs(value_noise(p) * 2.0 - 1.0);
-        n = n * n;
-        sum += n * amp * prev;
-        prev = clamp(n * 1.4, 0.15, 1.0);
+        vec3 n = noised(p);
+        float v = n.x * 2.0 - 1.0;
+        float r = max(1.0 - sqrt(v * v + 0.015), 0.0);
+        r = r * r;
+        sum += r * amp * prev;
+        prev = clamp(r * 1.42, 0.15, 1.0);
         p = rot * p * 2.07 + vec2(11.3, 29.1);
         amp *= 0.5;
+    }
+    return sum;
+}
+
+// Sharp branching drainage flutes warped along primary ridge contours.
+float ridged_gullies(vec2 p, int octaves) {
+    const mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    float sum = 0.0;
+    float amp = 0.55;
+    vec2 dsum = vec2(0.0);
+
+    for (int i = 0; i < octaves; i++) {
+        vec3 n = noised(p + dsum * 0.22);
+        float r = 1.0 - abs(n.x * 2.0 - 1.0);
+        r = r * r * r;
+        dsum += n.yz * 0.45;
+        sum += r * amp;
+        p = rot * p * 2.11 + vec2(7.7, 19.3);
+        amp *= 0.48;
     }
     return sum;
 }
@@ -64,22 +107,33 @@ void main() {
     vec2 p = world_xz * 0.00055 + vec2(seed * 0.13, seed * 0.07);
 
     // Domain warp for organic alpine ridges and basins.
-    vec2 warp = vec2(fbm(p * 1.3 + vec2(3.1, 7.2), 4), fbm(p * 1.3 + vec2(9.4, 1.8), 4));
+    vec2 warp = vec2(
+        alpine_fbm(p * 1.3 + vec2(3.1, 7.2), 4),
+        alpine_fbm(p * 1.3 + vec2(9.4, 1.8), 4)
+    );
     vec2 wp = p + (warp - 0.5) * 0.95;
 
-    float base_hills = fbm(wp * 0.9, 5);
-    float ridges = ridged_mf(wp * 1.65, 6);
-    float detail = fbm(wp * 7.5, 4) - 0.5;
+    float base_hills = alpine_fbm(wp * 0.92, 6);
+    float ridges = ridged_mf(wp * 1.65, 7);
+    float gullies = ridged_gullies(wp * 3.1 + vec2(4.2, 1.7), 4);
+    float crags = ridged_mf(wp * 4.4 + vec2(5.1, 2.3), 4) - 0.36;
+    float detail = alpine_fbm(wp * 9.5, 4) - 0.32;
 
     // Open gentle valley around origin so spawn looks straight across toward peaks.
     float dist_km = length(world_xz) * 0.001;
     float valley_bowl = smoothstep(0.15, 1.65, dist_km);
 
-    float h_norm = base_hills * 0.34 + ridges * (0.28 + 0.62 * valley_bowl);
+    float h_norm = base_hills * 0.34 + ridges * (0.31 + 0.65 * valley_bowl);
+    // Softly carve branching chutes on mid/high mountain flanks without aliasing.
+    h_norm -= (1.0 - gullies) * 0.022 * smoothstep(0.22, 0.72, h_norm) * (0.35 + 0.65 * valley_bowl);
+    h_norm += crags * 0.038 * smoothstep(0.24, 0.72, h_norm) * (1.0 - 0.55 * smoothstep(0.70, 0.95, h_norm));
+
     // Subtle geological strata terracing on mid-high rock flanks.
-    float terrace = floor(h_norm * 14.0) / 14.0;
-    h_norm = mix(h_norm, terrace, 0.10 * smoothstep(0.28, 0.72, h_norm));
-    h_norm += detail * 0.045 * (0.4 + 0.6 * valley_bowl);
+    float terrace = floor(h_norm * 16.0) / 16.0;
+    h_norm = mix(h_norm, terrace, 0.11 * smoothstep(0.30, 0.72, h_norm));
+
+    // Fine rocky micro-relief so foreground hills lose their smooth look.
+    h_norm += detail * 0.052 * (0.45 + 0.55 * valley_bowl);
 
     float height_m = max(h_norm, 0.0) * u_terrain.world_size_and_elevation.y * 0.72;
     imageStore(o_heightmap, coord, vec4(height_m, 0.0, 0.0, 0.0));

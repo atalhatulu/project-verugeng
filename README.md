@@ -23,4 +23,4 @@ Mimari kararlar ve donanım bütçesi ayrıntıları için [docs/ARCHITECTURE_DE
 
 ## Durum
 
-Faz 1b (prosedürel erozyonlu `Geometry Clipmap` arazi, çok ölçekli PBR + sky IBL, yürüme/uçuş kontrolleri, `F3` FPS/telemetri HUD'u ve `F5` güvenli gölgelendirici sıcak yükleme) AMD Radeon RX 5500 XT üzerinde 0 doğrulama hatası / 0 uyarı ile tamamlandı. Faz 2a (CSM gölge haritası, GTAO, froxel hacimsel sis, otomatik pozlama, bloom, TAA) sırada.
+Faz 0 → Faz 1a/1b → Faz 2a → Faz 2b-1/2b-2/2b-3 → Faz 3 tamamlandı (`AMD Radeon RX 5500 XT`, 39/39 test, **143 FPS / 7.04 ms**, VRAM **143.3 / 3062 MiB**, `validation: 0 error(s), 0 warning(s)`). Sabit kamera referans görüntüleri `screenshots/` klasöründedir (Git dışı).

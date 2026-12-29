@@ -1,0 +1,199 @@
+#version 460
+
+#include "frame_constants.glsl"
+#include "terrain_constants.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct FoliageInstance {
+    vec4 pos_scale;      // xyz: world pos, w: uniform scale
+    vec4 rot_type_seed;  // x: yaw rad, y: archetype (0=pine, 1=rock, 2=grass), z: seed, w: fracture_idx
+};
+
+struct DrawIndexedIndirectCommand {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 3) uniform sampler2D u_heightmap;
+layout(set = 0, binding = 4) uniform sampler2D u_normal_wear;
+layout(set = 0, binding = 8) uniform sampler2D u_depth;
+
+layout(std430, set = 0, binding = 5) writeonly buffer InstanceBuf {
+    FoliageInstance instances[];
+} u_instances;
+
+layout(std430, set = 0, binding = 6) buffer IndirectBuf {
+    DrawIndexedIndirectCommand cmds[8];
+} u_indirect;
+
+layout(std430, set = 0, binding = 7) buffer CountBuf {
+    uint draw_count;
+} u_count;
+
+layout(push_constant) uniform ScatterPush {
+    vec2 center_xz;
+    float grid_spacing;
+    uint grid_side;
+    uint max_per_type;
+    uint archetype; // 0 = pine, 1 = rock, 2 = grass
+} pc;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.5);
+    return fract(p.x * p.y);
+}
+
+float noise2d(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float grove_noise(vec2 p) {
+    float n = 0.65 * noise2d(p);
+    n += 0.35 * noise2d(p * 2.13 + vec2(17.1, 31.7));
+    return n;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = pc.grid_side * pc.grid_side;
+    if (gid >= total) {
+        return;
+    }
+
+    if (gid == 0u && pc.archetype == 0u) {
+        u_count.draw_count = 8u;
+    }
+
+    uint gx = gid % pc.grid_side;
+    uint gz = gid / pc.grid_side;
+    float half_side = float(pc.grid_side) * 0.5;
+    vec2 cell_id = floor(pc.center_xz / pc.grid_spacing) + vec2(float(gx) - half_side, float(gz) - half_side);
+
+    float jx = hash21(cell_id + vec2(1.7 * float(pc.archetype), 3.1));
+    float jz = hash21(cell_id + vec2(9.2, 5.4 * float(pc.archetype) + 1.3));
+    vec2 world_xz = (cell_id + vec2(jx, jz)) * pc.grid_spacing;
+
+    vec3 cam_pos = u_frame.camera_pos_and_near.xyz;
+    float dist = length(world_xz - cam_pos.xz);
+    float max_dist = (pc.archetype == 0u) ? 1400.0 : ((pc.archetype == 6u) ? 900.0 : 280.0);
+    float fog_cutoff = mix(950.0, 1380.0, smoothstep(-0.05, 0.25, u_frame.sun_dir_and_intensity.y));
+    max_dist = min(max_dist, fog_cutoff);
+    if (dist > max_dist) {
+        return;
+    }
+
+    float world_size = u_terrain.world_size_and_elevation.x;
+    vec2 uv = world_xz / world_size + 0.5;
+    if (uv.x < 0.02 || uv.x > 0.98 || uv.y < 0.02 || uv.y > 0.98) {
+        return;
+    }
+
+    float h = texture(u_heightmap, uv).r;
+    vec4 nw = texture(u_normal_wear, uv);
+    vec3 n = normalize(nw.xyz);
+    float wear = nw.w;
+    float slope = 1.0 - clamp(n.y, 0.0, 1.0);
+    float water_level = u_terrain.detail_params.w;
+
+    float r = hash21(cell_id * 1.37 + vec2(float(pc.archetype) * 19.3, 7.1));
+    bool keep = false;
+    float scale = 1.0;
+
+    if (pc.archetype == 0u) {
+        // Dense Nordic spruce groves: shore buffer, ~300 m treeline, sheltered valleys, restrained ridges.
+        float grove = grove_noise(world_xz * 0.0055);
+        float valley_boost = clamp((0.55 - wear) * 1.6, -0.22, 0.38);
+        float density = grove + valley_boost - smoothstep(0.55, 0.68, wear) * 0.34;
+        keep = (h > water_level + 6.0) && (h < 300.0) && (slope < 0.34)
+            && (density > 0.36) && (r > mix(0.62, 0.20, clamp(density, 0.0, 1.0)));
+        float treeline_taper = mix(1.0, 0.55, smoothstep(260.0, 300.0, h));
+        scale = mix(0.70, 1.38, hash21(cell_id + vec2(4.2, 8.7))) * treeline_taper;
+    } else if (pc.archetype == 6u) {
+        // Fractured granite boulders: shores, ridges, and rocky outcrops.
+        keep = (h > water_level - 0.5) && (h < 420.0) && (slope < 0.60)
+            && (wear > 0.46 || h < water_level + 5.5) && (r > 0.74);
+        scale = mix(0.45, 1.75, hash21(cell_id + vec2(2.9, 6.1)));
+    } else {
+        // Tundra grass tufts near camera.
+        keep = (h > water_level + 3.0) && (h < 275.0) && (slope < 0.26) && (r > 0.48);
+        scale = mix(0.60, 1.20, hash21(cell_id + vec2(11.3, 2.5)));
+    }
+
+    if (!keep) {
+        return;
+    }
+
+    // Simple frustum check in clip space.
+    vec4 clip = u_frame.view_proj * vec4(world_xz.x, h + 4.0 * scale, world_xz.y, 1.0);
+    if (clip.w <= 0.1) {
+        return;
+    }
+    vec2 ndc = clip.xy / clip.w;
+    if (abs(ndc.x) > 1.25 || abs(ndc.y) > 1.35) {
+        return;
+    }
+
+    // Conservative current-frame reversed-Z occlusion culling against terrain depth pre-pass.
+    float top_h = (pc.archetype == 0u) ? (11.2 * scale) : ((pc.archetype == 6u) ? (2.2 * scale) : (1.2 * scale));
+    float side_r = (pc.archetype == 0u) ? (2.8 * scale) : (1.0 * scale);
+    vec3 occ_pts[3] = vec3[3](
+        vec3(world_xz.x, h + top_h, world_xz.y),
+        vec3(world_xz.x - side_r, h + top_h * 0.5, world_xz.y),
+        vec3(world_xz.x + side_r, h + top_h * 0.5, world_xz.y)
+    );
+    int occluded = 0;
+    for (int oi = 0; oi < 3; oi++) {
+        vec4 oc = u_frame.view_proj * vec4(occ_pts[oi], 1.0);
+        if (oc.w > 0.1) {
+            vec3 ondc = oc.xyz / oc.w;
+            vec2 ouv = ondc.xy * 0.5 + 0.5;
+            if (ouv.x >= 0.0 && ouv.x <= 1.0 && ouv.y >= 0.0 && ouv.y <= 1.0) {
+                float tz = texture(u_depth, ouv).r;
+                if (ondc.z < tz - 0.0005) {
+                    occluded++;
+                }
+            }
+        }
+    }
+    if (occluded == 3) {
+        return;
+    }
+
+    uint target_arch;
+    if (pc.archetype == 0u) {
+        if (dist < 220.0) {
+            target_arch = uint(floor(hash21(cell_id + vec2(31.7, 11.9)) * 4.0)) & 3u;
+        } else if (dist < 560.0) {
+            target_arch = 4u;
+        } else {
+            target_arch = 5u;
+        }
+    } else {
+        target_arch = pc.archetype;
+    }
+    uint local_idx = atomicAdd(u_indirect.cmds[target_arch].instanceCount, 1u);
+    if (local_idx >= pc.max_per_type) {
+        atomicAdd(u_indirect.cmds[target_arch].instanceCount, 0xFFFFFFFFu);
+        return;
+    }
+
+    uint write_idx = target_arch * pc.max_per_type + local_idx;
+    float yaw = hash21(cell_id + vec2(13.7, 5.1)) * 6.2831853;
+    float sink = (pc.archetype == 6u) ? -0.35 * scale : -0.15;
+    uint frac_idx = uint(mod(abs(cell_id.x * 73.0 + cell_id.y * 151.0), 4096.0));
+
+    u_instances.instances[write_idx].pos_scale = vec4(world_xz.x, h + sink, world_xz.y, scale);
+    u_instances.instances[write_idx].rot_type_seed = vec4(yaw, float(target_arch), r, float(frac_idx));
+}

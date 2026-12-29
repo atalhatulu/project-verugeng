@@ -1,4 +1,4 @@
-//! Keyboard and mouse input state for walking/flying camera, sun, HUD, and hot-reload.
+//! Keyboard and mouse input state for walking/flying camera, cursor lock, sun, HUD, and reload.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -17,7 +17,8 @@ const DOUBLE_SPACE_WINDOW: Duration = Duration::from_millis(300);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
     None,
-    Exit,
+    UnlockOrExit,
+    ToggleCursorLock,
     ToggleHud,
     ReloadShaders,
 }
@@ -25,6 +26,7 @@ pub enum KeyAction {
 #[derive(Debug, Default)]
 pub struct InputState {
     keys: HashSet<KeyCode>,
+    pub cursor_locked: bool,
     right_mouse_down: bool,
     mouse_delta: (f32, f32),
     last_space_press: Option<Instant>,
@@ -45,19 +47,35 @@ impl InputState {
             ElementState::Pressed => {
                 let is_fresh = self.keys.insert(code);
                 if code == KeyCode::Escape {
-                    return KeyAction::Exit;
+                    return KeyAction::UnlockOrExit;
                 }
                 if is_fresh {
                     match code {
+                        KeyCode::Tab => {
+                            return KeyAction::ToggleCursorLock;
+                        }
                         KeyCode::F3 => {
                             scene.show_hud = !scene.show_hud;
                             return KeyAction::ToggleHud;
+                        }
+                        KeyCode::F4 => {
+                            scene.set_tree_lab_mode(!scene.tree_lab_mode);
                         }
                         KeyCode::F5 => {
                             return KeyAction::ReloadShaders;
                         }
                         KeyCode::KeyG => {
                             scene.show_terrain = !scene.show_terrain;
+                        }
+                        KeyCode::KeyV => {
+                            scene.show_foliage = !scene.show_foliage;
+                        }
+                        KeyCode::KeyB => {
+                            scene.wind_storm_mode = !scene.wind_storm_mode;
+                        }
+                        KeyCode::KeyT => {
+                            scene.cycle_time_speed();
+                            scene.orbit_auto_enabled = true;
                         }
                         KeyCode::Space => {
                             let now = Instant::now();
@@ -82,14 +100,20 @@ impl InputState {
         KeyAction::None
     }
 
-    pub fn on_mouse_button(&mut self, button: MouseButton, state: ElementState) {
-        if button == MouseButton::Right {
-            self.right_mouse_down = state == ElementState::Pressed;
+    /// Returns `true` if the left click requests locking the cursor.
+    pub fn on_mouse_button(&mut self, button: MouseButton, state: ElementState) -> bool {
+        match button {
+            MouseButton::Left => state == ElementState::Pressed && !self.cursor_locked,
+            MouseButton::Right => {
+                self.right_mouse_down = state == ElementState::Pressed;
+                false
+            }
+            _ => false,
         }
     }
 
     pub fn on_mouse_motion(&mut self, dx: f64, dy: f64) {
-        if self.right_mouse_down {
+        if self.cursor_locked || self.right_mouse_down {
             self.mouse_delta.0 += dx as f32;
             self.mouse_delta.1 += dy as f32;
         }
@@ -160,6 +184,7 @@ impl InputState {
             d_el -= SUN_ELEVATION_SPEED_RAD_PER_SEC * dt_sec;
         }
         if d_az != 0.0 || d_el != 0.0 {
+            scene.orbit_auto_enabled = false;
             scene.sun.adjust(d_az, d_el);
         }
     }

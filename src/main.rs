@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use verugeng::app::run_bootstrap_check;
@@ -21,7 +22,18 @@ fn main() -> ExitCode {
     }
 
     let smoke_frames = parse_smoke_frames(&args);
-    match run_windowed(config, smoke_frames) {
+    let screenshot_path = parse_screenshot_path(&args);
+    let initial_time_hours = parse_time_hours(&args);
+    let camera_override = parse_camera_override(&args);
+    let tree_lab = args.iter().any(|a| a == "--tree-lab");
+    match run_windowed(
+        config,
+        smoke_frames,
+        screenshot_path,
+        initial_time_hours,
+        camera_override,
+        tree_lab,
+    ) {
         Ok(outcome) => {
             log::info!(
                 "Exited cleanly after {} frame(s) (validation: {} error(s), {} warning(s))",
@@ -49,4 +61,101 @@ fn parse_smoke_frames(args: &[String]) -> Option<u32> {
         }
     }
     None
+}
+
+fn parse_screenshot_path(args: &[String]) -> Option<PathBuf> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--screenshot" {
+            return iter.next().map(PathBuf::from);
+        }
+        if let Some(rest) = arg.strip_prefix("--screenshot=") {
+            return Some(PathBuf::from(rest));
+        }
+    }
+    None
+}
+
+fn parse_time_hours(args: &[String]) -> Option<f64> {
+    let mut iter = args.iter();
+    let raw = loop {
+        let arg = iter.next()?;
+        if arg == "--time" {
+            break iter.next()?.as_str();
+        }
+        if let Some(rest) = arg.strip_prefix("--time=") {
+            break rest;
+        }
+    };
+
+    if let Some((hh_str, mm_str)) = raw.split_once(':') {
+        let hh = hh_str.parse::<f64>().ok()?;
+        let mm = mm_str.parse::<f64>().ok()?;
+        if hh.is_finite() && mm.is_finite() && (0.0..60.0).contains(&mm) {
+            return Some(hh + mm / 60.0);
+        }
+        return None;
+    }
+
+    let hours = raw.parse::<f64>().ok()?;
+    hours.is_finite().then_some(hours)
+}
+
+fn parse_camera_override(args: &[String]) -> Option<([f32; 3], f32, f32)> {
+    let mut iter = args.iter();
+    let raw = loop {
+        let arg = iter.next()?;
+        if arg == "--cam" {
+            break iter.next()?.as_str();
+        }
+        if let Some(rest) = arg.strip_prefix("--cam=") {
+            break rest;
+        }
+    };
+
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let vals: Vec<f32> = parts
+        .iter()
+        .map(|s| s.parse::<f32>().ok().filter(|v| v.is_finite()))
+        .collect::<Option<Vec<f32>>>()?;
+
+    Some(([vals[0], vals[1], vals[2]], vals[3], vals[4]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_camera_override, parse_time_hours};
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_time_in_hhmm_and_decimal_formats() {
+        assert_eq!(parse_time_hours(&args(&["--time=18:30"])), Some(18.5));
+        assert_eq!(parse_time_hours(&args(&["--time", "00:00"])), Some(0.0));
+        assert_eq!(parse_time_hours(&args(&["--time=7.5"])), Some(7.5));
+        assert_eq!(parse_time_hours(&args(&["--time=18:60"])), None);
+        assert_eq!(parse_time_hours(&args(&["--time=abc"])), None);
+        assert_eq!(parse_time_hours(&args(&["--smoke-frames=10"])), None);
+    }
+
+    #[test]
+    fn parses_camera_override() {
+        assert_eq!(
+            parse_camera_override(&args(&["--cam=1,2,3,45,-10"])),
+            Some(([1.0, 2.0, 3.0], 45.0, -10.0))
+        );
+        assert_eq!(
+            parse_camera_override(&args(&["--cam", "1,2,3,45,-10"])),
+            Some(([1.0, 2.0, 3.0], 45.0, -10.0))
+        );
+        assert_eq!(parse_camera_override(&args(&["--cam=1,2,3,45"])), None);
+        assert_eq!(parse_camera_override(&args(&["--cam=1,2,3,45,NaN"])), None);
+        assert_eq!(parse_camera_override(&args(&["--cam=a,2,3,45,-10"])), None);
+        assert_eq!(parse_camera_override(&args(&["--smoke-frames=10"])), None);
+    }
 }

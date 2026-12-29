@@ -1,0 +1,228 @@
+#version 460
+
+#include "frame_constants.glsl"
+#include "atmosphere_constants.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 2) uniform sampler2D u_depth;
+layout(set = 0, binding = 3) uniform sampler2D u_transmittance;
+layout(set = 0, binding = 4) uniform sampler2D u_sky_view;
+layout(set = 0, binding = 5) uniform sampler3D u_shape_3d;
+layout(set = 0, binding = 6) uniform sampler3D u_detail_3d;
+layout(set = 0, binding = 7) uniform sampler2D u_weather_2d;
+layout(set = 0, binding = 8) uniform sampler2D u_cloud_history;
+layout(rgba16f, set = 0, binding = 9) writeonly uniform image2D o_cloud_out;
+
+layout(push_constant) uniform CloudPush {
+    uint history_valid;
+} pc;
+
+const float CLOUD_BOTTOM = 1500.0;
+const float CLOUD_TOP = 4200.0;
+const float WEATHER_SCALE = 1.0 / 16000.0;
+
+vec2 sky_view_uv(vec3 rd) {
+    float azimuth = atan(rd.z, rd.x);
+    if (azimuth < 0.0) {
+        azimuth += 2.0 * PI;
+    }
+    float u = azimuth / (2.0 * PI);
+    float lat = asin(clamp(rd.y, -1.0, 1.0));
+    float v = (lat < 0.0)
+        ? 0.5 - 0.5 * sqrt(clamp(-lat / (0.5 * PI), 0.0, 1.0))
+        : 0.5 + 0.5 * sqrt(clamp(lat / (0.5 * PI), 0.0, 1.0));
+    return vec2(u, v);
+}
+
+float hg_phase(float cos_theta, float g) {
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4);
+    return (1.0 - g2) / (4.0 * PI * pow(denom, 1.5));
+}
+
+float sample_cloud_density(vec3 p, float time_s, float dist_m) {
+    if (p.y < CLOUD_BOTTOM || p.y > CLOUD_TOP) {
+        return 0.0;
+    }
+    float h = (p.y - CLOUD_BOTTOM) / (CLOUD_TOP - CLOUD_BOTTOM);
+    vec2 wind = vec2(time_s * 14.0, time_s * 6.0);
+    vec2 w_uv = (p.xz + wind) * WEATHER_SCALE;
+    vec4 weather = texture(u_weather_2d, w_uv);
+    float coverage = weather.r;
+    if (coverage < 0.01) {
+        return 0.0;
+    }
+
+    // Soft rounded vertical height profile (cumulus/stratocumulus).
+    float h_max = mix(0.42, 1.0, weather.g);
+    float anvil = smoothstep(0.55, 0.85, h) * smoothstep(0.58, 0.95, weather.g) * 0.18;
+    float cov = clamp(coverage + anvil, 0.0, 1.0);
+    float h_grad = smoothstep(0.0, 0.08, h) * (1.0 - smoothstep(h_max * 0.68, h_max, h));
+    if (h_grad <= 0.001) {
+        return 0.0;
+    }
+
+    vec3 shape_uv = (p + vec3(wind.x, 0.0, wind.y)) * 0.00028;
+    float shape = texture(u_shape_3d, shape_uv).r;
+    float d = clamp((shape - (1.0 - cov * 0.92)) / max(cov * 0.92, 0.05), 0.0, 1.0);
+    d *= h_grad;
+
+    if (d > 0.02) {
+        float detail_fade = 1.0 - smoothstep(4500.0, 18000.0, dist_m);
+        vec3 detail_uv = (p + vec3(wind.x * 1.3, 0.0, wind.y * 1.3)) * 0.0014;
+        float detail = texture(u_detail_3d, detail_uv).r;
+        float erode_w = mix(0.28, 0.44, h) * detail_fade;
+        d = clamp(d - (1.0 - detail) * erode_w * (1.0 - d * 0.75), 0.0, 1.0);
+    }
+
+    return d * 0.020 * mix(0.7, 1.35, weather.b);
+}
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(o_cloud_out);
+    if (coord.x >= size.x || coord.y >= size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec3 ro = u_frame.camera_pos_and_near.xyz;
+    vec4 far_pt = u_frame.inv_view_proj * vec4(ndc, 0.5, 1.0);
+    vec3 rd = normalize(far_pt.xyz / far_pt.w - ro);
+
+    // Only trace upward rays (skip terrain/ground below horizon).
+    float scene_depth = texture(u_depth, uv).r;
+    if (rd.y <= 0.01 || scene_depth > 1e-6) {
+        imageStore(o_cloud_out, coord, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    float t_enter = max((CLOUD_BOTTOM - ro.y) / rd.y, 0.0);
+    float t_exit = min((CLOUD_TOP - ro.y) / rd.y, 26000.0);
+    if (t_exit <= t_enter || t_enter > 24000.0) {
+        imageStore(o_cloud_out, coord, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    const int STEPS = 48;
+    float step_len = (t_exit - t_enter) / float(STEPS);
+    float jitter = hash12(vec2(coord) + u_frame.jitter_and_dt.w * 7.3);
+    float t = t_enter + step_len * jitter;
+
+    vec3 sun_dir = normalize(u_frame.sun_dir_and_intensity.xyz);
+    vec3 moon_dir = normalize(-sun_dir);
+    float cos_theta = dot(rd, sun_dir);
+    float cos_moon = dot(rd, moon_dir);
+    float sun_above = smoothstep(-0.05, 0.04, sun_dir.y);
+    float low_sun = smoothstep(0.32, 0.03, sun_dir.y) * sun_above;
+    float moon_weight = smoothstep(0.05, -0.08, sun_dir.y) * max(moon_dir.y, 0.0);
+
+    float r_cam = u_atmo.radii_km.x + 2.5;
+    vec3 sun_t = texture(u_transmittance, transmittance_uv(r_cam, sun_dir.y)).rgb;
+    vec3 sky_amb = texture(u_sky_view, sky_view_uv(vec3(0.0, 0.85, 0.0))).rgb;
+    sky_amb += vec3(0.009, 0.014, 0.030) * moon_weight;
+    vec3 horiz_amb = texture(u_sky_view, sky_view_uv(normalize(vec3(sun_dir.x, 0.10, sun_dir.z)))).rgb
+        + vec3(0.008, 0.012, 0.024) * moon_weight;
+    float time_s = u_frame.resolution_and_time.z;
+
+    vec3 scattered = vec3(0.0);
+    float transmittance = 1.0;
+
+    for (int i = 0; i < STEPS; i++) {
+        if (transmittance < 0.02) {
+            break;
+        }
+        vec3 p = ro + rd * t;
+        float dens = sample_cloud_density(p, time_s, t);
+        if (dens > 1e-4) {
+            // 5-step sun optical depth march.
+            float light_opt = 0.0;
+            float lt = 140.0;
+            for (int l = 0; l < 5; l++) {
+                light_opt += sample_cloud_density(p + sun_dir * lt, time_s, t + lt) * 220.0;
+                lt += 260.0;
+            }
+            light_opt *= 0.65;
+
+            // 3-octave multi-scattering approximation keeps clouds bright and fluffy.
+            float light_energy = 0.0;
+            float a = 1.0;
+            float b = 1.0;
+            float c = 1.0;
+            for (int o = 0; o < 3; o++) {
+                float p_oct = mix(hg_phase(cos_theta, -0.22 * c), hg_phase(cos_theta, 0.86 * c), 0.52);
+                light_energy += a * exp(-light_opt * b) * p_oct;
+                a *= 0.62;
+                b *= 0.42;
+                c *= 0.5;
+            }
+            float powder = mix(0.74, 1.0, 1.0 - exp(-dens * step_len * 2.0));
+            light_energy *= powder;
+            light_energy = light_energy / (1.0 + light_energy * 0.35);
+
+            float h = clamp((p.y - CLOUD_BOTTOM) / (CLOUD_TOP - CLOUD_BOTTOM), 0.0, 1.0);
+            float shadow_depth = 1.0 - exp(-light_opt * 0.75);
+            vec3 cool_tint = mix(vec3(1.0), vec3(0.76, 0.88, 1.12), shadow_depth * (1.0 - low_sun) * sun_above);
+            vec3 base_amb = mix(sky_amb * 0.72, horiz_amb * 0.92, mix(0.40, 0.78, low_sun));
+            vec3 amb = mix(base_amb, sky_amb * 1.30, h) * cool_tint;
+            vec3 sun_lit = sun_t * 16.0 * light_energy * sun_above;
+            if (moon_weight > 0.001) {
+                float moon_phase = mix(hg_phase(cos_moon, -0.2), hg_phase(cos_moon, 0.65), 0.65);
+                sun_lit += vec3(0.18, 0.25, 0.44) * moon_weight * moon_phase * powder;
+            }
+
+            float step_trans = exp(-dens * step_len * 0.95);
+            vec3 step_col = (sun_lit + amb) * (1.0 - step_trans);
+            scattered += transmittance * step_col;
+            transmittance *= step_trans;
+        }
+        t += step_len;
+    }
+
+    // High-altitude wispy cirrus layer at ~7800 m for photographic sky depth.
+    if (rd.y > 0.06 && transmittance > 0.08) {
+        float t_cirrus = (7800.0 - ro.y) / rd.y;
+        vec2 wind_dir = normalize(vec2(14.0, 6.0));
+        vec2 wind_perp = vec2(-wind_dir.y, wind_dir.x);
+        vec2 c_base = (ro.xz + rd.xz * t_cirrus + wind_dir * (time_s * 6.5)) * 0.000045;
+        vec2 stretch_uv = vec2(dot(c_base, wind_dir) * 2.5, dot(c_base, wind_perp) * 0.9);
+        float c1 = texture(u_weather_2d, stretch_uv).r;
+        float c2 = texture(u_weather_2d, stretch_uv * 2.1 + vec2(0.37, 0.19)).g;
+        float cirrus = smoothstep(0.46, 0.90, c1 * 0.65 + c2 * 0.35) * 0.26 * smoothstep(0.06, 0.24, rd.y);
+        vec3 direct_cirrus = sun_t * 2.8 * sun_above + vec3(0.08, 0.11, 0.20) * moon_weight;
+        vec3 cirrus_col = mix(sky_amb * 1.1, direct_cirrus, 0.55 + 0.35 * max(sun_above > 0.1 ? cos_theta : cos_moon, 0.0));
+        scattered += transmittance * cirrus_col * cirrus;
+        transmittance *= (1.0 - cirrus * 0.35);
+    }
+
+    // Soft horizon aerial blend so distant clouds dissolve naturally into sky.
+    float horizon_fade = smoothstep(0.015, 0.16, rd.y);
+    float aerial = 1.0 - exp(-max(t_enter - 4000.0, 0.0) * 0.000085);
+    vec3 sky_rd = texture(u_sky_view, sky_view_uv(rd)).rgb;
+    scattered = mix(scattered, sky_rd * (1.0 - transmittance), aerial * 0.65);
+    scattered *= horizon_fade;
+    transmittance = mix(1.0, transmittance, horizon_fade);
+
+    vec4 curr = vec4(scattered, transmittance);
+
+    // Temporal reprojection with previous frame cloud history.
+    if (pc.history_valid == 1u) {
+        vec3 world_far = ro + rd * 20000.0;
+        vec4 prev_clip = u_frame.prev_view_proj * vec4(world_far, 1.0);
+        vec2 prev_uv = (prev_clip.xy / max(prev_clip.w, 1e-5)) * 0.5 + 0.5;
+        if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0) {
+            vec4 hist = texture(u_cloud_history, prev_uv);
+            curr = mix(curr, hist, 0.76);
+        }
+    }
+
+    imageStore(o_cloud_out, coord, curr);
+}

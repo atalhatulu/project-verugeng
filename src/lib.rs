@@ -7,3 +7,4 @@ pub mod app;
 pub mod core;
 pub mod gfx;
 pub mod scene;
+pub mod sim_ref;

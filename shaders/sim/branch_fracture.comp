@@ -1,0 +1,46 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_wind_field;
+
+// x: accumulated stress [0..1+], y: broken flag (0 or 1), z: fall angle (rad), w: angular vel
+layout(std430, set = 0, binding = 1) buffer FractureBuf {
+    vec4 states[4096];
+} u_fracture;
+
+layout(push_constant) uniform SimPush {
+    float time_sec;
+    float dt_sec;
+    float gust_boost;
+    float _pad;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= 4096u) {
+        return;
+    }
+
+    vec4 st = u_fracture.states[idx];
+    float dt = clamp(pc.dt_sec, 0.001, 0.05);
+    vec2 uv = vec2(float(idx % 64u) + 0.5, float(idx / 64u) + 0.5) / 64.0;
+    vec4 wind = texture(u_wind_field, uv);
+    float speed = length(wind.xy);
+
+    if (st.y < 0.5) {
+        // Only strong storm winds accumulate fracture stress above threshold.
+        float load = max(speed - 18.0, 0.0) * 0.08;
+        st.x = clamp(st.x + load * dt - 0.14 * dt, 0.0, 2.0);
+        if (st.x >= 1.0) {
+            st.y = 1.0;
+            st.w = 0.25;
+        }
+    } else {
+        float max_angle = 1.48; // ~85 deg
+        st.w += 2.4 * sin(max(st.z, 0.15)) * dt;
+        st.z = min(st.z + st.w * dt, max_angle);
+    }
+
+    u_fracture.states[idx] = st;
+}

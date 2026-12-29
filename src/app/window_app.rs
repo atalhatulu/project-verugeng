@@ -1,5 +1,6 @@
 //! `winit 0.30` event loop driving the Vulkan 1.3 HDR renderer.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -7,14 +8,15 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::app::input::{InputState, KeyAction};
 use crate::core::clock::FixedStepClock;
 use crate::core::config::EngineConfig;
 use crate::core::error::EngineError;
+use crate::gfx::gpu_types::FrameUniforms;
 use crate::gfx::vulkan::VulkanRenderer;
-use crate::gfx::vulkan::hud::HudMetrics;
+use crate::gfx::vulkan::hud::{HudLabel, HudMetrics};
 use crate::scene::world::SceneState;
 
 pub struct RunOutcome {
@@ -26,18 +28,32 @@ pub struct RunOutcome {
 pub fn run_windowed(
     config: EngineConfig,
     smoke_frames: Option<u32>,
+    screenshot_path: Option<PathBuf>,
+    initial_time_hours: Option<f64>,
+    camera_override: Option<([f32; 3], f32, f32)>,
+    tree_lab: bool,
 ) -> Result<RunOutcome, EngineError> {
     config.validate()?;
     let event_loop =
         EventLoop::new().map_err(|e| EngineError::Window(format!("EventLoop::new failed: {e}")))?;
 
     let world_seed = config.world_seed;
+    let mut scene = SceneState::new(world_seed);
+    if let Some(hours) = initial_time_hours {
+        scene.set_time_of_day(hours);
+    }
+    if tree_lab {
+        scene.set_tree_lab_mode(true);
+    }
     let mut app = VerugengApp {
         config,
         smoke_frames,
+        screenshot_path,
+        camera_override,
+        screenshot_taken: false,
         window: None,
         renderer: None,
-        scene: SceneState::new(world_seed),
+        scene,
         input: InputState::default(),
         clock: FixedStepClock::default(),
         last_frame: Instant::now(),
@@ -83,6 +99,9 @@ pub fn run_windowed(
 struct VerugengApp {
     config: EngineConfig,
     smoke_frames: Option<u32>,
+    screenshot_path: Option<PathBuf>,
+    camera_override: Option<([f32; 3], f32, f32)>,
+    screenshot_taken: bool,
     window: Option<Window>,
     renderer: Option<VulkanRenderer>,
     scene: SceneState,
@@ -100,12 +119,47 @@ struct VerugengApp {
 }
 
 impl VerugengApp {
+    fn set_cursor_lock(&mut self, locked: bool) {
+        if self.smoke_frames.is_some() {
+            return;
+        }
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        if locked {
+            let grabbed = window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
+            if grabbed.is_ok() {
+                window.set_cursor_visible(false);
+                self.input.cursor_locked = true;
+            }
+        } else {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            window.set_cursor_visible(true);
+            self.input.cursor_locked = false;
+        }
+    }
+
     fn capture_validation_and_exit(&mut self, event_loop: &ActiveEventLoop) {
+        self.set_cursor_lock(false);
         if let Some(renderer) = self.renderer.take() {
             let (e, w) = renderer.validation_counts();
             self.validation_errors = e;
             self.validation_warnings = w;
             let (used_mib, budget_mib) = renderer.vram_summary_mib();
+            let t = renderer.gpu_timings();
+            log::info!(
+                "GPU pass timings (ms): sky={:.2} shadow={:.2} terrain={:.2} clouds={:.2} water={:.2} foliage={:.2} post={:.2} total={:.2}",
+                t.sky_ms,
+                t.shadow_ms,
+                t.terrain_ms,
+                t.clouds_ms,
+                t.water_ms,
+                t.foliage_ms,
+                t.post_ms,
+                t.total_gpu_ms
+            );
             log::info!(
                 "Shutting down `{}` after {} frame(s): VRAM {:.1} / {} MiB, validation {} error(s), {} warning(s)",
                 renderer.device_name(),
@@ -172,6 +226,12 @@ impl ApplicationHandler for VerugengApp {
                 if let Some(heights) = renderer.take_initial_terrain_heights() {
                     self.scene.set_terrain_heights(heights);
                 }
+                if let Some((pos, yaw_deg, pitch_deg)) = self.camera_override {
+                    self.scene.camera.position = glam::Vec3::from_array(pos);
+                    self.scene.camera.yaw_rad = yaw_deg.to_radians();
+                    self.scene.camera.pitch_rad = pitch_deg.to_radians();
+                    self.scene.camera.mode = crate::scene::camera::MovementMode::Flying;
+                }
                 self.renderer = Some(renderer);
                 self.window = Some(window);
                 self.last_frame = Instant::now();
@@ -205,12 +265,24 @@ impl ApplicationHandler for VerugengApp {
             WindowEvent::CloseRequested => {
                 self.capture_validation_and_exit(event_loop);
             }
+            WindowEvent::Focused(false) => {
+                self.set_cursor_lock(false);
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 match self
                     .input
                     .on_key(event.physical_key, event.state, &mut self.scene)
                 {
-                    KeyAction::Exit => self.capture_validation_and_exit(event_loop),
+                    KeyAction::UnlockOrExit => {
+                        if self.input.cursor_locked {
+                            self.set_cursor_lock(false);
+                        } else {
+                            self.capture_validation_and_exit(event_loop);
+                        }
+                    }
+                    KeyAction::ToggleCursorLock => {
+                        self.set_cursor_lock(!self.input.cursor_locked);
+                    }
                     KeyAction::ReloadShaders => {
                         if let Some(renderer) = self.renderer.as_mut()
                             && let Err(err) = renderer.reload_shaders()
@@ -222,7 +294,9 @@ impl ApplicationHandler for VerugengApp {
                 }
             }
             WindowEvent::MouseInput { button, state, .. } => {
-                self.input.on_mouse_button(button, state);
+                if self.input.on_mouse_button(button, state) {
+                    self.set_cursor_lock(true);
+                }
             }
             WindowEvent::Resized(size) => {
                 if size.width > 0
@@ -271,6 +345,33 @@ impl ApplicationHandler for VerugengApp {
 
                     let (vram_used_mib, vram_budget_mib) = renderer.vram_summary_mib();
                     let status = renderer.shader_status.clone();
+                    let mut labels: Vec<HudLabel<'_>> = Vec::new();
+                    if self.scene.tree_lab_mode
+                        && let Some(sz) = size
+                    {
+                        let vp =
+                            FrameUniforms::unjittered_view_proj(&self.scene, sz.width, sz.height);
+                        for (world_pos, text) in [
+                            ([-8.0_f32, 11.4, 0.0], "LOD 0"),
+                            ([0.0_f32, 11.4, 0.0], "LOD 1"),
+                            ([8.0_f32, 11.4, 0.0], "LOD 2"),
+                        ] {
+                            let clip =
+                                vp * glam::Vec4::new(world_pos[0], world_pos[1], world_pos[2], 1.0);
+                            if clip.w > 0.0 {
+                                let ndc = clip / clip.w;
+                                let sx = (ndc.x * 0.5 + 0.5) * sz.width as f32;
+                                let sy = (ndc.y * 0.5 + 0.5) * sz.height as f32;
+                                if sx >= 0.0
+                                    && sx <= sz.width as f32
+                                    && sy >= 0.0
+                                    && sy <= sz.height as f32
+                                {
+                                    labels.push(HudLabel { x: sx, y: sy, text });
+                                }
+                            }
+                        }
+                    }
                     let hud_metrics = HudMetrics {
                         fps: self.smoothed_fps,
                         frame_ms: self.smoothed_frame_ms,
@@ -279,12 +380,28 @@ impl ApplicationHandler for VerugengApp {
                         pos: self.scene.camera.position.to_array(),
                         sun_el_deg: self.scene.sun.elevation_rad.to_degrees(),
                         sun_az_deg: self.scene.sun.azimuth_rad.to_degrees(),
+                        time_hours: self.scene.time_of_day_hours,
+                        time_speed: self.scene.time_speed_multiplier(),
                         vram_used_mib,
                         vram_budget_mib,
                         shader_status: &status,
+                        gpu_timings: renderer.gpu_timings(),
+                        labels: &labels,
                     };
 
-                    if let Err(err) = renderer.render_frame(&self.scene, hud_metrics) {
+                    let next_frame_num = self.total_frames + 1;
+                    let target_shot_frame = self.smoke_frames.unwrap_or(5);
+                    let take_shot = if !self.screenshot_taken
+                        && self.screenshot_path.is_some()
+                        && next_frame_num >= target_shot_frame
+                    {
+                        self.screenshot_taken = true;
+                        self.screenshot_path.as_deref()
+                    } else {
+                        None
+                    };
+
+                    if let Err(err) = renderer.render_frame(&self.scene, hud_metrics, take_shot) {
                         self.error = Some(err);
                         self.capture_validation_and_exit(event_loop);
                         return;

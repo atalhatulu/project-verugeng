@@ -1,0 +1,50 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, set = 0, binding = 0) writeonly uniform image2D o_wind;
+
+layout(push_constant) uniform WindPush {
+    float time_sec;
+    float dt_sec;
+    float gust_boost;
+    float _pad;
+} pc;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.5);
+    return fract(p.x * p.y);
+}
+
+float noise2d(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+        mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+        u.y
+    );
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(o_wind);
+    if (coord.x >= size.x || coord.y >= size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+    vec2 p = uv * 6.0 + vec2(pc.time_sec * 0.22, pc.time_sec * 0.11);
+    float n1 = noise2d(p);
+    float n2 = noise2d(p * 2.1 + vec2(3.7, -1.9));
+    float gust = smoothstep(0.35, 0.85, n1 * 0.65 + n2 * 0.35);
+
+    float base_speed = mix(6.0, 16.0, gust) * pc.gust_boost;
+    float angle = 0.42 + (n2 - 0.5) * 0.75;
+    vec2 wind_vel = vec2(cos(angle), sin(angle)) * base_speed;
+    float turbulence = clamp(n2 * pc.gust_boost, 0.0, 4.0);
+
+    imageStore(o_wind, coord, vec4(wind_vel, turbulence, gust * pc.gust_boost));
+}

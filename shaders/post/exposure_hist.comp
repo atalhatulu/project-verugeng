@@ -1,0 +1,39 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_hdr;
+layout(std430, set = 0, binding = 1) buffer Histogram {
+    uint bins[64];
+} u_hist;
+
+shared uint s_bins[64];
+
+const float MIN_LOG_LUM = -8.0;
+const float INV_LOG_LUM_RANGE = 1.0 / 16.0;
+
+void main() {
+    uint local_idx = gl_LocalInvocationIndex;
+    if (local_idx < 64u) {
+        s_bins[local_idx] = 0u;
+    }
+    barrier();
+
+    ivec2 size = textureSize(u_hdr, 0);
+    // Stride by 2 to keep histogram cost tiny on RX 5500 XT.
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy) * 2;
+    if (px.x < size.x && px.y < size.y) {
+        vec3 col = texelFetch(u_hdr, px, 0).rgb;
+        float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        if (lum > 1e-5) {
+            float norm = clamp((log2(lum) - MIN_LOG_LUM) * INV_LOG_LUM_RANGE, 0.0, 1.0);
+            uint bin = min(uint(norm * 63.0), 63u);
+            atomicAdd(s_bins[bin], 1u);
+        }
+    }
+    barrier();
+
+    if (local_idx < 64u && s_bins[local_idx] > 0u) {
+        atomicAdd(u_hist.bins[local_idx], s_bins[local_idx]);
+    }
+}

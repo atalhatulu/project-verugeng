@@ -15,43 +15,62 @@ void main() {
 
     float h = imageLoad(u_src_height, coord).r;
     float cell_m = u_terrain.world_size_and_elevation.x / float(size.x);
-    float talus = cell_m * 0.62;
 
-    ivec2 offsets[4] = ivec2[4](
-        ivec2(-1, 0),
-        ivec2(1, 0),
-        ivec2(0, -1),
-        ivec2(0, 1)
+    const ivec2 offsets[8] = ivec2[8](
+        ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
+        ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1)
+    );
+    const float dists[8] = float[8](
+        1.0, 1.0, 1.0, 1.0,
+        1.41421356, 1.41421356, 1.41421356, 1.41421356
+    );
+    const float weights[8] = float[8](
+        0.16, 0.16, 0.16, 0.16,
+        0.09, 0.09, 0.09, 0.09
     );
 
-    float max_diff = 0.0;
     float total_excess = 0.0;
-    float neighbor_h[4];
-
-    for (int i = 0; i < 4; i++) {
-        ivec2 nc = clamp(coord + offsets[i], ivec2(0), size - 1);
-        neighbor_h[i] = imageLoad(u_src_height, nc).r;
-        float diff = h - neighbor_h[i];
-        if (diff > talus) {
-            total_excess += (diff - talus);
-            max_diff = max(max_diff, diff - talus);
-        }
-    }
-
-    // One-pass symmetric thermal/talus smoothing step.
     float deposit = 0.0;
-    for (int i = 0; i < 4; i++) {
-        float diff = neighbor_h[i] - h;
+    float avg8 = 0.0;
+    float nh[8];
+
+    for (int i = 0; i < 8; i++) {
+        ivec2 nc = clamp(coord + offsets[i], ivec2(0), size - 1);
+        float neighbor = imageLoad(u_src_height, nc).r;
+        nh[i] = neighbor;
+        avg8 += neighbor * weights[i];
+
+        float dist = cell_m * dists[i];
+        float talus = dist * 0.58;
+        float diff = h - neighbor;
         if (diff > talus) {
-            deposit += (diff - talus);
+            total_excess += (diff - talus) * weights[i];
+        } else if (-diff > talus) {
+            deposit += (-diff - talus) * weights[i];
         }
     }
 
-    float rate = 0.14;
-    float next_h = h + (deposit - total_excess) * rate;
-    // Slight ridge preservation via local average damping.
-    float avg = 0.25 * (neighbor_h[0] + neighbor_h[1] + neighbor_h[2] + neighbor_h[3]);
-    next_h = mix(next_h, avg, 0.015 * clamp(max_diff / max(cell_m, 0.1), 0.0, 1.0));
+    // 1. 8-neighbor thermal talus transport.
+    float delta = (deposit - total_excess) * 0.42;
+
+    // 2. Hydraulic stream-power incision & alluvial valley deposition.
+    float gx = (nh[1] - nh[0]) / max(2.0 * cell_m, 0.1);
+    float gz = (nh[3] - nh[2]) / max(2.0 * cell_m, 0.1);
+    float slope = sqrt(gx * gx + gz * gz);
+
+    // Positive concavity means cell sits in a converging gully/channel.
+    float concavity = avg8 - h;
+    float channel_mask = smoothstep(0.0, cell_m * 0.24, concavity);
+    float incision = channel_mask * smoothstep(0.22, 0.75, slope) * cell_m * 0.008;
+    float alluvium = channel_mask * (1.0 - smoothstep(0.12, 0.30, slope)) * concavity * 0.14;
+
+    delta += alluvium - incision;
+
+    // Slight ridge preservation smoothing against checkerboard/sawtooth noise.
+    float max_step = cell_m * 0.28;
+    delta = clamp(delta, -max_step, max_step);
+    float next_h = h + delta;
+    next_h = mix(next_h, avg8, 0.025);
 
     imageStore(o_dst_height, coord, vec4(next_h, 0.0, 0.0, 0.0));
 }

@@ -65,3 +65,17 @@ fn scene_layer_stays_gpu_and_app_independent() {
 fn gfx_layer_does_not_depend_on_app_layer() {
     assert_no_forbidden_imports("src/gfx", &["crate::app"]);
 }
+
+#[test]
+fn sim_ref_layer_stays_gpu_and_app_independent() {
+    assert_no_forbidden_imports(
+        "src/sim_ref",
+        &[
+            "crate::gfx",
+            "crate::app",
+            "ash::",
+            "winit::",
+            "gpu_allocator::",
+        ],
+    );
+}

@@ -155,10 +155,13 @@ impl VulkanContext {
             device_ext_ptrs.push(ash::ext::memory_budget::NAME.as_ptr());
         }
 
-        let mut features12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
+            .timeline_semaphore(true)
+            .draw_indirect_count(true);
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
-            .synchronization2(true);
+            .synchronization2(true)
+            .shader_demote_to_helper_invocation(true);
         let features = vk::PhysicalDeviceFeatures::default();
 
         let device_info = vk::DeviceCreateInfo::default()

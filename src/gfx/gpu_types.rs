@@ -1,8 +1,14 @@
 //! std140-aligned GPU uniform structures mirroring `shaders/common/*.glsl`.
 
 use bytemuck::{Pod, Zeroable};
+use glam::{DMat4, DVec3, Mat4, Vec3};
 
+use crate::scene::camera::FreeCamera;
 use crate::scene::world::SceneState;
+
+pub const CSM_CASCADE_COUNT: usize = 3;
+pub const CSM_MAP_SIZE: u32 = 2048;
+pub const CSM_SPLITS_M: [f32; CSM_CASCADE_COUNT] = [45.0, 220.0, 1100.0];
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -11,9 +17,11 @@ pub struct FrameUniforms {
     pub proj: [[f32; 4]; 4],
     pub view_proj: [[f32; 4]; 4],
     pub inv_view_proj: [[f32; 4]; 4],
+    pub prev_view_proj: [[f32; 4]; 4],
     pub camera_pos_and_near: [f32; 4],
     pub sun_dir_and_intensity: [f32; 4],
     pub resolution_and_time: [f32; 4],
+    pub jitter_and_dt: [f32; 4],
 }
 
 impl FrameUniforms {
@@ -21,17 +29,54 @@ impl FrameUniforms {
         let aspect = (width.max(1) as f32) / (height.max(1) as f32);
         let view = scene.camera.view_matrix();
         let mut proj = scene.camera.projection_matrix(aspect);
-        // Vulkan clip-space has Y pointing downward.
         proj.y_axis.y = -proj.y_axis.y;
         let view_proj = proj * view;
-        let inv_view_proj = view_proj.inverse();
+        Self::from_scene_temporal(scene, width, height, view_proj, [0.0, 0.0], 1.0 / 60.0, 0)
+    }
+
+    pub fn from_scene_temporal(
+        scene: &SceneState,
+        width: u32,
+        height: u32,
+        prev_view_proj: Mat4,
+        jitter_ndc: [f32; 2],
+        dt_sec: f32,
+        frame_index: u64,
+    ) -> Self {
+        let aspect = (width.max(1) as f64) / (height.max(1) as f64);
+        let eye = DVec3::new(
+            scene.camera.position.x as f64,
+            scene.camera.position.y as f64,
+            scene.camera.position.z as f64,
+        );
+        let fwd_f = scene.camera.forward();
+        let fwd = DVec3::new(fwd_f.x as f64, fwd_f.y as f64, fwd_f.z as f64);
+        let view_d = DMat4::look_at_rh(eye, eye + fwd, DVec3::Y);
+        let mut proj_d = DMat4::perspective_infinite_reverse_rh(
+            scene.camera.fov_y_rad as f64,
+            aspect,
+            scene.camera.near_m as f64,
+        );
+        // Vulkan clip-space has Y pointing downward.
+        proj_d.y_axis.y = -proj_d.y_axis.y;
+        let mut jittered_proj_d = proj_d;
+        jittered_proj_d.z_axis.x += jitter_ndc[0] as f64;
+        jittered_proj_d.z_axis.y += jitter_ndc[1] as f64;
+
+        let view_proj_d = jittered_proj_d * view_d;
+        let inv_view_proj_d = view_proj_d.inverse();
+        let view = view_d.as_mat4();
+        let jittered_proj = jittered_proj_d.as_mat4();
+        let view_proj = view_proj_d.as_mat4();
+        let inv_view_proj = inv_view_proj_d.as_mat4();
         let sun_dir = scene.sun.direction();
 
         Self {
             view: view.to_cols_array_2d(),
-            proj: proj.to_cols_array_2d(),
+            proj: jittered_proj.to_cols_array_2d(),
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            prev_view_proj: prev_view_proj.to_cols_array_2d(),
             camera_pos_and_near: [
                 scene.camera.position.x,
                 scene.camera.position.y,
@@ -49,7 +94,32 @@ impl FrameUniforms {
                     0.0
                 },
             ],
+            jitter_and_dt: [
+                jitter_ndc[0],
+                jitter_ndc[1],
+                dt_sec.clamp(0.0, 0.25),
+                (frame_index % 1024) as f32,
+            ],
         }
+    }
+
+    pub fn unjittered_view_proj(scene: &SceneState, width: u32, height: u32) -> Mat4 {
+        let aspect = (width.max(1) as f64) / (height.max(1) as f64);
+        let eye = DVec3::new(
+            scene.camera.position.x as f64,
+            scene.camera.position.y as f64,
+            scene.camera.position.z as f64,
+        );
+        let fwd_f = scene.camera.forward();
+        let fwd = DVec3::new(fwd_f.x as f64, fwd_f.y as f64, fwd_f.z as f64);
+        let view_d = DMat4::look_at_rh(eye, eye + fwd, DVec3::Y);
+        let mut proj_d = DMat4::perspective_infinite_reverse_rh(
+            scene.camera.fov_y_rad as f64,
+            aspect,
+            scene.camera.near_m as f64,
+        );
+        proj_d.y_axis.y = -proj_d.y_axis.y;
+        (proj_d * view_d).as_mat4()
     }
 }
 
@@ -123,20 +193,123 @@ impl TerrainUniforms {
                 t.clipmap_rings as f32,
                 if scene.show_terrain { 1.0 } else { 0.0 },
             ],
-            detail_params: [420.0, 145.0, 0.30, 0.0],
+            detail_params: [385.0, 285.0, 0.24, t.water_level_m],
         }
     }
 }
 
+/// std140 uniform matching `shaders/common/shadow_constants.glsl` (208 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ShadowUniforms {
+    pub cascade_view_proj: [[[f32; 4]; 4]; CSM_CASCADE_COUNT],
+    pub cascade_splits_m: [f32; 4],
+}
+
+impl ShadowUniforms {
+    pub fn from_scene(scene: &SceneState, width: u32, height: u32) -> Self {
+        let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+        let mats = compute_csm_matrices(
+            &scene.camera,
+            aspect,
+            scene.sun.direction(),
+            CSM_SPLITS_M,
+            CSM_MAP_SIZE,
+        );
+        Self {
+            cascade_view_proj: [
+                mats[0].to_cols_array_2d(),
+                mats[1].to_cols_array_2d(),
+                mats[2].to_cols_array_2d(),
+            ],
+            cascade_splits_m: [
+                CSM_SPLITS_M[0],
+                CSM_SPLITS_M[1],
+                CSM_SPLITS_M[2],
+                CSM_MAP_SIZE as f32,
+            ],
+        }
+    }
+}
+
+/// Computes texel-snapped orthographic cascade matrices in Vulkan depth `[0, 1]`.
+pub fn compute_csm_matrices(
+    camera: &FreeCamera,
+    _aspect: f32,
+    sun_dir: Vec3,
+    splits: [f32; CSM_CASCADE_COUNT],
+    map_size: u32,
+) -> [Mat4; CSM_CASCADE_COUNT] {
+    let dir = sun_dir.normalize_or_zero();
+    let light_dir = if dir.length_squared() > 0.5 {
+        dir
+    } else {
+        Vec3::Y
+    };
+    let up = if light_dir.y.abs() > 0.98 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+
+    let mut out = [Mat4::IDENTITY; CSM_CASCADE_COUNT];
+    let cam_fwd = camera.forward();
+    let cam_pos = camera.position;
+
+    for (i, &split_far) in splits.iter().enumerate() {
+        let radius = split_far * 0.68;
+        let center_offset = split_far * 0.36;
+        let center = cam_pos + cam_fwd * center_offset;
+
+        let light_view = Mat4::look_at_rh(center + light_dir * (radius * 2.5), center, up);
+        let world_units_per_texel = (radius * 2.0) / map_size as f32;
+
+        let mut center_ls = light_view.transform_point3(center);
+        center_ls.x = (center_ls.x / world_units_per_texel).floor() * world_units_per_texel;
+        center_ls.y = (center_ls.y / world_units_per_texel).floor() * world_units_per_texel;
+
+        let snapped_world_center = light_view.inverse().transform_point3(center_ls);
+        let final_view = Mat4::look_at_rh(
+            snapped_world_center + light_dir * (radius * 2.5),
+            snapped_world_center,
+            up,
+        );
+
+        let mut proj = Mat4::orthographic_rh(-radius, radius, -radius, radius, 1.0, radius * 6.0);
+        proj.y_axis.y = -proj.y_axis.y;
+        out[i] = proj * final_view;
+    }
+    out
+}
+
+fn halton(mut index: u64, base: u64) -> f32 {
+    let mut f = 1.0_f32;
+    let mut r = 0.0_f32;
+    while index > 0 {
+        f /= base as f32;
+        r += f * (index % base) as f32;
+        index /= base;
+    }
+    r
+}
+
+/// 16-sample Halton `(2, 3)` sub-pixel jitter converted to Vulkan NDC offsets.
+pub fn halton_jitter_ndc(frame_index: u64, width: u32, height: u32) -> [f32; 2] {
+    let idx = (frame_index % 16) + 1;
+    let jx = (halton(idx, 2) - 0.5) * 2.0 / width.max(1) as f32;
+    let jy = (halton(idx, 3) - 0.5) * 2.0 / height.max(1) as f32;
+    [jx, jy]
+}
+
 #[cfg(test)]
 mod tests {
-    use glam::{Mat4, Vec4};
+    use glam::Vec4;
 
     use super::*;
 
     #[test]
     fn frame_uniforms_matches_std140_layout() {
-        assert_eq!(std::mem::size_of::<FrameUniforms>(), 304);
+        assert_eq!(std::mem::size_of::<FrameUniforms>(), 384);
         assert_eq!(std::mem::align_of::<FrameUniforms>(), 4);
         assert_eq!(std::mem::size_of::<FrameUniforms>() % 16, 0);
     }
@@ -153,6 +326,28 @@ mod tests {
         assert_eq!(std::mem::size_of::<TerrainUniforms>(), 48);
         assert_eq!(std::mem::align_of::<TerrainUniforms>(), 4);
         assert_eq!(std::mem::size_of::<TerrainUniforms>() % 16, 0);
+    }
+
+    #[test]
+    fn shadow_uniforms_matches_std140_layout() {
+        assert_eq!(std::mem::size_of::<ShadowUniforms>(), 208);
+        assert_eq!(std::mem::align_of::<ShadowUniforms>(), 4);
+        assert_eq!(std::mem::size_of::<ShadowUniforms>() % 16, 0);
+    }
+
+    #[test]
+    fn csm_matrices_and_halton_jitter_are_finite_and_bounded() {
+        let scene = SceneState::new(7);
+        let shadow = ShadowUniforms::from_scene(&scene, 1920, 1080);
+        for mat in shadow.cascade_view_proj {
+            for col in mat {
+                for v in col {
+                    assert!(v.is_finite());
+                }
+            }
+        }
+        let j = halton_jitter_ndc(3, 1920, 1080);
+        assert!(j[0].abs() < 0.01 && j[1].abs() < 0.01);
     }
 
     #[test]

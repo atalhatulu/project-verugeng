@@ -14,7 +14,7 @@ use crate::gfx::vulkan::sync::{FRAMES_IN_FLIGHT, cmd_image_barrier};
 const HUD_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/hud/hud.vert.spv"));
 const HUD_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/hud/hud.frag.spv"));
 
-const MAX_HUD_VERTS: usize = 6 * 512;
+const MAX_HUD_VERTS: usize = 6 * 640;
 const ATLAS_COLS: u32 = 16;
 const ATLAS_ROWS: u32 = 5;
 const CELL_W: u32 = 6;
@@ -36,6 +36,25 @@ struct HudPush {
     viewport_size: [f32; 2],
 }
 
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GpuPassTimings {
+    pub sky_ms: f32,
+    pub shadow_ms: f32,
+    pub terrain_ms: f32,
+    pub clouds_ms: f32,
+    pub water_ms: f32,
+    pub foliage_ms: f32,
+    pub post_ms: f32,
+    pub total_gpu_ms: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct HudLabel<'a> {
+    pub x: f32,
+    pub y: f32,
+    pub text: &'a str,
+}
+
 #[derive(Clone, Copy)]
 pub struct HudMetrics<'a> {
     pub fps: f32,
@@ -45,9 +64,13 @@ pub struct HudMetrics<'a> {
     pub pos: [f32; 3],
     pub sun_el_deg: f32,
     pub sun_az_deg: f32,
+    pub time_hours: f64,
+    pub time_speed: f64,
     pub vram_used_mib: f64,
     pub vram_budget_mib: u64,
     pub shader_status: &'a str,
+    pub gpu_timings: GpuPassTimings,
+    pub labels: &'a [HudLabel<'a>],
 }
 
 pub struct HudSystem {
@@ -230,12 +253,19 @@ impl HudSystem {
         } else {
             metrics.mode_label
         };
+        let total_minutes = (metrics.time_hours.rem_euclid(24.0) * 60.0).floor() as u32;
+        let hh = (total_minutes / 60) % 24;
+        let mm = total_minutes % 60;
         let lines = [
             format!("FPS  {:.0}  ({:.2} MS)", metrics.fps, metrics.frame_ms),
             format!("MODE {}  [2X SPACE FLY]", state_tag),
             format!(
                 "POS  {:.1}  {:.1}  {:.1}",
                 metrics.pos[0], metrics.pos[1], metrics.pos[2]
+            ),
+            format!(
+                "TIME {:02}:{:02} ({:.0}X) [T SPD]",
+                hh, mm, metrics.time_speed
             ),
             format!(
                 "SUN  EL {:.1}  AZ {:.0}",
@@ -246,6 +276,20 @@ impl HudSystem {
                 metrics.vram_used_mib, metrics.vram_budget_mib
             ),
             format!("SHDR {}  [F3 HUD  F5 RLD]", metrics.shader_status),
+            format!(
+                "GPU  TER {:.2} CLD {:.2} WTR {:.2} TRE {:.2}",
+                metrics.gpu_timings.terrain_ms,
+                metrics.gpu_timings.clouds_ms,
+                metrics.gpu_timings.water_ms,
+                metrics.gpu_timings.foliage_ms,
+            ),
+            format!(
+                "     SKY {:.2} SHD {:.2} PST {:.2} TOT {:.2}",
+                metrics.gpu_timings.sky_ms,
+                metrics.gpu_timings.shadow_ms,
+                metrics.gpu_timings.post_ms,
+                metrics.gpu_timings.total_gpu_ms,
+            ),
         ];
 
         let scale = 2.0_f32;
@@ -301,6 +345,53 @@ impl HudSystem {
                     [u0, v0],
                     [u1, v1],
                     text_color,
+                );
+            }
+        }
+
+        for label in metrics.labels {
+            let lscale = 2.5_f32;
+            let ladv = 6.0 * lscale;
+            let lpad_x = 8.0_f32;
+            let lpad_y = 6.0_f32;
+            let lw = label.text.len() as f32 * ladv - lscale;
+            let lh = 7.0 * lscale;
+            let bx = label.x - lw * 0.5 - lpad_x;
+            let by = label.y - lh * 0.5 - lpad_y;
+            push_quad(
+                &mut verts,
+                bx,
+                by,
+                lw + lpad_x * 2.0,
+                lh + lpad_y * 2.0,
+                white_uv,
+                white_uv,
+                [0.04, 0.06, 0.10, 0.58],
+            );
+            let ly = by + lpad_y;
+            for (col, ch) in label.text.chars().enumerate() {
+                let c = ch.to_ascii_uppercase();
+                let code = c as u32;
+                if !(32..=95).contains(&code) {
+                    continue;
+                }
+                let idx = code - 32;
+                let gx = idx % ATLAS_COLS;
+                let gy = idx / ATLAS_COLS;
+                let u0 = (gx * CELL_W) as f32 / ATLAS_W as f32;
+                let v0 = (gy * CELL_H) as f32 / ATLAS_H as f32;
+                let u1 = (gx * CELL_W + 5) as f32 / ATLAS_W as f32;
+                let v1 = (gy * CELL_H + 7) as f32 / ATLAS_H as f32;
+                let lx = bx + lpad_x + col as f32 * ladv;
+                push_quad(
+                    &mut verts,
+                    lx,
+                    ly,
+                    5.0 * lscale,
+                    7.0 * lscale,
+                    [u0, v0],
+                    [u1, v1],
+                    [1.0, 1.0, 1.0, 1.0],
                 );
             }
         }

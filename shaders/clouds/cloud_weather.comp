@@ -1,0 +1,45 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba8, set = 0, binding = 0) writeonly uniform image2D o_weather;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.5);
+    return fract(p.x * p.y);
+}
+
+float tileable_noise(vec2 x, float period) {
+    vec2 i = floor(x);
+    vec2 f = fract(x);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(mod(i + vec2(0.0, 0.0), period));
+    float b = hash21(mod(i + vec2(1.0, 0.0), period));
+    float c = hash21(mod(i + vec2(0.0, 1.0), period));
+    float d = hash21(mod(i + vec2(1.0, 1.0), period));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float fbm_tile(vec2 uv) {
+    return tileable_noise(uv * 3.0, 3.0) * 0.50
+         + tileable_noise(uv * 6.0, 6.0) * 0.28
+         + tileable_noise(uv * 12.0, 12.0) * 0.14
+         + tileable_noise(uv * 24.0, 24.0) * 0.08;
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(o_weather);
+    if (coord.x >= size.x || coord.y >= size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+    float base = fbm_tile(uv);
+    float cov = smoothstep(0.42, 0.78, base);
+    float height_type = clamp(fbm_tile(uv + vec2(0.37, 0.61)) * 1.25, 0.25, 1.0);
+    float density = smoothstep(0.35, 0.85, base);
+
+    imageStore(o_weather, coord, vec4(cov, height_type, density, 1.0));
+}

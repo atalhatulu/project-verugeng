@@ -1,0 +1,54 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, set = 0, binding = 0) readonly uniform image2D u_prev_swe;
+layout(rgba16f, set = 0, binding = 1) writeonly uniform image2D o_next_swe;
+layout(set = 0, binding = 2) uniform sampler2D u_wind_field;
+
+layout(push_constant) uniform SimPush {
+    float time_sec;
+    float dt_sec;
+    float gust_boost;
+    float _pad;
+} pc;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(o_next_swe);
+    if (coord.x >= size.x || coord.y >= size.y) {
+        return;
+    }
+
+    vec4 c = imageLoad(u_prev_swe, coord);
+    vec4 l = imageLoad(u_prev_swe, clamp(coord + ivec2(-1, 0), ivec2(0), size - 1));
+    vec4 r = imageLoad(u_prev_swe, clamp(coord + ivec2(1, 0), ivec2(0), size - 1));
+    vec4 d = imageLoad(u_prev_swe, clamp(coord + ivec2(0, -1), ivec2(0), size - 1));
+    vec4 u = imageLoad(u_prev_swe, clamp(coord + ivec2(0, 1), ivec2(0), size - 1));
+
+    // Guard against NaN/Inf on initial or extreme steps.
+    if (isnan(c.x) || isinf(c.x)) {
+        imageStore(o_next_swe, coord, vec4(0.0));
+        return;
+    }
+
+    float dt = clamp(pc.dt_sec, 0.001, 0.033);
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+    vec4 wind = texture(u_wind_field, uv);
+
+    // Damped shallow-water wave height & velocity exchange (CFL-clamped).
+    float avg_h = 0.25 * (l.x + r.x + d.x + u.x);
+    float wind_force = sin(dot(uv * 24.0, normalize(wind.xy + vec2(1e-4))) - pc.time_sec * 3.2)
+        * wind.w * 0.015;
+
+    float h_next = mix(c.x, avg_h, clamp(dt * 8.0, 0.0, 0.35)) + wind_force;
+    float vx = (c.y - (r.x - l.x) * 4.0 * dt) * 0.985;
+    float vz = (c.z - (u.x - d.x) * 4.0 * dt) * 0.985;
+
+    h_next = clamp(h_next * 0.996, -1.2, 1.2);
+    vx = clamp(vx, -6.0, 6.0);
+    vz = clamp(vz, -6.0, 6.0);
+    float foam = clamp(c.w * 0.96 + abs(h_next) * 0.04 * wind.w, 0.0, 1.0);
+
+    imageStore(o_next_swe, coord, vec4(h_next, vx, vz, foam));
+}

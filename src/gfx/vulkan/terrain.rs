@@ -12,9 +12,10 @@ use crate::gfx::vulkan::pipeline::{create_compute_pipeline, create_shader_module
 use crate::gfx::vulkan::sync::{FRAMES_IN_FLIGHT, cmd_image_barrier};
 use crate::scene::terrain::TerrainHeightField;
 
-pub const HEIGHTMAP_RES: u32 = 1024;
+pub const HEIGHTMAP_RES: u32 = 2048;
+const NOISE_LUT_RES: u32 = 512;
 const RING_GRID_HALF: i32 = 64; // 128 x 128 cells per ring.
-const INNER_HOLE_HALF: i32 = 32; // Hollow interior matches next finer ring.
+const INNER_HOLE_HALF: i32 = 30; // 2-cell overlap prevents ring snap cracks.
 
 const HEIGHTMAP_COMP_SPV: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
@@ -50,13 +51,19 @@ pub struct TerrainSystem {
     heightmap_a: GpuImage,
     heightmap_b: GpuImage,
     normal_wear: GpuImage,
+    noise_lut: GpuImage,
     sampler: vk::Sampler,
+    repeat_sampler: vk::Sampler,
 
-    vertex_buffer: GpuBuffer,
-    solid_index_buffer: GpuBuffer,
-    solid_index_count: u32,
-    ring_index_buffer: GpuBuffer,
-    ring_index_count: u32,
+    pub ring_count: u32,
+    pub base_cell_size_m: f32,
+    world_size_m: f32,
+    pub vertex_buffer: GpuBuffer,
+    pub solid_index_buffer: GpuBuffer,
+    pub solid_index_count: u32,
+    pub ring_index_buffer: GpuBuffer,
+    pub ring_index_count: u32,
+    depth_prepass_pipeline: vk::Pipeline,
 
     pool: vk::DescriptorPool,
     heightmap_set_layout: vk::DescriptorSetLayout,
@@ -82,9 +89,6 @@ pub struct TerrainSystem {
     depth_format: vk::Format,
 
     final_height_is_b: bool,
-    ring_count: u32,
-    base_cell_size_m: f32,
-    world_size_m: f32,
 }
 
 impl TerrainSystem {
@@ -146,6 +150,20 @@ impl TerrainSystem {
             vk::ImageAspectFlags::COLOR,
             VramCategory::Terrain,
         )?;
+        let noise_lut = GpuImage::new(
+            device,
+            allocator,
+            budget,
+            "terrain_noise_lut",
+            vk::Extent2D {
+                width: NOISE_LUT_RES,
+                height: NOISE_LUT_RES,
+            },
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            vk::ImageAspectFlags::COLOR,
+            VramCategory::Terrain,
+        )?;
 
         let sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
@@ -155,6 +173,17 @@ impl TerrainSystem {
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
         let sampler = unsafe { device.create_sampler(&sampler_info, None) }
             .map_err(|e| EngineError::Vulkan(format!("create terrain sampler failed: {e}")))?;
+
+        let repeat_sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::REPEAT)
+            .address_mode_v(vk::SamplerAddressMode::REPEAT)
+            .address_mode_w(vk::SamplerAddressMode::REPEAT);
+        let repeat_sampler =
+            unsafe { device.create_sampler(&repeat_sampler_info, None) }.map_err(|e| {
+                EngineError::Vulkan(format!("create terrain repeat sampler failed: {e}"))
+            })?;
 
         let (verts, solid_idx, ring_idx) = build_clipmap_mesh(RING_GRID_HALF, INNER_HOLE_HALF);
         let vertex_buffer = GpuBuffer::new_host_visible(
@@ -195,7 +224,7 @@ impl TerrainSystem {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: 16,
+                descriptor_count: 20,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
@@ -203,7 +232,7 @@ impl TerrainSystem {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 16,
+                descriptor_count: 32,
             },
         ];
         let pool = unsafe {
@@ -321,6 +350,36 @@ impl TerrainSystem {
                     vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                     vk::ShaderStageFlags::FRAGMENT,
                 ),
+                binding(
+                    7,
+                    vk::DescriptorType::UNIFORM_BUFFER,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ),
+                binding(
+                    8,
+                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ),
+                binding(
+                    9,
+                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ),
+                binding(
+                    10,
+                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ),
+                binding(
+                    11,
+                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ),
+                binding(
+                    12,
+                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ),
             ],
         )?;
         let push_ranges = [vk::PushConstantRange {
@@ -335,6 +394,12 @@ impl TerrainSystem {
             CLIPMAP_VERT_SPV,
             CLIPMAP_FRAG_SPV,
             hdr_format,
+            depth_format,
+        )?;
+        let depth_prepass_pipeline = create_depth_prepass_pipeline(
+            device,
+            draw_pipeline_layout,
+            CLIPMAP_VERT_SPV,
             depth_format,
         )?;
 
@@ -353,7 +418,9 @@ impl TerrainSystem {
             heightmap_a,
             heightmap_b,
             normal_wear,
+            noise_lut,
             sampler,
+            repeat_sampler,
             vertex_buffer,
             solid_index_buffer,
             solid_index_count: solid_idx.len() as u32,
@@ -375,6 +442,7 @@ impl TerrainSystem {
             draw_set_layout,
             draw_pipeline_layout,
             draw_pipeline,
+            depth_prepass_pipeline,
             draw_sets,
             hdr_format,
             depth_format,
@@ -496,6 +564,10 @@ impl TerrainSystem {
             .sampler(sky_sampler)
             .image_view(sky_view_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let noise_lut_sample = [vk::DescriptorImageInfo::default()
+            .sampler(self.repeat_sampler)
+            .image_view(self.noise_lut.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
 
         for i in 0..FRAMES_IN_FLIGHT {
             let f_buf = [vk::DescriptorBufferInfo::default()
@@ -547,6 +619,11 @@ impl TerrainSystem {
                     .dst_binding(6)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(&sky_sample),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.draw_sets[i])
+                    .dst_binding(12)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&noise_lut_sample),
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }
@@ -573,6 +650,17 @@ impl TerrainSystem {
             vk::BufferUsageFlags::TRANSFER_DST,
             VramCategory::Misc,
         )?;
+        let noise_bytes = build_terrain_noise_lut();
+        let mut noise_staging = GpuBuffer::new_host_visible(
+            device,
+            allocator,
+            budget,
+            "terrain_noise_lut_staging",
+            noise_bytes.len() as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            VramCategory::Misc,
+        )?;
+        noise_staging.write_slice(&noise_bytes)?;
 
         let alloc_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(command_pool)
@@ -627,6 +715,52 @@ impl TerrainSystem {
             vk::AccessFlags2::NONE,
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_STORAGE_WRITE,
+        );
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.noise_lut.image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::PipelineStageFlags2::TOP_OF_PIPE,
+            vk::AccessFlags2::NONE,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+        );
+        let noise_region = [vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: NOISE_LUT_RES,
+                height: NOISE_LUT_RES,
+                depth: 1,
+            })];
+        unsafe {
+            device.cmd_copy_buffer_to_image(
+                cmd,
+                noise_staging.buffer,
+                self.noise_lut.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &noise_region,
+            );
+        }
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.noise_lut.image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
         );
 
         unsafe {
@@ -803,6 +937,7 @@ impl TerrainSystem {
 
         let samples: Vec<f32> =
             readback.read_slice_f32((HEIGHTMAP_RES * HEIGHTMAP_RES) as usize)?;
+        noise_staging.destroy(device, allocator, budget);
         readback.destroy(device, allocator, budget);
 
         Ok(TerrainHeightField::from_samples(
@@ -810,6 +945,232 @@ impl TerrainSystem {
             self.world_size_m,
             samples,
         ))
+    }
+
+    pub fn heightmap_view(&self) -> vk::ImageView {
+        self.heightmap_a.view
+    }
+
+    pub fn normal_wear_view(&self) -> vk::ImageView {
+        self.normal_wear.view
+    }
+
+    pub fn sampler(&self) -> vk::Sampler {
+        self.sampler
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_phase2a_resources(
+        &self,
+        device: &ash::Device,
+        shadow_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
+        csm_view: vk::ImageView,
+        csm_sampler: vk::Sampler,
+        ao_view: vk::ImageView,
+        froxel_view: vk::ImageView,
+        post_sampler: vk::Sampler,
+    ) {
+        let csm_info = [vk::DescriptorImageInfo::default()
+            .sampler(csm_sampler)
+            .image_view(csm_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let ao_info = [vk::DescriptorImageInfo::default()
+            .sampler(post_sampler)
+            .image_view(ao_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let frox_info = [vk::DescriptorImageInfo::default()
+            .sampler(post_sampler)
+            .image_view(froxel_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        for i in 0..FRAMES_IN_FLIGHT {
+            let s_buf = [vk::DescriptorBufferInfo::default()
+                .buffer(shadow_ubos[i].buffer)
+                .offset(0)
+                .range(vk::WHOLE_SIZE)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.draw_sets[i])
+                    .dst_binding(7)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(&s_buf),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.draw_sets[i])
+                    .dst_binding(8)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&csm_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.draw_sets[i])
+                    .dst_binding(9)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&ao_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.draw_sets[i])
+                    .dst_binding(10)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&frox_info),
+            ];
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+        }
+    }
+
+    pub fn attach_cloud_weather(
+        &self,
+        device: &ash::Device,
+        weather_view: vk::ImageView,
+        weather_sampler: vk::Sampler,
+    ) {
+        let info = [vk::DescriptorImageInfo::default()
+            .sampler(weather_sampler)
+            .image_view(weather_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        for &set in &self.draw_sets {
+            let writes = [vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(11)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&info)];
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+        }
+    }
+
+    pub fn update_ao_view(
+        &self,
+        device: &ash::Device,
+        ao_view: vk::ImageView,
+        post_sampler: vk::Sampler,
+    ) {
+        let ao_info = [vk::DescriptorImageInfo::default()
+            .sampler(post_sampler)
+            .image_view(ao_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        for &set in &self.draw_sets {
+            let writes = [vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(9)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&ao_info)];
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_depth_prepass(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        frame_idx: usize,
+        depth_image: &GpuImage,
+        camera_xz: [f32; 2],
+        draw_enabled: bool,
+    ) {
+        let depth_att = vk::RenderingAttachmentInfo::default()
+            .image_view(depth_image.view)
+            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: 0.0,
+                    stencil: 0,
+                },
+            });
+        let rendering = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: depth_image.extent,
+            })
+            .layer_count(1)
+            .depth_attachment(&depth_att);
+        let viewport = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: depth_image.extent.width as f32,
+            height: depth_image.extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let scissor = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: depth_image.extent,
+        }];
+
+        unsafe {
+            device.cmd_begin_rendering(cmd, &rendering);
+            device.cmd_set_viewport(cmd, 0, &viewport);
+            device.cmd_set_scissor(cmd, 0, &scissor);
+            if draw_enabled {
+                device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.depth_prepass_pipeline,
+                );
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.draw_pipeline_layout,
+                    0,
+                    &[self.draw_sets[frame_idx]],
+                    &[],
+                );
+                self.draw_clipmap_rings(device, cmd, camera_xz);
+            }
+            device.cmd_end_rendering(cmd);
+        }
+    }
+
+    fn draw_clipmap_rings(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        camera_xz: [f32; 2],
+    ) {
+        unsafe {
+            device.cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffer.buffer], &[0]);
+            for ring in 0..self.ring_count {
+                let cell_size = self.base_cell_size_m * (1u32 << ring) as f32;
+                let snap = cell_size * 2.0;
+                let origin_x = (camera_xz[0] / snap).floor() * snap;
+                let origin_z = (camera_xz[1] / snap).floor() * snap;
+                let half_ext = RING_GRID_HALF as f32 * cell_size;
+                let morph_start = if ring + 1 == self.ring_count {
+                    half_ext * 2.0
+                } else {
+                    half_ext * 0.80
+                };
+                let push = TerrainPush {
+                    ring_origin_xz: [origin_x, origin_z],
+                    cell_size,
+                    ring_index: ring,
+                    ring_half_extent: half_ext,
+                    morph_start,
+                    _pad: [0.0; 2],
+                };
+                device.cmd_push_constants(
+                    cmd,
+                    self.draw_pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX,
+                    0,
+                    bytemuck::bytes_of(&push),
+                );
+                if ring == 0 {
+                    device.cmd_bind_index_buffer(
+                        cmd,
+                        self.solid_index_buffer.buffer,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    device.cmd_draw_indexed(cmd, self.solid_index_count, 1, 0, 0, 0);
+                } else {
+                    device.cmd_bind_index_buffer(
+                        cmd,
+                        self.ring_index_buffer.buffer,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    device.cmd_draw_indexed(cmd, self.ring_index_count, 1, 0, 0, 0);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -835,15 +1196,9 @@ impl TerrainSystem {
             })];
         let depth_att = vk::RenderingAttachmentInfo::default()
             .image_view(depth_image.view)
-            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .clear_value(vk::ClearValue {
-                depth_stencil: vk::ClearDepthStencilValue {
-                    depth: 0.0,
-                    stencil: 0,
-                },
-            });
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE);
         let rendering = vk::RenderingInfo::default()
             .render_area(vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
@@ -889,12 +1244,17 @@ impl TerrainSystem {
                     let origin_x = (camera_xz[0] / snap).floor() * snap;
                     let origin_z = (camera_xz[1] / snap).floor() * snap;
                     let half_ext = RING_GRID_HALF as f32 * cell_size;
+                    let morph_start = if ring + 1 == self.ring_count {
+                        half_ext * 2.0
+                    } else {
+                        half_ext * 0.80
+                    };
                     let push = TerrainPush {
                         ring_origin_xz: [origin_x, origin_z],
                         cell_size,
                         ring_index: ring,
                         ring_half_extent: half_ext,
-                        morph_start: half_ext * 0.80,
+                        morph_start,
                         _pad: [0.0; 2],
                     };
                     device.cmd_push_constants(
@@ -955,6 +1315,7 @@ impl TerrainSystem {
         budget: &mut VramBudgetTracker,
     ) {
         unsafe {
+            device.destroy_pipeline(self.depth_prepass_pipeline, None);
             device.destroy_pipeline(self.draw_pipeline, None);
             device.destroy_pipeline_layout(self.draw_pipeline_layout, None);
             device.destroy_descriptor_set_layout(self.draw_set_layout, None);
@@ -972,15 +1333,96 @@ impl TerrainSystem {
             device.destroy_descriptor_set_layout(self.heightmap_set_layout, None);
 
             device.destroy_descriptor_pool(self.pool, None);
+            device.destroy_sampler(self.repeat_sampler, None);
             device.destroy_sampler(self.sampler, None);
         }
         self.ring_index_buffer.destroy(device, allocator, budget);
         self.solid_index_buffer.destroy(device, allocator, budget);
         self.vertex_buffer.destroy(device, allocator, budget);
+        self.noise_lut.destroy(device, allocator, budget);
         self.normal_wear.destroy(device, allocator, budget);
         self.heightmap_b.destroy(device, allocator, budget);
         self.heightmap_a.destroy(device, allocator, budget);
     }
+}
+
+fn tile_hash21(ix: i32, iy: i32, period: i32, seed: u32) -> f32 {
+    let px = ix.rem_euclid(period) as u32;
+    let py = iy.rem_euclid(period) as u32;
+    let mut h = px.wrapping_mul(374_761_393)
+        ^ py.wrapping_mul(668_265_263)
+        ^ seed.wrapping_mul(2_246_822_519);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^= h >> 16;
+    (h & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+fn tile_noise2d(u: f32, v: f32, period: i32, seed: u32) -> f32 {
+    let x = u * period as f32;
+    let y = v * period as f32;
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f32;
+    let fy = y - iy as f32;
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let n00 = tile_hash21(ix, iy, period, seed);
+    let n10 = tile_hash21(ix + 1, iy, period, seed);
+    let n01 = tile_hash21(ix, iy + 1, period, seed);
+    let n11 = tile_hash21(ix + 1, iy + 1, period, seed);
+    let nx0 = n00 + (n10 - n00) * sx;
+    let nx1 = n01 + (n11 - n01) * sx;
+    nx0 + (nx1 - nx0) * sy
+}
+
+fn build_terrain_noise_lut() -> Vec<u8> {
+    let res = NOISE_LUT_RES as usize;
+    let mut data = Vec::with_capacity(res * res * 4);
+    for y in 0..res {
+        let v = y as f32 / res as f32;
+        for x in 0..res {
+            let u = x as f32 / res as f32;
+
+            // R: 3-octave tileable fbm3 (base freq 8).
+            let mut r = 0.0_f32;
+            let mut amp = 0.5_f32;
+            let mut freq = 8;
+            for oct in 0..3 {
+                r += amp * tile_noise2d(u, v, freq, 17 + oct * 31);
+                freq *= 2;
+                amp *= 0.5;
+            }
+            r = (r / 0.875).clamp(0.0, 1.0);
+
+            // G: 3-octave tileable ridged_fbm3 (base freq 8).
+            let mut g = 0.0_f32;
+            let mut r_amp = 0.55_f32;
+            let mut r_freq = 8;
+            let mut r_norm = 0.0_f32;
+            for oct in 0..3 {
+                let n = 1.0 - (tile_noise2d(u, v, r_freq, 101 + oct * 47) * 2.0 - 1.0).abs();
+                g += n * n * r_amp;
+                r_norm += r_amp;
+                r_freq *= 2;
+                r_amp *= 0.48;
+            }
+            g = (g / r_norm).clamp(0.0, 1.0);
+
+            // B: tileable high-freq mineral grain (freq 32 + 64).
+            let b = (tile_noise2d(u, v, 32, 211) * 0.6 + tile_noise2d(u, v, 64, 307) * 0.4)
+                .clamp(0.0, 1.0);
+
+            // A: 2-octave smooth macro fbm (base freq 4).
+            let a = (tile_noise2d(u, v, 4, 409) * 0.667 + tile_noise2d(u, v, 8, 521) * 0.333)
+                .clamp(0.0, 1.0);
+
+            data.push((r * 255.0) as u8);
+            data.push((g * 255.0) as u8);
+            data.push((b * 255.0) as u8);
+            data.push((a * 255.0) as u8);
+        }
+    }
+    data
 }
 
 fn build_clipmap_mesh(half: i32, hole_half: i32) -> (Vec<[f32; 2]>, Vec<u32>, Vec<u32>) {
@@ -1001,7 +1443,11 @@ fn build_clipmap_mesh(half: i32, hole_half: i32) -> (Vec<[f32; 2]>, Vec<u32>, Ve
             let i10 = i00 + 1;
             let i01 = i00 + side as u32;
             let i11 = i01 + 1;
-            let tris = [i00, i01, i10, i10, i01, i11];
+            let tris = if (x + z) & 1 == 0 {
+                [i00, i01, i10, i10, i01, i11]
+            } else {
+                [i00, i01, i11, i00, i11, i10]
+            };
             solid.extend_from_slice(&tris);
 
             let inside_hole = x >= -hole_half && x < hole_half && z >= -hole_half && z < hole_half;
@@ -1063,8 +1509,8 @@ fn create_clipmap_pipeline(
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
-        .depth_write_enable(true)
-        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
+        .depth_write_enable(false)
+        .depth_compare_op(vk::CompareOp::EQUAL);
     let blend_att = [vk::PipelineColorBlendAttachmentState::default()
         .blend_enable(false)
         .color_write_mask(vk::ColorComponentFlags::RGBA)];
@@ -1100,6 +1546,76 @@ fn create_clipmap_pipeline(
     result
         .map(|p| p[0])
         .map_err(|(_, e)| EngineError::Vulkan(format!("create clipmap pipeline failed: {e}")))
+}
+
+fn create_depth_prepass_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    vert_spv: &[u8],
+    depth_format: vk::Format,
+) -> Result<vk::Pipeline, EngineError> {
+    let vert_module = create_shader_module(device, vert_spv)?;
+    let stages = [vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::VERTEX)
+        .module(vert_module)
+        .name(c"main")];
+    let binding_desc = [vk::VertexInputBindingDescription {
+        binding: 0,
+        stride: std::mem::size_of::<[f32; 2]>() as u32,
+        input_rate: vk::VertexInputRate::VERTEX,
+    }];
+    let attr_desc = [vk::VertexInputAttributeDescription {
+        location: 0,
+        binding: 0,
+        format: vk::Format::R32G32_SFLOAT,
+        offset: 0,
+    }];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&binding_desc)
+        .vertex_attribute_descriptions(&attr_desc);
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::BACK)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
+    let color_blend = vk::PipelineColorBlendStateCreateInfo::default();
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+    let mut rendering_info =
+        vk::PipelineRenderingCreateInfo::default().depth_attachment_format(depth_format);
+
+    let info = [vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&rasterizer)
+        .multisample_state(&multisampling)
+        .depth_stencil_state(&depth_stencil)
+        .color_blend_state(&color_blend)
+        .dynamic_state(&dynamic_state)
+        .layout(layout)
+        .push_next(&mut rendering_info)];
+
+    let result =
+        unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) };
+    unsafe { device.destroy_shader_module(vert_module, None) };
+    result
+        .map(|p| p[0])
+        .map_err(|(_, e)| EngineError::Vulkan(format!("create depth prepass pipeline failed: {e}")))
 }
 
 fn binding(

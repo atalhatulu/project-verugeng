@@ -61,13 +61,13 @@ pub struct FreeCamera {
 impl Default for FreeCamera {
     fn default() -> Self {
         Self {
-            position: Vec3::new(0.0, 120.0, 260.0),
+            position: Vec3::new(0.0, 260.0, 420.0),
             yaw_rad: 0.0,
-            pitch_rad: -10.0_f32.to_radians(),
+            pitch_rad: 6.0_f32.to_radians(),
             fov_y_rad: 60.0_f32.to_radians(),
             near_m: 0.25,
             move_speed_mps: FLY_SPEED_MPS,
-            mode: MovementMode::Walking,
+            mode: MovementMode::Flying,
             vertical_velocity: 0.0,
             is_grounded: false,
             is_crouching: false,
@@ -236,7 +236,10 @@ mod tests {
 
     #[test]
     fn crouch_lowers_eye_height_and_slows_movement() {
-        let mut walk_cam = FreeCamera::default();
+        let mut walk_cam = FreeCamera {
+            mode: MovementMode::Walking,
+            ..Default::default()
+        };
         walk_cam.snap_to_ground(10.0);
         let mut crouch_cam = walk_cam.clone();
 
@@ -258,7 +261,10 @@ mod tests {
 
     #[test]
     fn sprint_is_faster_than_walk() {
-        let mut walk_cam = FreeCamera::default();
+        let mut walk_cam = FreeCamera {
+            mode: MovementMode::Walking,
+            ..Default::default()
+        };
         walk_cam.snap_to_ground(0.0);
         let mut sprint_cam = walk_cam.clone();
 
@@ -285,7 +291,10 @@ mod tests {
 
     #[test]
     fn jump_leaves_ground_and_gravity_returns() {
-        let mut cam = FreeCamera::default();
+        let mut cam = FreeCamera {
+            mode: MovementMode::Walking,
+            ..Default::default()
+        };
         cam.snap_to_ground(5.0);
         cam.step_movement(
             MovementInput {
@@ -307,7 +316,10 @@ mod tests {
 
     #[test]
     fn flight_mode_space_rises_ctrl_descends_shift_boosts() {
-        let mut cam = FreeCamera::default();
+        let mut cam = FreeCamera {
+            mode: MovementMode::Walking,
+            ..Default::default()
+        };
         cam.toggle_flight_mode();
         assert_eq!(cam.mode, MovementMode::Flying);
 

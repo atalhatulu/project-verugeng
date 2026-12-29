@@ -3,5 +3,6 @@
 pub mod budget;
 pub mod frame;
 pub mod gpu_types;
+pub mod png_writer;
 pub mod shader_manifest;
 pub mod vulkan;

@@ -154,7 +154,11 @@ impl SkySystem {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: (FRAMES_IN_FLIGHT * 8) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * 10) as u32,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: (FRAMES_IN_FLIGHT * 2) as u32,
             },
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
@@ -234,6 +238,8 @@ impl SkySystem {
                 ubo_binding(0, vk::ShaderStageFlags::FRAGMENT),
                 ubo_binding(1, vk::ShaderStageFlags::FRAGMENT),
                 sampler_binding(2, vk::ShaderStageFlags::FRAGMENT),
+                sampler_binding(3, vk::ShaderStageFlags::FRAGMENT),
+                ssbo_binding(4, vk::ShaderStageFlags::FRAGMENT),
             ],
         )?;
         let tonemap_pipeline_layout =
@@ -349,6 +355,42 @@ impl SkySystem {
         let old_sky_hdr = std::mem::replace(&mut self.sky_hdr_pipeline, new_sky_hdr);
         let old_tonemap = std::mem::replace(&mut self.tonemap_pipeline, new_tonemap);
         Ok([old_sky_view, old_sky_hdr, old_tonemap])
+    }
+
+    pub fn attach_post_outputs(
+        &self,
+        device: &ash::Device,
+        taa_view_0: vk::ImageView,
+        taa_view_1: vk::ImageView,
+        bloom_view: vk::ImageView,
+        exposure_buf: vk::Buffer,
+        post_sampler: vk::Sampler,
+    ) {
+        let bloom_info = [vk::DescriptorImageInfo::default()
+            .sampler(post_sampler)
+            .image_view(bloom_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let exp_info = [vk::DescriptorBufferInfo::default()
+            .buffer(exposure_buf)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let taa_views = [taa_view_0, taa_view_1];
+        for (i, &view) in taa_views.iter().enumerate() {
+            let hdr_info = [vk::DescriptorImageInfo::default()
+                .sampler(post_sampler)
+                .image_view(view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let writes = [
+                write_sampler(self.tonemap_sets[i], 2, &hdr_info),
+                write_sampler(self.tonemap_sets[i], 3, &bloom_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.tonemap_sets[i])
+                    .dst_binding(4)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&exp_info),
+            ];
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+        }
     }
 
     pub fn update_hdr_target(
@@ -589,7 +631,7 @@ impl SkySystem {
             .store_op(vk::AttachmentStoreOp::STORE)];
         let depth_att = vk::RenderingAttachmentInfo::default()
             .image_view(depth_image.view)
-            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::LOAD)
             .store_op(vk::AttachmentStoreOp::DONT_CARE);
         let rendering = vk::RenderingInfo::default()
@@ -734,6 +776,17 @@ fn storage_img_binding(
     vk::DescriptorSetLayoutBinding::default()
         .binding(binding)
         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+        .descriptor_count(1)
+        .stage_flags(stage_flags)
+}
+
+fn ssbo_binding(
+    binding: u32,
+    stage_flags: vk::ShaderStageFlags,
+) -> vk::DescriptorSetLayoutBinding<'static> {
+    vk::DescriptorSetLayoutBinding::default()
+        .binding(binding)
+        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
         .descriptor_count(1)
         .stage_flags(stage_flags)
 }

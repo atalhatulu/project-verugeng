@@ -8,6 +8,7 @@ pub struct TerrainConfig {
     pub ring_grid_size: u32,
     pub base_cell_size_m: f32,
     pub max_elevation_m: f32,
+    pub water_level_m: f32,
     pub static_erosion_iterations: u32,
     pub seed: u64,
 }
@@ -19,6 +20,7 @@ impl Default for TerrainConfig {
             ring_grid_size: 128,
             base_cell_size_m: 1.0,
             max_elevation_m: 1200.0,
+            water_level_m: 195.0,
             static_erosion_iterations: 64,
             seed: 2026_1229,
         }

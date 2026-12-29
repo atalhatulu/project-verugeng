@@ -1,0 +1,38 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, set = 0, binding = 0) readonly uniform image3D u_raw_vol;
+layout(rgba16f, set = 0, binding = 1) writeonly uniform image3D o_integrated_vol;
+
+const float FROXEL_NEAR = 1.0;
+const float FROXEL_FAR = 1200.0;
+
+void main() {
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    ivec3 size = imageSize(u_raw_vol);
+    if (xy.x >= size.x || xy.y >= size.y) {
+        return;
+    }
+
+    vec3 accum_scatter = vec3(0.0);
+    float accum_trans = 1.0;
+    float prev_dist = FROXEL_NEAR;
+
+    for (int z = 0; z < size.z; z++) {
+        float slice_t = (float(z) + 1.0) / float(size.z);
+        float next_dist = FROXEL_NEAR * pow(FROXEL_FAR / FROXEL_NEAR, slice_t);
+        float step_len = max(next_dist - prev_dist, 0.01);
+        prev_dist = next_dist;
+
+        vec4 data = imageLoad(u_raw_vol, ivec3(xy, z));
+        float density = max(data.a, 0.0);
+        float slice_trans = exp(-density * step_len);
+        vec3 slice_scatter = data.rgb * ((1.0 - slice_trans) / max(density, 1e-6));
+
+        accum_scatter += accum_trans * slice_scatter;
+        accum_trans *= slice_trans;
+
+        imageStore(o_integrated_vol, ivec3(xy, z), vec4(accum_scatter, accum_trans));
+    }
+}

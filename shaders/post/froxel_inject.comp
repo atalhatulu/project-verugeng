@@ -1,0 +1,83 @@
+#version 460
+
+#include "frame_constants.glsl"
+#include "atmosphere_constants.glsl"
+#include "shadow_constants.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 2) uniform sampler2D u_transmittance;
+layout(set = 0, binding = 3) uniform sampler2D u_sky_view;
+layout(set = 0, binding = 4) uniform sampler2DArray u_csm_array;
+layout(rgba16f, set = 0, binding = 5) writeonly uniform image3D o_raw_vol;
+
+const float FROXEL_NEAR = 1.0;
+const float FROXEL_FAR = 1200.0;
+
+vec2 sky_view_uv(vec3 rd) {
+    float azimuth = atan(rd.z, rd.x);
+    if (azimuth < 0.0) {
+        azimuth += 2.0 * PI;
+    }
+    float u = azimuth / (2.0 * PI);
+    float lat = asin(clamp(rd.y, -1.0, 1.0));
+    float v = (lat < 0.0)
+        ? 0.5 - 0.5 * sqrt(clamp(-lat / (0.5 * PI), 0.0, 1.0))
+        : 0.5 + 0.5 * sqrt(clamp(lat / (0.5 * PI), 0.0, 1.0));
+    return vec2(u, v);
+}
+
+float hg_phase(float cos_theta, float g) {
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4);
+    return (1.0 - g2) / (4.0 * PI * pow(denom, 1.5));
+}
+
+float sample_csm_visibility(vec3 world_pos, float dist) {
+    int cascade = 2;
+    if (dist < u_shadow.cascade_splits_m.x) {
+        cascade = 0;
+    } else if (dist < u_shadow.cascade_splits_m.y) {
+        cascade = 1;
+    }
+    vec4 sc = u_shadow.cascade_view_proj[cascade] * vec4(world_pos, 1.0);
+    vec3 ndc = sc.xyz / max(sc.w, 1e-5);
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    float stored = texture(u_csm_array, vec3(uv, float(cascade))).r;
+    return (ndc.z - 0.0018 <= stored) ? 1.0 : 0.15;
+}
+
+void main() {
+    ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 size = imageSize(o_raw_vol);
+    if (coord.x >= size.x || coord.y >= size.y || coord.z >= size.z) {
+        return;
+    }
+
+    vec2 uv = (vec2(coord.xy) + 0.5) / vec2(size.xy);
+    float slice_t = (float(coord.z) + 0.5) / float(size.z);
+    float dist = FROXEL_NEAR * pow(FROXEL_FAR / FROXEL_NEAR, slice_t);
+
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 far_pt = u_frame.inv_view_proj * vec4(ndc, 0.5, 1.0);
+    vec3 rd = normalize(far_pt.xyz / far_pt.w - u_frame.camera_pos_and_near.xyz);
+    vec3 world_pos = u_frame.camera_pos_and_near.xyz + rd * dist;
+
+    // Height-exponential alpine valley mist.
+    float height_falloff = exp(-max(world_pos.y - 180.0, 0.0) * 0.0045);
+    float density = 0.00042 * height_falloff;
+
+    vec3 sun_dir = normalize(u_frame.sun_dir_and_intensity.xyz);
+    float vis = sample_csm_visibility(world_pos, dist);
+    float r_cam = u_atmo.radii_km.x + max(world_pos.y * 0.001, 0.002);
+    vec3 sun_t = texture(u_transmittance, transmittance_uv(r_cam, sun_dir.y)).rgb;
+    float phase = hg_phase(dot(rd, sun_dir), 0.65);
+
+    vec3 sky_amb = texture(u_sky_view, sky_view_uv(vec3(rd.x, max(rd.y, 0.05), rd.z))).rgb;
+    vec3 in_scatter = (sun_t * vis * phase * 2.2 + sky_amb * 0.25) * density;
+
+    imageStore(o_raw_vol, coord, vec4(in_scatter, density));
+}

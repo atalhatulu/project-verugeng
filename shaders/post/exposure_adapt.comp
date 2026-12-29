@@ -1,0 +1,49 @@
+#version 460
+
+#include "frame_constants.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 1) buffer Histogram {
+    uint bins[64];
+} u_hist;
+
+layout(std430, set = 0, binding = 2) buffer ExposureState {
+    float current_exposure;
+    float avg_luma;
+    float _pad0;
+    float _pad1;
+} u_exp;
+
+shared float s_weighted[64];
+shared uint s_counts[64];
+
+const float MIN_LOG_LUM = -8.0;
+const float LOG_LUM_RANGE = 16.0;
+
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    uint count = u_hist.bins[i];
+    u_hist.bins[i] = 0u; // Clear for next frame.
+
+    float bin_log = MIN_LOG_LUM + (float(i) + 0.5) / 64.0 * LOG_LUM_RANGE;
+    s_weighted[i] = bin_log * float(count);
+    s_counts[i] = count;
+    barrier();
+
+    if (i == 0u) {
+        float sum_w = 0.0;
+        uint total = 0u;
+        for (uint k = 0u; k < 64u; k++) {
+            sum_w += s_weighted[k];
+            total += s_counts[k];
+        }
+        float avg_log = (total > 0u) ? (sum_w / float(total)) : 0.0;
+        float avg_lum = clamp(exp2(avg_log), 0.04, 16.0);
+        float target_exp = clamp(0.18 / avg_lum, 0.25, 4.0);
+        float dt = max(u_frame.jitter_and_dt.z, 0.001);
+        float adapt = 1.0 - exp(-dt * 1.6);
+        u_exp.avg_luma = avg_lum;
+        u_exp.current_exposure = mix(u_exp.current_exposure, target_exp, adapt);
+    }
+}
