@@ -99,6 +99,15 @@ float noise2d(vec2 p) {
 }
 
 void main() {
+    // Emissive 3D sphere body for dynamic point lights (v_archetype == 9.0).
+    if (v_archetype > 8.5) {
+        vec3 v_orb = normalize(u_frame.camera_pos_and_near.xyz - v_world_pos);
+        float ndv = clamp(dot(normalize(v_normal), v_orb), 0.0, 1.0);
+        vec3 core = mix(v_color, vec3(1.0), pow(ndv, 2.0) * 0.65);
+        o_hdr_color = vec4(core * clamp(v_crown_ao * 0.22, 2.0, 6.0), 1.0);
+        return;
+    }
+
     vec3 ro = u_frame.camera_pos_and_near.xyz;
     vec3 to_cam = ro - v_world_pos;
     float dist = length(to_cam);
@@ -351,12 +360,13 @@ void main() {
         base_color *= mix(0.84, 1.12, needle_var);
     }
 
+    vec3 active_l = (l.y >= -0.02) ? l : normalize(-l);
     float shadow = sample_csm_shadow(v_world_pos, n, dist);
-    if (l.y > 0.05) {
+    if (active_l.y > 0.05) {
         float time_s = u_frame.resolution_and_time.z;
-        float t_cloud = (2200.0 - v_world_pos.y) / l.y;
+        float t_cloud = (2200.0 - v_world_pos.y) / active_l.y;
         vec2 wind = vec2(time_s * 14.0, time_s * 6.0);
-        vec2 cloud_uv = (v_world_pos.xz + l.xz * max(t_cloud, 0.0) + wind) * (1.0 / 16000.0);
+        vec2 cloud_uv = (v_world_pos.xz + active_l.xz * max(t_cloud, 0.0) + wind) * (1.0 / 16000.0);
         shadow *= mix(1.0, 0.35, smoothstep(0.25, 0.85, clamp(texture(u_cloud_weather, cloud_uv).r + u_atmo.radii_km.w * 0.65, 0.0, 1.0)));
     }
     shadow *= pom_self_shadow;
@@ -409,11 +419,33 @@ void main() {
     float moon_weight = smoothstep(0.05, -0.08, l.y) * max(moon_dir.y, 0.0);
     if (moon_weight > 0.001) {
         float m_ndl = max(dot(n, moon_dir), 0.0);
-        direct += base_color * INV_PI * vec3(0.09, 0.13, 0.22) * moon_weight * m_ndl;
+        float m_back = pow(clamp(dot(-v, moon_dir), 0.0, 1.0), 3.0) * 0.35 * is_leaf * tip_mask * (0.45 + 0.55 * v_crown_ao);
+        direct += base_color * INV_PI * vec3(0.15, 0.21, 0.36) * moon_weight * shadow * (m_ndl + m_back);
         ambient += base_color * vec3(0.016, 0.025, 0.046) * moon_weight * INV_PI * v_crown_ao;
     }
 
     vec3 color = direct + ambient;
+
+    // External dynamic HDR point lights with rich foliage/grass subsurface translucency.
+    for (int pli = 0; pli < MAX_POINT_LIGHTS; pli++) {
+        vec4 col_int = u_shadow.point_lights_col_int[pli];
+        if (col_int.w <= 0.001) continue;
+        vec4 pos_rad = u_shadow.point_lights_pos_rad[pli];
+        vec3 to_l = pos_rad.xyz - v_world_pos;
+        float d2 = dot(to_l, to_l);
+        float rad = max(pos_rad.w, 0.1);
+        if (d2 >= rad * rad) continue;
+        float d = sqrt(d2);
+        vec3 pl = to_l / max(d, 1e-4);
+        float win = clamp(1.0 - pow(d / rad, 4.0), 0.0, 1.0);
+        float att = (win * win) / (d2 + 0.85);
+        float p_ndl = max(dot(n, pl), 0.0);
+        float p_diff = (v_archetype > 7.5) ? (p_ndl * 0.68 + 0.32) : p_ndl;
+        float p_back = pow(clamp(dot(-v, pl), 0.0, 1.0), 2.5) * 0.75 * is_leaf * (0.35 + 0.65 * tip_mask) * (0.45 + 0.55 * v_crown_ao);
+        vec3 ph = normalize(pl + v);
+        float p_spec = pow(max(dot(n, ph), 0.0), spec_pow) * spec_str * above_water * p_ndl;
+        color += (base_color * INV_PI * (p_diff + p_back) + vec3(p_spec)) * (col_int.rgb * col_int.w * att);
+    }
 
     if (v_world_pos.y < WATER_LEVEL && is_rock > 0.5) {
         float time_s = u_frame.resolution_and_time.z;

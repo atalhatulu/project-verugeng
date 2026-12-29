@@ -329,11 +329,11 @@ void main() {
             vec4 turf_near_s = turf_mid_s;
             vec4 turf_near_no = turf_mid_no;
             if (near_fade > 0.01) {
-                vec4 turf_a = texture(u_pbr_albedo, vec3(pom_xz * 0.28, 1.0));
-                vec4 turf_a_no = texture(u_pbr_norm_orm, vec3(pom_xz * 0.28, 1.0));
+                vec4 turf_a = texture(u_pbr_albedo, vec3(pom_xz * 0.44, 1.0));
+                vec4 turf_a_no = texture(u_pbr_norm_orm, vec3(pom_xz * 0.44, 1.0));
                 if (turf_near > 0.01) {
-                    vec4 turf_b = texture(u_pbr_albedo, vec3((ROT37 * pom_xz) * 0.23, 1.0));
-                    vec4 turf_b_no = texture(u_pbr_norm_orm, vec3((ROT37 * pom_xz) * 0.23, 1.0));
+                    vec4 turf_b = texture(u_pbr_albedo, vec3((ROT37 * pom_xz) * 0.36, 1.0));
+                    vec4 turf_b_no = texture(u_pbr_norm_orm, vec3((ROT37 * pom_xz) * 0.36, 1.0));
                     float tb_w = smoothstep(0.28, 0.72, n_macro);
                     turf_near_s = mix(turf_a, turf_b, tb_w);
                     turf_near_no = mix(turf_a_no, turf_b_no, tb_w);
@@ -373,8 +373,9 @@ void main() {
             grass_ao = mix(grass_ao, h_no.b, hw * 0.50);
             grass_rough = mix(grass_rough, clamp(h_no.a, 0.65, 0.96), hw * 0.50);
         }
-        // Modulate with 1024x1024 turf texture detail at both near and mid hillside distances.
-        grass_col = mix(grass_col, grass_col * mix(vec3(1.0), turf_lin * 8.2, 0.65) * turf_luma_mod, turf_mid_fade);
+        // Blend true linear PBR ground albedo so grey pebbles, damp humus, lichen, and needles keep authentic colors.
+        vec3 turf_true = turf_lin * mix(0.76, 1.24, flow_n) * mix(vec3(1.0), vec3(1.06, 0.98, 0.90), tundra_t * 0.45);
+        grass_col = mix(grass_col, turf_true, turf_mid_fade * mix(0.45, 0.92, near_fade));
         // Ground spruce groves with conifer forest floor (layer 4) matching scatter.comp.
         float grove_m = fbm3(v_world_pos.xz * 0.030);
         float forest_zone = smoothstep(0.32, 0.66, grove_m)
@@ -535,7 +536,7 @@ void main() {
 
     float b_grass = height_blend_factor(1.0 - w_grass, h_dirt, w_grass, h_grass, 0.08);
     albedo = mix(albedo, grass_col, b_grass);
-    pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(grass_pbr_rg, macro_n, 0.90), b_grass);
+    pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(grass_pbr_rg, macro_n, 1.15), b_grass);
     pbr_ao = mix(pbr_ao, grass_ao, b_grass);
     roughness = mix(roughness, grass_rough, b_grass);
 
@@ -610,13 +611,14 @@ void main() {
     float micro_ao = mix(mix(0.76, 0.68, b_rock), 1.0, smoothstep(0.18, 0.78, mix(tuft, couloir, b_rock))) * (1.0 - slope_break * (0.25 + 0.55 * b_rock));
     float ao = mix(0.42, 1.0, clamp(wear * 1.15, 0.0, 1.0)) * gtao * micro_ao * mix(0.45, 1.05, pbr_ao);
 
-    // Direct sunlight (GGX Cook-Torrance) with CSM shadow + moving cloud shadows.
-    float shadow = sample_csm_shadow(v_world_pos, macro_n, l, dist);
+    // Direct sunlight (GGX Cook-Torrance) with CSM shadow (Sun by day, Moon by night) + moving cloud shadows.
+    vec3 active_l = (l.y >= -0.02) ? l : normalize(-l);
+    float shadow = sample_csm_shadow(v_world_pos, macro_n, active_l, dist);
     shadow *= pom_shadow;
-    if (l.y > 0.05) {
-        float t_cloud = (2200.0 - v_world_pos.y) / l.y;
+    if (active_l.y > 0.05) {
+        float t_cloud = (2200.0 - v_world_pos.y) / active_l.y;
         vec2 wind = vec2(u_frame.resolution_and_time.z * 14.0, u_frame.resolution_and_time.z * 6.0);
-        vec2 cloud_uv = (v_world_pos.xz + l.xz * max(t_cloud, 0.0) + wind) * (1.0 / 16000.0);
+        vec2 cloud_uv = (v_world_pos.xz + active_l.xz * max(t_cloud, 0.0) + wind) * (1.0 / 16000.0);
         float cloud_cov = clamp(texture(u_cloud_weather, cloud_uv).r + u_atmo.radii_km.w * 0.65, 0.0, 1.0);
         shadow *= mix(1.0, 0.32, smoothstep(0.25, 0.85, cloud_cov));
     }
@@ -682,7 +684,7 @@ void main() {
     float night = smoothstep(0.04, -0.14, l.y);
     if (moon_weight > 0.001) {
         float m_ndl = max(dot(n, moon_dir), 0.0);
-        vec3 moon_radiance = vec3(0.11, 0.15, 0.26) * moon_weight;
+        vec3 moon_radiance = vec3(0.18, 0.24, 0.40) * moon_weight * shadow;
         vec3 mh = normalize(moon_dir + v);
         float m_ndh = max(dot(n, mh), 0.0);
         float m_hdv = max(dot(mh, v), 0.0);
@@ -696,6 +698,32 @@ void main() {
     }
 
     vec3 color = direct + ambient;
+
+    // External dynamic HDR point lights (GGX diffuse + specular).
+    for (int pli = 0; pli < MAX_POINT_LIGHTS; pli++) {
+        vec4 col_int = u_shadow.point_lights_col_int[pli];
+        if (col_int.w <= 0.001) continue;
+        vec4 pos_rad = u_shadow.point_lights_pos_rad[pli];
+        vec3 to_l = pos_rad.xyz - v_world_pos;
+        float d2 = dot(to_l, to_l);
+        float rad = max(pos_rad.w, 0.1);
+        if (d2 >= rad * rad) continue;
+        float d = sqrt(d2);
+        vec3 pl = to_l / max(d, 1e-4);
+        float win = clamp(1.0 - pow(d / rad, 4.0), 0.0, 1.0);
+        float att = (win * win) / (d2 + 1.0);
+        float p_ndl = max(dot(n, pl), 0.0);
+        if (p_ndl <= 0.001) continue;
+        vec3 ph = normalize(pl + v);
+        float p_ndh = max(dot(n, ph), 0.0);
+        float p_hdv = max(dot(ph, v), 0.0);
+        vec3 p_f = fresnel_schlick(p_hdv, f0);
+        float p_d = distribution_ggx(p_ndh, roughness);
+        float p_g = geometry_schlick(n_dot_v, roughness) * geometry_schlick(p_ndl, roughness);
+        vec3 p_spec = (p_d * p_g * p_f) / max(4.0 * n_dot_v * p_ndl, 1e-4);
+        vec3 p_kd = vec3(1.0) - p_f;
+        color += (p_kd * albedo * INV_PI + p_spec * above_water) * (col_int.rgb * col_int.w * att) * p_ndl * ao;
+    }
 
     if (ro.y < water_level) {
         vec3 uw_trans = exp(-dist * vec3(0.052, 0.020, 0.014));

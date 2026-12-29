@@ -125,29 +125,45 @@ void main() {
         vec3 moon_dir = normalize(-sun_dir);
         if (moon_dir.y > -0.05 && rd.y > -0.02) {
             float cos_moon = dot(rd, moon_dir);
-            float moon_cos_radius = cos(radians(0.32));
+            float moon_rad = radians(0.48);
+            float moon_cos_radius = cos(moon_rad);
             float moon_vis = smoothstep(-0.05, 0.08, moon_dir.y) * night;
-            // Soft lunar atmospheric halo.
-            float halo = pow(max(cos_moon, 0.0), 48.0) * 0.045 + pow(max(cos_moon, 0.0), 6.0) * 0.008;
-            color += vec3(0.45, 0.58, 0.85) * halo * moon_vis;
+            // Two-lobe cool atmospheric lunar halo & aureole.
+            float halo = pow(max(cos_moon, 0.0), 120.0) * 0.14 + pow(max(cos_moon, 0.0), 18.0) * 0.035;
+            color += vec3(0.46, 0.62, 0.92) * halo * moon_vis;
             if (cos_moon > moon_cos_radius) {
-                float t_edge = clamp((cos_moon - moon_cos_radius) / (1.0 - moon_cos_radius), 0.0, 1.0);
-                float crater = 0.78 + 0.22 * noise3d(rd * 95.0);
-                float disk = smoothstep(0.0, 0.28, t_edge);
-                color += vec3(0.86, 0.90, 0.98) * disk * crater * 4.5 * moon_vis;
+                vec3 m_up = (abs(moon_dir.y) > 0.95) ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+                vec3 m_t = normalize(cross(m_up, moon_dir));
+                vec3 m_b = cross(moon_dir, m_t);
+                vec2 m_uv = vec2(dot(rd - moon_dir, m_t), dot(rd - moon_dir, m_b)) / max(sin(moon_rad), 1e-4);
+                float r2 = clamp(dot(m_uv, m_uv), 0.0, 1.0);
+                vec3 m_norm = normalize(vec3(m_uv, sqrt(max(1.0 - r2, 0.0))));
+                float maria = noise3d(rd * 48.0) * 0.65 + noise3d(rd * 115.0) * 0.35;
+                float albedo_m = mix(0.46, 1.0, smoothstep(0.28, 0.72, maria));
+                float phase = smoothstep(-0.15, 0.45, dot(m_norm, normalize(vec3(0.55, 0.30, 0.78))));
+                float limb = smoothstep(1.0, 0.86, r2);
+                color += vec3(0.84, 0.90, 1.0) * albedo_m * (0.14 + 0.86 * phase) * limb * 5.2 * moon_vis;
             }
         }
     }
 
-    // Physical sun disk (~0.53 deg angular diameter) with limb darkening.
+    // Physical Mie solar corona + aureole + limb-darkened sun disk.
     float cos_sun = dot(rd, sun_dir);
-    float sun_cos_radius = cos(radians(0.265));
-    if (cos_sun > sun_cos_radius && rd.y > -0.02 && sun_dir.y > -0.03) {
+    if (sun_dir.y > -0.05 && rd.y > -0.04) {
         float r_cam = u_atmo.radii_km.x + max(ro.y * 0.001, 0.002);
         vec3 sun_t = texture(u_transmittance, transmittance_uv(r_cam, sun_dir.y)).rgb;
-        float t_edge = clamp((cos_sun - sun_cos_radius) / (1.0 - sun_cos_radius), 0.0, 1.0);
-        float limb = pow(t_edge, 0.4);
-        color += sun_t * limb * 80.0 * smoothstep(-0.03, 0.02, sun_dir.y);
+        float sun_vis = smoothstep(-0.05, 0.06, sun_dir.y);
+        float corona = pow(max(cos_sun, 0.0), 420.0) * 1.45
+            + pow(max(cos_sun, 0.0), 48.0) * 0.22
+            + pow(max(cos_sun, 0.0), 8.0) * 0.035;
+        color += sun_t * corona * sun_vis;
+
+        float sun_cos_radius = cos(radians(0.265));
+        if (cos_sun > sun_cos_radius && rd.y > -0.02 && sun_dir.y > -0.03) {
+            float t_edge = clamp((cos_sun - sun_cos_radius) / (1.0 - sun_cos_radius), 0.0, 1.0);
+            float limb = pow(t_edge, 0.4);
+            color += sun_t * limb * 80.0 * smoothstep(-0.03, 0.02, sun_dir.y);
+        }
     }
 
     // Optional reference ground plane (toggle with G) to verify reversed-Z and camera fly.

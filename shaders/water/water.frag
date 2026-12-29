@@ -329,10 +329,29 @@ void main() {
         if (moon_weight > 0.001) {
             vec3 mh = normalize(moon_dir + v);
             float m_ndh = max(dot(n, mh), 0.0);
-            sun_spec += vec3(0.35, 0.48, 0.78) * pow(m_ndh, 240.0) * 2.2 * moon_weight;
+            sun_spec += vec3(0.35, 0.48, 0.78) * pow(m_ndh, 240.0) * 2.2 * moon_weight * shadow;
         }
 
         color = mix(refracted, reflected, clamp(fresnel, 0.02, 0.88)) + sun_spec;
+
+        // External dynamic HDR point light reflections on water ripples.
+        for (int pli = 0; pli < MAX_POINT_LIGHTS; pli++) {
+            vec4 col_int = u_shadow.point_lights_col_int[pli];
+            if (col_int.w <= 0.001) continue;
+            vec4 pos_rad = u_shadow.point_lights_pos_rad[pli];
+            vec3 to_l = pos_rad.xyz - v_world_pos;
+            float d2 = dot(to_l, to_l);
+            float rad = max(pos_rad.w, 0.1) * 1.4;
+            if (d2 >= rad * rad) continue;
+            float d = sqrt(d2);
+            vec3 pl = to_l / max(d, 1e-4);
+            float win = clamp(1.0 - pow(d / rad, 4.0), 0.0, 1.0);
+            float att = (win * win) / (d2 + 1.2);
+            vec3 ph = normalize(pl + v);
+            float p_ndh = max(dot(n, ph), 0.0);
+            float p_spec = pow(p_ndh, 120.0) * 3.5 + max(dot(n, pl), 0.0) * 0.18;
+            color += col_int.rgb * col_int.w * att * p_spec;
+        }
     }
 
     // Seamless water-edge feather blending smoothly into the wet pebble shoreline.

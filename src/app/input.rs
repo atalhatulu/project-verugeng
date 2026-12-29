@@ -92,6 +92,10 @@ impl InputState {
                             scene.cycle_time_speed();
                             scene.orbit_auto_enabled = true;
                         }
+                        KeyCode::KeyL => {
+                            scene.spawn_camera_light();
+                            log::info!("Spawned point light ({} active)", scene.point_lights.len());
+                        }
                         KeyCode::Space => {
                             let now = Instant::now();
                             if let Some(prev) = self.last_space_press
@@ -209,5 +213,7 @@ impl InputState {
             scene.orbit_auto_enabled = false;
             scene.sun.adjust(d_az, d_el);
         }
+
+        scene.update_interaction(self.right_mouse_down && !scene.show_menu, dt_sec);
     }
 }

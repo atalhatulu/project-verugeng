@@ -55,13 +55,13 @@ void main() {
     if (layer == 0) {
         strength = 8.2;
     } else if (layer == 1) {
-        strength = 4.5;
+        strength = 6.2;
     } else if (layer == 2) {
         strength = 7.4;
     } else if (layer == 3) {
         strength = 6.4;
     } else if (layer == 4) {
-        strength = 5.8;
+        strength = 6.8;
     } else if (layer == 5) {
         strength = 3.4;
     } else if (layer == 6) {

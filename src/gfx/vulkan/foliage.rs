@@ -74,6 +74,8 @@ pub struct FoliageSystem {
     indirect_buffer: GpuBuffer,
     count_buffer: GpuBuffer,
     base_cmds: [DrawIndexedIndirectCommand; INDIRECT_CMD_COUNT],
+    orb_first_index: u32,
+    orb_index_count: u32,
     branch_tex: GpuImage,
     branch_sampler: vk::Sampler,
     bark_tex: GpuImage,
@@ -132,7 +134,8 @@ impl FoliageSystem {
         pbr_sampler: vk::Sampler,
         wireframe_supported: bool,
     ) -> Result<Self, EngineError> {
-        let (verts, indices, base_cmds) = build_procedural_meshes();
+        let (verts, indices, base_cmds, orb_first_index, orb_index_count) =
+            build_procedural_meshes();
 
         let mut vertex_buffer = GpuBuffer::new_host_visible(
             device,
@@ -901,6 +904,8 @@ impl FoliageSystem {
             indirect_buffer,
             count_buffer,
             base_cmds,
+            orb_first_index,
+            orb_index_count,
             branch_tex,
             branch_sampler,
             bark_tex,
@@ -1199,6 +1204,14 @@ impl FoliageSystem {
                 ARCHETYPE_COUNT as u32,
                 std::mem::size_of::<DrawIndexedIndirectCommand>() as u32,
             );
+            device.cmd_draw_indexed(
+                cmd,
+                self.orb_index_count,
+                crate::scene::world::MAX_POINT_LIGHTS as u32,
+                self.orb_first_index,
+                0,
+                0,
+            );
             device.cmd_end_rendering(cmd);
         }
     }
@@ -1431,6 +1444,8 @@ fn build_procedural_meshes() -> (
     Vec<FoliageVertex>,
     Vec<u32>,
     [DrawIndexedIndirectCommand; INDIRECT_CMD_COUNT],
+    u32,
+    u32,
 ) {
     let mut verts = Vec::new();
     let mut indices = Vec::new();
@@ -1569,7 +1584,45 @@ fn build_procedural_meshes() -> (
         };
     }
 
-    (verts, indices, cmds)
+    let orb_first_index = indices.len() as u32;
+    push_light_orb_sphere(&mut verts, &mut indices);
+    let orb_index_count = indices.len() as u32 - orb_first_index;
+
+    (verts, indices, cmds, orb_first_index, orb_index_count)
+}
+
+fn push_light_orb_sphere(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
+    const RINGS: u32 = 12;
+    const SEGS: u32 = 16;
+    let base = verts.len() as u32;
+    for r in 0..=RINGS {
+        let v = r as f32 / RINGS as f32;
+        let phi = v * std::f32::consts::PI;
+        let y = phi.cos();
+        let sr = phi.sin();
+        for s in 0..=SEGS {
+            let u = s as f32 / SEGS as f32;
+            let theta = u * std::f32::consts::TAU;
+            let x = sr * theta.cos();
+            let z = sr * theta.sin();
+            verts.push(FoliageVertex {
+                pos: [x, y, z],
+                normal: [x, y, z],
+                color_sway: [1.0, 1.0, 1.0, 0.0],
+                uv: [-9.0, 0.0],
+            });
+        }
+    }
+    let stride = SEGS + 1;
+    for r in 0..RINGS {
+        for s in 0..SEGS {
+            let a = base + r * stride + s;
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
 }
 
 fn variant_hash(seed: u32, a: u32, b: u32) -> f32 {

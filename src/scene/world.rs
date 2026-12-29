@@ -5,6 +5,19 @@ use crate::scene::camera::FreeCamera;
 use crate::scene::terrain::{TerrainConfig, TerrainHeightField};
 
 const INITIAL_TIME_OF_DAY_HOURS: f64 = 7.55;
+pub const MAX_POINT_LIGHTS: usize = 8;
+pub const INTERACT_RANGE_M: f32 = 5.0;
+pub const ORB_HIT_RADIUS_M: f32 = 0.42;
+pub const HOLD_DIST_MIN_M: f32 = 1.8;
+pub const HOLD_DIST_MAX_M: f32 = 4.2;
+
+#[derive(Debug, Clone, Copy)]
+pub struct PointLight {
+    pub position: glam::Vec3,
+    pub radius: f32,
+    pub color: glam::Vec3,
+    pub intensity: f32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DebugViewMode {
@@ -99,6 +112,11 @@ pub struct SceneState {
     pub wind_storm_mode: bool,
     pub debug_view: DebugViewMode,
     pub cloud_preset: CloudCoverPreset,
+    pub point_lights: Vec<PointLight>,
+    pub point_lights_enabled: bool,
+    pub hovered_light: Option<usize>,
+    pub held_light: Option<usize>,
+    pub held_light_dist: f32,
     pub time_of_day_hours: f64,
     pub time_speed_index: usize,
     pub orbit_auto_enabled: bool,
@@ -131,6 +149,11 @@ impl SceneState {
             wind_storm_mode: false,
             debug_view: DebugViewMode::Off,
             cloud_preset: CloudCoverPreset::Cloudy,
+            point_lights: Vec::new(),
+            point_lights_enabled: true,
+            hovered_light: None,
+            held_light: None,
+            held_light_dist: 3.0,
             time_of_day_hours: INITIAL_TIME_OF_DAY_HOURS,
             time_speed_index: 0,
             orbit_auto_enabled: true,
@@ -144,6 +167,102 @@ impl SceneState {
 
     pub fn cycle_time_speed(&mut self) {
         self.time_speed_index = (self.time_speed_index + 1) % TIME_SPEED_PRESETS.len();
+    }
+
+    pub fn spawn_camera_light(&mut self) {
+        let pos = self.camera.position + self.camera.forward() * 3.5;
+        let palette = [
+            (glam::Vec3::new(1.0, 0.94, 0.82), 24.0, 18.0),
+            (glam::Vec3::new(1.0, 0.45, 0.12), 22.0, 16.0),
+            (glam::Vec3::new(0.48, 0.86, 1.0), 28.0, 22.0),
+        ];
+        let (color, radius, intensity) = palette[self.point_lights.len() % palette.len()];
+        if self.point_lights.len() >= MAX_POINT_LIGHTS {
+            self.point_lights.remove(0);
+            self.hovered_light = match self.hovered_light {
+                Some(0) | None => None,
+                Some(i) => Some(i - 1),
+            };
+            self.held_light = match self.held_light {
+                Some(0) | None => None,
+                Some(i) => Some(i - 1),
+            };
+        }
+        self.point_lights.push(PointLight {
+            position: pos,
+            radius,
+            color,
+            intensity,
+        });
+        self.point_lights_enabled = true;
+    }
+
+    pub fn raycast_point_light(&self, max_dist: f32) -> Option<(usize, f32)> {
+        if !self.point_lights_enabled {
+            return None;
+        }
+        let ro = self.camera.position;
+        let rd = self.camera.forward().normalize_or_zero();
+        let r_sq = ORB_HIT_RADIUS_M * ORB_HIT_RADIUS_M;
+        let mut best: Option<(usize, f32)> = None;
+        for (i, light) in self.point_lights.iter().enumerate() {
+            let oc = light.position - ro;
+            let proj = oc.dot(rd);
+            if proj < 0.0 || proj > max_dist + ORB_HIT_RADIUS_M {
+                continue;
+            }
+            let perp_sq = oc.length_squared() - proj * proj;
+            if perp_sq > r_sq {
+                continue;
+            }
+            let hit_dist = (proj - (r_sq - perp_sq).sqrt()).max(0.0);
+            if hit_dist <= max_dist && best.is_none_or(|(_, d)| hit_dist < d) {
+                best = Some((i, hit_dist));
+            }
+        }
+        best
+    }
+
+    pub fn update_interaction(&mut self, grab_held: bool, dt_sec: f32) {
+        if !self.point_lights_enabled {
+            self.hovered_light = None;
+            self.held_light = None;
+            return;
+        }
+        if self
+            .held_light
+            .is_some_and(|i| i >= self.point_lights.len())
+        {
+            self.held_light = None;
+        }
+        if grab_held {
+            if self.held_light.is_none()
+                && let Some((idx, hit_dist)) = self.raycast_point_light(INTERACT_RANGE_M)
+            {
+                self.held_light = Some(idx);
+                self.held_light_dist = hit_dist.clamp(HOLD_DIST_MIN_M, HOLD_DIST_MAX_M);
+            }
+            if let Some(idx) = self.held_light {
+                let mut target =
+                    self.camera.position + self.camera.forward() * self.held_light_dist;
+                target.y = target
+                    .y
+                    .max(self.terrain_heights.sample_height_m(target.x, target.z) + 0.35);
+                let alpha = (1.0 - (-18.0 * dt_sec.max(0.0)).exp()).clamp(0.0, 1.0);
+                self.point_lights[idx].position =
+                    self.point_lights[idx].position.lerp(target, alpha);
+                self.hovered_light = Some(idx);
+            } else {
+                self.hovered_light = self.raycast_point_light(INTERACT_RANGE_M).map(|(i, _)| i);
+            }
+        } else {
+            self.held_light = None;
+            self.hovered_light = self.raycast_point_light(INTERACT_RANGE_M).map(|(i, _)| i);
+        }
+    }
+
+    pub fn toggle_point_lights(&mut self) {
+        self.point_lights_enabled = !self.point_lights_enabled;
     }
 
     pub fn is_dof_active(&self) -> bool {
@@ -172,6 +291,29 @@ impl SceneState {
 
     pub fn set_terrain_heights(&mut self, heights: TerrainHeightField) {
         self.terrain_heights = heights;
+        if self.point_lights.is_empty() {
+            let fg_y = self.terrain_heights.sample_height_m(-89.0, 307.0);
+            let shore_y = self.terrain_heights.sample_height_m(-72.0, 280.0);
+            let head_y = self.terrain_heights.sample_height_m(-18.0, 165.0);
+            self.point_lights.push(PointLight {
+                position: glam::Vec3::new(-89.0, fg_y + 1.15, 307.0),
+                radius: 24.0,
+                color: glam::Vec3::new(1.0, 0.94, 0.82),
+                intensity: 18.0,
+            });
+            self.point_lights.push(PointLight {
+                position: glam::Vec3::new(-72.0, shore_y + 0.75, 280.0),
+                radius: 22.0,
+                color: glam::Vec3::new(1.0, 0.45, 0.12),
+                intensity: 16.0,
+            });
+            self.point_lights.push(PointLight {
+                position: glam::Vec3::new(-18.0, head_y + 2.0, 165.0),
+                radius: 36.0,
+                color: glam::Vec3::new(0.48, 0.86, 1.0),
+                intensity: 28.0,
+            });
+        }
         if self.tree_lab_mode {
             return;
         }
@@ -217,5 +359,66 @@ mod tests {
 
         s2.cycle_time_speed();
         assert_eq!(s2.time_speed_multiplier(), 1.0);
+    }
+
+    #[test]
+    fn raycast_hits_point_light_within_range_and_misses_beyond() {
+        let mut s = SceneState::new(42);
+        s.camera.position = glam::Vec3::new(0.0, 2.0, 0.0);
+        s.camera.yaw_rad = 0.0;
+        s.camera.pitch_rad = 0.0;
+        let fwd = s.camera.forward();
+        s.point_lights.push(PointLight {
+            position: s.camera.position + fwd * 3.5,
+            radius: 20.0,
+            color: glam::Vec3::ONE,
+            intensity: 15.0,
+        });
+
+        let hit = s.raycast_point_light(INTERACT_RANGE_M);
+        assert!(hit.is_some());
+        assert_eq!(hit.unwrap().0, 0);
+
+        s.point_lights[0].position = s.camera.position + fwd * 7.0;
+        assert!(s.raycast_point_light(INTERACT_RANGE_M).is_none());
+
+        s.point_lights[0].position = s.camera.position + fwd * 3.5;
+        s.camera.yaw_rad = std::f32::consts::FRAC_PI_2;
+        assert!(s.raycast_point_light(INTERACT_RANGE_M).is_none());
+
+        s.camera.yaw_rad = 0.0;
+        s.point_lights_enabled = false;
+        assert!(s.raycast_point_light(INTERACT_RANGE_M).is_none());
+    }
+
+    #[test]
+    fn gravity_gun_grab_moves_orb_and_leaves_it_on_release() {
+        let mut s = SceneState::new(42);
+        s.camera.position = glam::Vec3::new(0.0, 5.0, 0.0);
+        s.camera.yaw_rad = 0.0;
+        s.camera.pitch_rad = 0.0;
+        let start_pos = s.camera.position + s.camera.forward() * 3.0;
+        s.point_lights.push(PointLight {
+            position: start_pos,
+            radius: 20.0,
+            color: glam::Vec3::ONE,
+            intensity: 15.0,
+        });
+
+        s.update_interaction(true, 0.1);
+        assert_eq!(s.held_light, Some(0));
+
+        s.camera.yaw_rad = 0.6;
+        s.update_interaction(true, 0.5);
+        let carried_pos = s.point_lights[0].position;
+        assert!((carried_pos - start_pos).length() > 0.5);
+
+        s.update_interaction(false, 0.1);
+        assert_eq!(s.held_light, None);
+
+        s.camera.position += glam::Vec3::new(4.0, 0.0, -3.0);
+        s.camera.yaw_rad = -0.8;
+        s.update_interaction(false, 0.5);
+        assert!((s.point_lights[0].position - carried_pos).length() < 1e-5);
     }
 }

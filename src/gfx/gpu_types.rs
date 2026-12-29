@@ -203,12 +203,20 @@ impl TerrainUniforms {
     }
 }
 
-/// std140 uniform matching `shaders/common/shadow_constants.glsl` (208 bytes).
+/// std140 uniform matching `shaders/common/shadow_constants.glsl` (464 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct ShadowUniforms {
     pub cascade_view_proj: [[[f32; 4]; 4]; CSM_CASCADE_COUNT],
     pub cascade_splits_m: [f32; 4],
+    pub point_lights_pos_rad: [[f32; 4]; crate::scene::world::MAX_POINT_LIGHTS],
+    pub point_lights_col_int: [[f32; 4]; crate::scene::world::MAX_POINT_LIGHTS],
+}
+
+/// Returns the active directional shadow-casting light (Sun by day, Moon by night).
+pub fn active_shadow_light_dir(sun_dir: Vec3) -> Vec3 {
+    let dir = sun_dir.normalize_or_zero();
+    if dir.y >= -0.02 { dir } else { -dir }
 }
 
 impl ShadowUniforms {
@@ -217,10 +225,23 @@ impl ShadowUniforms {
         let mats = compute_csm_matrices(
             &scene.camera,
             aspect,
-            scene.sun.direction(),
+            active_shadow_light_dir(scene.sun.direction()),
             CSM_SPLITS_M,
             CSM_MAP_SIZE,
         );
+        let mut point_lights_pos_rad = [[0.0_f32; 4]; crate::scene::world::MAX_POINT_LIGHTS];
+        let mut point_lights_col_int = [[0.0_f32; 4]; crate::scene::world::MAX_POINT_LIGHTS];
+        if scene.point_lights_enabled {
+            for (i, pl) in scene
+                .point_lights
+                .iter()
+                .take(crate::scene::world::MAX_POINT_LIGHTS)
+                .enumerate()
+            {
+                point_lights_pos_rad[i] = [pl.position.x, pl.position.y, pl.position.z, pl.radius];
+                point_lights_col_int[i] = [pl.color.x, pl.color.y, pl.color.z, pl.intensity];
+            }
+        }
         Self {
             cascade_view_proj: [
                 mats[0].to_cols_array_2d(),
@@ -233,6 +254,8 @@ impl ShadowUniforms {
                 CSM_SPLITS_M[2],
                 CSM_MAP_SIZE as f32,
             ],
+            point_lights_pos_rad,
+            point_lights_col_int,
         }
     }
 }
@@ -339,7 +362,7 @@ mod tests {
 
     #[test]
     fn shadow_uniforms_matches_std140_layout() {
-        assert_eq!(std::mem::size_of::<ShadowUniforms>(), 208);
+        assert_eq!(std::mem::size_of::<ShadowUniforms>(), 464);
         assert_eq!(std::mem::align_of::<ShadowUniforms>(), 4);
         assert_eq!(std::mem::size_of::<ShadowUniforms>() % 16, 0);
     }
@@ -411,5 +434,18 @@ mod tests {
         let world_pos = world_pt.truncate() / world_pt.w;
         let ray_dir = (world_pos - scene.camera.position).normalize();
         assert!(ray_dir.dot(scene.camera.forward()) > 0.999);
+    }
+
+    #[test]
+    fn shadow_light_switches_to_moon_at_night() {
+        let mut scene = SceneState::new(7);
+        scene.set_time_of_day(7.55);
+        let day_l = active_shadow_light_dir(scene.sun.direction());
+        assert!((day_l - scene.sun.direction().normalize()).length() < 1e-4);
+
+        scene.set_time_of_day(23.5);
+        let night_l = active_shadow_light_dir(scene.sun.direction());
+        assert!(night_l.y > 0.0);
+        assert!((night_l + scene.sun.direction().normalize()).length() < 1e-4);
     }
 }

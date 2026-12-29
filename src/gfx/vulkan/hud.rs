@@ -69,6 +69,14 @@ pub struct HudMenuItem<'a> {
     pub is_header: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum CrosshairMode {
+    #[default]
+    Normal,
+    Interactable,
+    Holding,
+}
+
 #[derive(Clone, Copy)]
 pub struct HudMetrics<'a> {
     pub fps: f32,
@@ -86,6 +94,7 @@ pub struct HudMetrics<'a> {
     pub wireframe: bool,
     pub show_telemetry: bool,
     pub show_crosshair: bool,
+    pub crosshair_mode: CrosshairMode,
     pub dof_active: bool,
     pub menu_open: bool,
     pub menu_panel: [f32; 4],
@@ -101,6 +110,7 @@ pub struct HudSystem {
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    invert_pipeline: vk::Pipeline,
     desc_set: vk::DescriptorSet,
     vertex_buffers: [GpuBuffer; FRAMES_IN_FLIGHT],
 }
@@ -200,7 +210,8 @@ impl HudSystem {
         }
         .map_err(|e| EngineError::Vulkan(format!("create hud pipe layout failed: {e}")))?;
 
-        let pipeline = create_hud_pipeline(device, pipeline_layout, swapchain_format)?;
+        let pipeline = create_hud_pipeline(device, pipeline_layout, swapchain_format, false)?;
+        let invert_pipeline = create_hud_pipeline(device, pipeline_layout, swapchain_format, true)?;
         let desc_set = unsafe {
             device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
@@ -254,6 +265,7 @@ impl HudSystem {
             set_layout,
             pipeline_layout,
             pipeline,
+            invert_pipeline,
             desc_set,
             vertex_buffers,
         })
@@ -379,36 +391,57 @@ impl HudSystem {
             }
         }
 
+        let mut invert_verts: Vec<HudVertex> = Vec::with_capacity(64);
         if metrics.show_crosshair {
             let cx = extent.width as f32 * 0.5;
             let cy = extent.height as f32 * 0.5;
-            // Outer dark outline (5x5 px) for contrast against bright sky/snow.
-            push_quad(
-                &mut verts,
-                cx - 2.5,
-                cy - 2.5,
-                5.0,
-                5.0,
-                white_uv,
-                white_uv,
-                [0.02, 0.03, 0.05, 0.65],
-            );
-            // Inner bright center dot (3x3 px), warm-tinted when DoF / focus is active.
-            let dot_col = if metrics.dof_active {
-                [1.0, 0.90, 0.64, 0.95]
-            } else {
-                [0.98, 0.99, 1.0, 0.92]
-            };
-            push_quad(
-                &mut verts,
-                cx - 1.5,
-                cy - 1.5,
-                3.0,
-                3.0,
-                white_uv,
-                white_uv,
-                dot_col,
-            );
+            let white = [1.0, 1.0, 1.0, 1.0];
+            match metrics.crosshair_mode {
+                CrosshairMode::Normal => {
+                    push_quad(
+                        &mut invert_verts,
+                        cx - 1.5,
+                        cy - 1.5,
+                        3.0,
+                        3.0,
+                        white_uv,
+                        white_uv,
+                        white,
+                    );
+                }
+                CrosshairMode::Interactable | CrosshairMode::Holding => {
+                    let (r, len) = if metrics.crosshair_mode == CrosshairMode::Holding {
+                        (6.0_f32, 4.0_f32)
+                    } else {
+                        (9.0_f32, 5.0_f32)
+                    };
+                    let t = 2.0_f32;
+                    let corners = [
+                        (cx - r, cy - r, 1.0_f32, 1.0_f32),
+                        (cx + r, cy - r, -1.0_f32, 1.0_f32),
+                        (cx - r, cy + r, 1.0_f32, -1.0_f32),
+                        (cx + r, cy + r, -1.0_f32, -1.0_f32),
+                    ];
+                    for (kx, ky, sx, sy) in corners {
+                        let hx = if sx > 0.0 { kx } else { kx - len };
+                        let hy = if sy > 0.0 { ky } else { ky - t };
+                        let vx = if sx > 0.0 { kx } else { kx - t };
+                        let vy = if sy > 0.0 { ky } else { ky - len };
+                        push_quad(&mut invert_verts, hx, hy, len, t, white_uv, white_uv, white);
+                        push_quad(&mut invert_verts, vx, vy, t, len, white_uv, white_uv, white);
+                    }
+                    push_quad(
+                        &mut invert_verts,
+                        cx - 1.5,
+                        cy - 1.5,
+                        3.0,
+                        3.0,
+                        white_uv,
+                        white_uv,
+                        white,
+                    );
+                }
+            }
         }
 
         for label in metrics.labels {
@@ -562,9 +595,11 @@ impl HudSystem {
             }
         }
 
-        if verts.len() > MAX_HUD_VERTS {
-            verts.truncate(MAX_HUD_VERTS);
-        }
+        let normal_count = verts.len().min(MAX_HUD_VERTS);
+        verts.truncate(normal_count);
+        let remaining = MAX_HUD_VERTS.saturating_sub(normal_count);
+        let invert_count = invert_verts.len().min(remaining);
+        verts.extend_from_slice(&invert_verts[..invert_count]);
         self.vertex_buffers[frame_idx].write_slice(&verts)?;
 
         let color_att = [vk::RenderingAttachmentInfo::default()
@@ -617,7 +652,17 @@ impl HudSystem {
                 bytemuck::bytes_of(&push),
             );
             device.cmd_bind_vertex_buffers(cmd, 0, &[self.vertex_buffers[frame_idx].buffer], &[0]);
-            device.cmd_draw(cmd, verts.len() as u32, 1, 0, 0);
+            if normal_count > 0 {
+                device.cmd_draw(cmd, normal_count as u32, 1, 0, 0);
+            }
+            if invert_count > 0 {
+                device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.invert_pipeline,
+                );
+                device.cmd_draw(cmd, invert_count as u32, 1, normal_count as u32, 0);
+            }
             device.cmd_end_rendering(cmd);
         }
         Ok(())
@@ -633,6 +678,7 @@ impl HudSystem {
             vb.destroy(device, allocator, budget);
         }
         unsafe {
+            device.destroy_pipeline(self.invert_pipeline, None);
             device.destroy_pipeline(self.pipeline, None);
             device.destroy_pipeline_layout(self.pipeline_layout, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
@@ -803,6 +849,7 @@ fn create_hud_pipeline(
     device: &ash::Device,
     layout: vk::PipelineLayout,
     color_format: vk::Format,
+    invert: bool,
 ) -> Result<vk::Pipeline, EngineError> {
     let vert = create_shader_module(device, HUD_VERT_SPV)?;
     let frag = create_shader_module(device, HUD_FRAG_SPV)?;
@@ -856,15 +903,27 @@ fn create_hud_pipeline(
     let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
-    let blend_att = [vk::PipelineColorBlendAttachmentState::default()
-        .blend_enable(true)
-        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-        .color_blend_op(vk::BlendOp::ADD)
-        .src_alpha_blend_factor(vk::BlendFactor::ONE)
-        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-        .alpha_blend_op(vk::BlendOp::ADD)
-        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let blend_att = if invert {
+        [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE_MINUS_DST_COLOR)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)]
+    } else {
+        [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)]
+    };
     let color_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
     let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);

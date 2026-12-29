@@ -1,6 +1,7 @@
 #version 460
 
 #include "frame_constants.glsl"
+#include "shadow_constants.glsl"
 
 layout(location = 0) in vec3 i_pos;
 layout(location = 1) in vec3 i_normal;
@@ -27,6 +28,28 @@ layout(std430, set = 0, binding = 5) readonly buffer InstanceBuf {
 } u_instances;
 
 void main() {
+    // Emissive 3D sphere bodies for dynamic point lights (sentinel uv.x < -8.0).
+    if (i_uv.x < -8.0) {
+        vec4 pos_rad = u_shadow.point_lights_pos_rad[gl_InstanceIndex];
+        vec4 col_int = u_shadow.point_lights_col_int[gl_InstanceIndex];
+        if (col_int.w <= 0.001) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+        }
+        vec3 wp = pos_rad.xyz + i_pos * 0.28;
+        v_world_pos = wp;
+        v_normal = normalize(i_normal);
+        v_color = col_int.rgb;
+        v_archetype = 9.0;
+        v_crown_ao = col_int.w;
+        v_local_pos = i_pos;
+        v_tip_weight = 1.0;
+        v_uv = i_uv;
+        v_biome_var = 0.0;
+        gl_Position = u_frame.view_proj * vec4(wp, 1.0);
+        return;
+    }
+
     FoliageInstance inst = u_instances.instances[gl_InstanceIndex];
     vec3 base_pos = inst.pos_scale.xyz;
     float scale = inst.pos_scale.w;

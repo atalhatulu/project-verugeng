@@ -16,7 +16,7 @@ use crate::core::config::EngineConfig;
 use crate::core::error::EngineError;
 use crate::gfx::gpu_types::FrameUniforms;
 use crate::gfx::vulkan::VulkanRenderer;
-use crate::gfx::vulkan::hud::{HudLabel, HudMenuItem, HudMetrics};
+use crate::gfx::vulkan::hud::{CrosshairMode, HudLabel, HudMenuItem, HudMetrics};
 use crate::scene::world::SceneState;
 
 pub struct RunOutcome {
@@ -505,6 +505,13 @@ impl ApplicationHandler for VerugengApp {
                         wireframe: self.scene.wireframe_mode,
                         show_telemetry: self.scene.show_hud,
                         show_crosshair: self.scene.show_crosshair,
+                        crosshair_mode: if self.scene.held_light.is_some() {
+                            CrosshairMode::Holding
+                        } else if self.scene.hovered_light.is_some() {
+                            CrosshairMode::Interactable
+                        } else {
+                            CrosshairMode::Normal
+                        },
                         dof_active: self.scene.is_dof_active(),
                         menu_open: self.scene.show_menu,
                         menu_panel,
@@ -583,6 +590,8 @@ enum MenuAction {
     ToggleWireframe,
     ToggleWindStorm,
     CycleClouds,
+    TogglePointLights,
+    SpawnLight,
     CycleDebugView,
     CycleTimeSpeed,
     SetTime(f64),
@@ -757,6 +766,26 @@ fn build_menu_items(
     push_btn(
         &mut items,
         &mut y,
+        "SCENE LIGHTS",
+        on_off(scene.point_lights_enabled),
+        scene.point_lights_enabled,
+        MenuAction::TogglePointLights,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "SPAWN LIGHT [L]",
+        format!(
+            "{}/{}",
+            scene.point_lights.len(),
+            crate::scene::world::MAX_POINT_LIGHTS
+        ),
+        !scene.point_lights.is_empty(),
+        MenuAction::SpawnLight,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
         "DEBUG VIEW",
         scene.debug_view.label().to_string(),
         scene.debug_view != crate::scene::world::DebugViewMode::Off,
@@ -851,6 +880,12 @@ fn apply_menu_action(action: MenuAction, scene: &mut SceneState) -> bool {
         }
         MenuAction::CycleClouds => {
             scene.cloud_preset = scene.cloud_preset.next();
+        }
+        MenuAction::TogglePointLights => {
+            scene.toggle_point_lights();
+        }
+        MenuAction::SpawnLight => {
+            scene.spawn_camera_light();
         }
         MenuAction::CycleDebugView => {
             scene.debug_view = scene.debug_view.next();
