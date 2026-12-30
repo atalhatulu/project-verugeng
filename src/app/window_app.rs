@@ -15,8 +15,8 @@ use crate::core::clock::FixedStepClock;
 use crate::core::config::EngineConfig;
 use crate::core::error::EngineError;
 use crate::gfx::gpu_types::FrameUniforms;
-use crate::gfx::vulkan::VulkanRenderer;
 use crate::gfx::vulkan::hud::{CrosshairMode, HudLabel, HudMenuItem, HudMetrics};
+use crate::gfx::vulkan::{ScreenshotTarget, VulkanRenderer};
 use crate::scene::world::SceneState;
 
 pub struct RunOutcome {
@@ -36,8 +36,12 @@ pub fn run_windowed(
     enable_dof: bool,
     walk_mode: bool,
     no_crosshair: bool,
+    no_hud: bool,
+    no_lights: bool,
     open_menu: bool,
     debug_view: Option<crate::scene::world::DebugViewMode>,
+    initial_season: Option<crate::scene::world::Season>,
+    initial_weather: Option<crate::scene::world::WeatherPreset>,
 ) -> Result<RunOutcome, EngineError> {
     config.validate()?;
     let event_loop =
@@ -60,11 +64,23 @@ pub fn run_windowed(
     if no_crosshair {
         scene.show_crosshair = false;
     }
+    if no_hud {
+        scene.show_hud = false;
+    }
+    if no_lights {
+        scene.point_lights_enabled = false;
+    }
     if open_menu {
         scene.show_menu = true;
     }
     if let Some(dv) = debug_view {
         scene.debug_view = dv;
+    }
+    if let Some(season) = initial_season {
+        scene.set_season(season);
+    }
+    if let Some(weather) = initial_weather {
+        scene.set_weather_immediate(weather);
     }
     let mut app = VerugengApp {
         config,
@@ -73,6 +89,7 @@ pub fn run_windowed(
         camera_override,
         walk_mode,
         screenshot_taken: false,
+        pending_clipboard_shot: false,
         window: None,
         renderer: None,
         scene,
@@ -125,6 +142,7 @@ struct VerugengApp {
     camera_override: Option<([f32; 3], f32, f32)>,
     walk_mode: bool,
     screenshot_taken: bool,
+    pending_clipboard_shot: bool,
     window: Option<Window>,
     renderer: Option<VulkanRenderer>,
     scene: SceneState,
@@ -328,6 +346,9 @@ impl ApplicationHandler for VerugengApp {
                             log::error!("shader hot-reload failed (keeping previous):\n{err}");
                         }
                     }
+                    KeyAction::ScreenshotClipboard => {
+                        self.pending_clipboard_shot = true;
+                    }
                     KeyAction::ToggleHud | KeyAction::None => {}
                 }
             }
@@ -522,12 +543,15 @@ impl ApplicationHandler for VerugengApp {
 
                     let next_frame_num = self.total_frames + 1;
                     let target_shot_frame = self.smoke_frames.unwrap_or(5);
-                    let take_shot = if !self.screenshot_taken
+                    let take_shot = if self.pending_clipboard_shot {
+                        self.pending_clipboard_shot = false;
+                        Some(ScreenshotTarget::Clipboard)
+                    } else if !self.screenshot_taken
                         && self.screenshot_path.is_some()
                         && next_frame_num >= target_shot_frame
                     {
                         self.screenshot_taken = true;
-                        self.screenshot_path.as_deref()
+                        self.screenshot_path.as_deref().map(ScreenshotTarget::File)
                     } else {
                         None
                     };
@@ -590,6 +614,8 @@ enum MenuAction {
     ToggleWireframe,
     ToggleWindStorm,
     CycleClouds,
+    CycleSeason,
+    CycleWeather,
     TogglePointLights,
     SpawnLight,
     CycleDebugView,
@@ -766,6 +792,22 @@ fn build_menu_items(
     push_btn(
         &mut items,
         &mut y,
+        "SEASON",
+        scene.season.label().to_string(),
+        scene.season != crate::scene::world::Season::Summer,
+        MenuAction::CycleSeason,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "WEATHER",
+        scene.weather.label().to_string(),
+        scene.weather != crate::scene::world::WeatherPreset::Clear,
+        MenuAction::CycleWeather,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
         "SCENE LIGHTS",
         on_off(scene.point_lights_enabled),
         scene.point_lights_enabled,
@@ -880,6 +922,14 @@ fn apply_menu_action(action: MenuAction, scene: &mut SceneState) -> bool {
         }
         MenuAction::CycleClouds => {
             scene.cloud_preset = scene.cloud_preset.next();
+        }
+        MenuAction::CycleSeason => {
+            scene.set_season(scene.season.next());
+        }
+        MenuAction::CycleWeather => {
+            let next_w = scene.weather.next();
+            scene.weather = next_w;
+            scene.wind_storm_mode = next_w == crate::scene::world::WeatherPreset::Storm;
         }
         MenuAction::TogglePointLights => {
             scene.toggle_point_lights();

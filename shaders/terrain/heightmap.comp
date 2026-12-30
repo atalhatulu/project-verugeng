@@ -143,5 +143,17 @@ void main() {
     float island_mask = 1.0 - smoothstep(0.34, 0.465, edge_r);
     float ocean_floor = max(water_level - 42.0, 5.0);
     height_m = mix(ocean_floor, height_m, island_mask);
+
+    // Multi-scale underwater bathymetry (sandbanks, rocky reef ridges, dune swells)
+    // masked strictly below the shoreline so above-water terrain stays unchanged.
+    float uw_mask = smoothstep(water_level - 0.6, water_level - 7.5, height_m);
+    if (uw_mask > 0.001) {
+        float sb_banks = (alpine_fbm(wp * 4.2 + vec2(11.3, 5.7), 4) - 0.5) * 7.5;
+        float sb_reefs = (ridged_mf(wp * 8.5 + vec2(2.9, 14.1), 4) - 0.42) * 5.2;
+        float sb_dunes = (alpine_fbm(wp * 16.0 + vec2(7.1, 3.4), 3) - 0.5) * 2.2;
+        height_m += (sb_banks + sb_reefs + sb_dunes) * uw_mask;
+        height_m = clamp(height_m, 4.0, water_level - 0.4);
+    }
+
     imageStore(o_heightmap, coord, vec4(height_m, 0.0, 0.0, 0.0));
 }

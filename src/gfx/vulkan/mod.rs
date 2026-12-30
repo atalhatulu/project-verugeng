@@ -30,7 +30,12 @@ use crate::gfx::budget::{VramBudgetTracker, VramCategory};
 use crate::gfx::gpu_types::{
     AtmosphereUniforms, FrameUniforms, ShadowUniforms, TerrainUniforms, halton_jitter_ndc,
 };
-use crate::gfx::png_writer::write_rgba_png;
+use crate::gfx::png_writer::{copy_png_to_clipboard, encode_rgba_png, write_rgba_png};
+
+pub enum ScreenshotTarget<'a> {
+    File(&'a Path),
+    Clipboard,
+}
 use crate::gfx::vulkan::buffer::GpuBuffer;
 use crate::gfx::vulkan::clouds::CloudSystem;
 use crate::gfx::vulkan::context::VulkanContext;
@@ -338,6 +343,7 @@ impl VulkanRenderer {
             depth.view,
             post.dof_bokeh.view,
             post.dof_focus_buf.buffer,
+            post.froxel_integrated.view,
             post.linear_sampler,
         );
 
@@ -666,6 +672,7 @@ impl VulkanRenderer {
             self.depth.view,
             self.post.dof_bokeh.view,
             self.post.dof_focus_buf.buffer,
+            self.post.froxel_integrated.view,
             self.post.linear_sampler,
         );
 
@@ -677,7 +684,7 @@ impl VulkanRenderer {
         &mut self,
         scene: &SceneState,
         hud_metrics: HudMetrics<'_>,
-        screenshot_path: Option<&Path>,
+        screenshot_target: Option<ScreenshotTarget<'_>>,
     ) -> Result<(), EngineError> {
         let completed = self.sync.completed_timeline_value(&self.context.device)?;
         self.deferred_deletions
@@ -1066,7 +1073,7 @@ impl VulkanRenderer {
 
         // 9. Optional screenshot copy + present transition.
         let mut screenshot_buf =
-            if screenshot_path.is_some() && self.swapchain.supports_transfer_src {
+            if screenshot_target.is_some() && self.swapchain.supports_transfer_src {
                 let byte_len = (extent.width as u64) * (extent.height as u64) * 4;
                 let buf = GpuBuffer::new_host_visible(
                     device,
@@ -1167,7 +1174,7 @@ impl VulkanRenderer {
                 .map_err(|e| EngineError::Vulkan(format!("queue_submit2 failed: {e}")))?;
         }
 
-        if let (Some(path), Some(mut buf)) = (screenshot_path, screenshot_buf.take()) {
+        if let (Some(target), Some(mut buf)) = (screenshot_target, screenshot_buf.take()) {
             let sems = [self.sync.timeline_semaphore];
             let vals = [signal_timeline_value];
             let wait_info = vk::SemaphoreWaitInfo::default()
@@ -1190,17 +1197,30 @@ impl VulkanRenderer {
             for px in bytes.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
-            write_rgba_png(path, extent.width, extent.height, &bytes)?;
+            match target {
+                ScreenshotTarget::File(path) => {
+                    write_rgba_png(path, extent.width, extent.height, &bytes)?;
+                    log::info!(
+                        "Screenshot saved: {} ({}x{})",
+                        path.display(),
+                        extent.width,
+                        extent.height
+                    );
+                }
+                ScreenshotTarget::Clipboard => {
+                    let png = encode_rgba_png(extent.width, extent.height, &bytes)?;
+                    copy_png_to_clipboard(png);
+                    log::info!(
+                        "Screenshot queued for clipboard ({}x{})",
+                        extent.width,
+                        extent.height
+                    );
+                }
+            }
             buf.destroy(
                 &self.context.device,
                 &mut self.context.allocator,
                 &mut self.budget,
-            );
-            log::info!(
-                "Screenshot saved: {} ({}x{})",
-                path.display(),
-                extent.width,
-                extent.height
             );
         }
 

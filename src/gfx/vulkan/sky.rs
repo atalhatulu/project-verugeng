@@ -245,6 +245,7 @@ impl SkySystem {
                 sampler_binding(5, vk::ShaderStageFlags::FRAGMENT),
                 sampler_binding(6, vk::ShaderStageFlags::FRAGMENT),
                 ssbo_binding(7, vk::ShaderStageFlags::FRAGMENT),
+                sampler_binding(8, vk::ShaderStageFlags::FRAGMENT),
             ],
         )?;
         let tonemap_pipeline_layout =
@@ -373,6 +374,7 @@ impl SkySystem {
         depth_view: vk::ImageView,
         dof_bokeh_view: vk::ImageView,
         dof_focus_buf: vk::Buffer,
+        froxel_fog_view: vk::ImageView,
         post_sampler: vk::Sampler,
     ) {
         let bloom_info = [vk::DescriptorImageInfo::default()
@@ -386,6 +388,10 @@ impl SkySystem {
         let dof_bokeh_info = [vk::DescriptorImageInfo::default()
             .sampler(post_sampler)
             .image_view(dof_bokeh_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let froxel_fog_info = [vk::DescriptorImageInfo::default()
+            .sampler(post_sampler)
+            .image_view(froxel_fog_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         let exp_info = [vk::DescriptorBufferInfo::default()
             .buffer(exposure_buf)
@@ -416,6 +422,7 @@ impl SkySystem {
                     .dst_binding(7)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .buffer_info(&dof_focus_info),
+                write_sampler(self.tonemap_sets[i], 8, &froxel_fog_info),
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }

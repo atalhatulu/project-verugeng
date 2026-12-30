@@ -32,8 +32,12 @@ fn main() -> ExitCode {
     let enable_dof = args.iter().any(|a| a == "--dof");
     let walk_mode = args.iter().any(|a| a == "--walk");
     let no_crosshair = args.iter().any(|a| a == "--no-crosshair");
+    let no_hud = args.iter().any(|a| a == "--no-hud");
+    let no_lights = args.iter().any(|a| a == "--no-lights");
     let open_menu = args.iter().any(|a| a == "--menu");
     let debug_view = parse_debug_view(&args);
+    let initial_season = parse_season(&args);
+    let initial_weather = parse_weather(&args);
     match run_windowed(
         config,
         smoke_frames,
@@ -44,8 +48,12 @@ fn main() -> ExitCode {
         enable_dof,
         walk_mode,
         no_crosshair,
+        no_hud,
+        no_lights,
         open_menu,
         debug_view,
+        initial_season,
+        initial_weather,
     ) {
         Ok(outcome) => {
             log::info!(
@@ -82,6 +90,48 @@ fn parse_debug_view(args: &[String]) -> Option<verugeng::scene::world::DebugView
         "rough" | "roughness" => Some(DebugViewMode::Roughness),
         "ao" => Some(DebugViewMode::Ao),
         "wear" | "erosion" => Some(DebugViewMode::Wear),
+        _ => None,
+    }
+}
+
+fn parse_season(args: &[String]) -> Option<verugeng::scene::world::Season> {
+    use verugeng::scene::world::Season;
+    let mut iter = args.iter();
+    let raw = loop {
+        let arg = iter.next()?;
+        if arg == "--season" {
+            break iter.next()?.as_str();
+        }
+        if let Some(rest) = arg.strip_prefix("--season=") {
+            break rest;
+        }
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "spring" => Some(Season::Spring),
+        "summer" => Some(Season::Summer),
+        "autumn" | "fall" => Some(Season::Autumn),
+        "winter" => Some(Season::Winter),
+        _ => None,
+    }
+}
+
+fn parse_weather(args: &[String]) -> Option<verugeng::scene::world::WeatherPreset> {
+    use verugeng::scene::world::WeatherPreset;
+    let mut iter = args.iter();
+    let raw = loop {
+        let arg = iter.next()?;
+        if arg == "--weather" {
+            break iter.next()?.as_str();
+        }
+        if let Some(rest) = arg.strip_prefix("--weather=") {
+            break rest;
+        }
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "clear" => Some(WeatherPreset::Clear),
+        "rain" => Some(WeatherPreset::Rain),
+        "snow" => Some(WeatherPreset::Snow),
+        "storm" => Some(WeatherPreset::Storm),
         _ => None,
     }
 }

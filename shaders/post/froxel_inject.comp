@@ -33,6 +33,31 @@ float hg_phase(float cos_theta, float g) {
     return (1.0 - g2) / (4.0 * PI * pow(denom, 1.5));
 }
 
+float hash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float noise3d(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+    float nx00 = mix(n000, n100, u.x);
+    float nx10 = mix(n010, n110, u.x);
+    float nx01 = mix(n001, n101, u.x);
+    float nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
 float sample_csm_visibility(vec3 world_pos, float dist) {
     int cascade = 2;
     if (dist < u_shadow.cascade_splits_m.x) {
@@ -58,7 +83,10 @@ void main() {
     }
 
     vec2 uv = (vec2(coord.xy) + 0.5) / vec2(size.xy);
-    float slice_t = (float(coord.z) + 0.5) / float(size.z);
+    // Spatiotemporal Z-slice jitter inside each froxel cell to eliminate stair-stepping & sharpen god-rays.
+    float frame_idx = u_frame.jitter_and_dt.w;
+    float jitter = fract(hash31(vec3(vec2(coord.xy), float(coord.z) + frame_idx * 0.61803399)) + 0.5 * fract(frame_idx * 0.75487766));
+    float slice_t = clamp((float(coord.z) + jitter) / float(size.z), 0.001, 1.0);
     float dist = FROXEL_NEAR * pow(FROXEL_FAR / FROXEL_NEAR, slice_t);
 
     vec2 ndc = uv * 2.0 - 1.0;
@@ -71,21 +99,102 @@ void main() {
     float air_haze = 0.00015 * exp(-max(world_pos.y - 180.0, 0.0) * 0.00085);
     float density = valley_mist + air_haze;
 
+    // 3D height-adaptive, domain-warped billowing mist plumes & peak-wrapping clouds.
+    float rain_f = clamp(u_atmo.weather_and_season.y, 0.0, 1.0);
+    float snow_f = clamp(u_atmo.weather_and_season.z, 0.0, 1.0);
+    float precip = max(rain_f, snow_f);
+    if (precip > 0.001 && world_pos.y >= 194.0) {
+        float t_s = u_frame.resolution_and_time.z;
+        vec3 drift = vec3(t_s * 3.8, t_s * 0.25, t_s * 1.6);
+        vec3 warp = vec3(
+            noise3d(world_pos * 0.006 + drift * 0.015),
+            0.0,
+            noise3d(world_pos * 0.006 - drift * 0.012 + 7.3)
+        ) - 0.5;
+        // 3D curl-like fBm advection so mist ribbons swirl naturally around coves and ridges.
+        vec3 base_p = world_pos * 0.0055 + drift * 0.014;
+        float n_a = noise3d(base_p);
+        float n_b = noise3d(base_p + vec3(3.7, 1.9, 7.3));
+        float n_c = noise3d(base_p * 1.9 - vec3(2.1, 4.3, 5.5) + drift * 0.022);
+        vec3 curl_off = vec3(n_b - n_c, (n_c - n_a) * 0.35, n_a - n_b) * 48.0;
+        vec3 adv_p = world_pos + warp * 28.0 + curl_off;
+
+        // Higher-contrast spatial breakup mask carving clear openings along exposed peninsula ridges.
+        float ridge_clear = smoothstep(0.28, 0.72, noise3d(adv_p * vec3(0.0055, 0.014, 0.0055) + vec3(4.2, 0.0, 9.1)));
+
+        // Horizontally stretched strata noise so mist forms thin natural ribbons, not round blobs.
+        vec3 strata_p = adv_p * vec3(0.007, 0.028, 0.007);
+        float wisp_lake = noise3d(strata_p * 1.45 + drift * 0.030) * 0.58
+                        + noise3d(strata_p * 3.10 - drift * 0.050 + 4.7) * 0.42;
+        float wisp_lo = noise3d(strata_p + drift * 0.022) * 0.62
+                      + noise3d(strata_p * 2.25 - drift * 0.038) * 0.38;
+        float wisp_hi = noise3d(strata_p * 0.72 + drift * 0.016 + 3.1) * 0.60
+                      + noise3d(strata_p * 1.65 - drift * 0.025) * 0.40;
+
+        // Layer 1: Subtle low-lying lake mist ribbon (y = 194.5..226 m).
+        float lake_env = smoothstep(194.5, 206.0, world_pos.y)
+                       * exp(-max(world_pos.y - 198.0, 0.0) * 0.048)
+                       * (1.0 - smoothstep(216.0, 226.0, world_pos.y))
+                       * smoothstep(75.0, 145.0, dist);
+        float plume_lake = smoothstep(0.42, 0.84, wisp_lake) * 0.0028 * mix(0.45, 1.0, ridge_clear) * precip;
+
+        // Layer 2: Soft valley-to-slope ground-contact mist (y = 195..275 m) preserving ridge openings.
+        float ground_contact = smoothstep(195.0, 212.0, world_pos.y)
+                             * exp(-max(world_pos.y - 210.0, 0.0) * 0.022);
+        float valley_env = ground_contact
+                         * (1.0 - smoothstep(252.0, 275.0, world_pos.y))
+                         * smoothstep(80.0, 155.0, dist);
+        float ridge_thin = mix(1.0, 0.45, smoothstep(235.0, 275.0, world_pos.y));
+        float plume_valley = smoothstep(0.40, 0.84, wisp_lo) * 0.0054 * ridge_thin * ridge_clear * precip;
+
+        // Layer 3: Broken wispy mountain cloud tendrils above y > 320 m (no flat fog ceiling).
+        float hi_alt_fade = exp(-max(world_pos.y - 310.0, 0.0) * 0.0085);
+        float saddle_env = smoothstep(260.0, 320.0, world_pos.y)
+                         * hi_alt_fade
+                         * smoothstep(190.0, 370.0, dist);
+        float tendril_break = smoothstep(0.50, 0.88, wisp_hi) * smoothstep(0.32, 0.78, ridge_clear);
+        float plume_saddle = tendril_break * 0.0048 * precip;
+
+        // Faster altitude-based falloff for uniform haze so high peaks emerge organically.
+        float depth_soft = 0.00014 * precip * smoothstep(95.0, 280.0, dist)
+                         * exp(-max(world_pos.y - 220.0, 0.0) * 0.0065);
+        density += lake_env * plume_lake + valley_env * plume_valley + saddle_env * plume_saddle + depth_soft;
+    }
+
     vec3 sun_dir = normalize(u_frame.sun_dir_and_intensity.xyz);
     vec3 moon_dir = normalize(-sun_dir);
     float sun_above = smoothstep(-0.02, 0.03, sun_dir.y);
     float low_sun = smoothstep(0.35, 0.02, sun_dir.y) * sun_above;
     float moon_weight = smoothstep(0.05, -0.08, sun_dir.y) * max(moon_dir.y, 0.0);
     float vis = sample_csm_visibility(world_pos, dist);
+    float vis_ms = mix(0.20, 1.0, vis);
     float r_cam = u_atmo.radii_km.x + max(world_pos.y * 0.001, 0.002);
     vec3 sun_t = texture(u_transmittance, transmittance_uv(r_cam, sun_dir.y)).rgb;
-    float phase = min(hg_phase(dot(rd, sun_dir), 0.62), 1.8);
-    float moon_phase = min(hg_phase(dot(rd, moon_dir), 0.58), 1.6);
+    float cos_sun = dot(rd, sun_dir);
+    float cos_moon = dot(rd, moon_dir);
+    // Dual-lobe multiple-scattering phase (back-scatter + forward-scatter peak) softened under overcast.
+    float fwd_g = mix(0.72, 0.38, precip);
+    float phase = min(mix(hg_phase(cos_sun, -0.22), hg_phase(cos_sun, fwd_g), 0.68), 2.2);
+    float moon_phase = min(mix(hg_phase(cos_moon, -0.20), hg_phase(cos_moon, 0.68), 0.68), 1.8);
 
     vec3 sky_amb = texture(u_sky_view, sky_view_uv(vec3(rd.x, max(rd.y, 0.06), rd.z))).rgb;
-    vec3 direct_scatter = sun_t * vis * phase * mix(0.88, 1.55, low_sun) * sun_above
-        + vec3(0.22, 0.32, 0.56) * vis * moon_phase * 0.90 * moon_weight;
-    vec3 in_scatter = (direct_scatter + sky_amb * 0.42) * density;
+    float amb_mul = 0.42;
+    if (precip > 0.001) {
+        float day_k = smoothstep(-0.08, 0.22, sun_dir.y);
+        float elev_t = smoothstep(195.0, 440.0, world_pos.y);
+        vec3 rain_mist = mix(vec3(0.72, 0.73, 0.75), vec3(0.84, 0.85, 0.87), elev_t);
+        vec3 snow_mist = mix(vec3(0.76, 0.78, 0.81), vec3(0.88, 0.89, 0.91), elev_t);
+        vec3 fog_day = mix(snow_mist, rain_mist, smoothstep(0.0, 0.2, rain_f));
+        vec3 fog_night = vec3(0.020, 0.026, 0.036);
+        sky_amb = mix(sky_amb, mix(fog_night, fog_day, day_k), precip * 0.92);
+        // Subtle CSM shadowing on indirect overcast mist so slopes/valleys retain depth.
+        float indirect_vis = mix(0.74, 1.0, vis);
+        amb_mul = mix(0.42, 0.94 * indirect_vis, precip);
+    }
+    vec3 direct_scatter = (sun_t * vis_ms * phase * mix(0.95, 1.85, low_sun) * sun_above
+        + vec3(0.22, 0.32, 0.56) * vis_ms * moon_phase * 0.95 * moon_weight)
+        * (1.0 - precip * 0.82);
+    vec3 in_scatter = (direct_scatter + sky_amb * amb_mul) * density;
 
     // External dynamic HDR point lights: volumetric mist halo + glowing emissive orb core.
     for (int pli = 0; pli < MAX_POINT_LIGHTS; pli++) {

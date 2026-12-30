@@ -223,8 +223,18 @@ void main() {
         water_depth = max(v_world_pos.y - bed_pos.y, 0.0);
     }
 
-    // Distance-faded delicate capillary wind ripples so reflections stay crisp.
-    float ripple_fade = mix(0.32, 0.56, 1.0 - smoothstep(150.0, 1800.0, dist));
+    // Distance-faded delicate capillary wind ripples; couple perturbation to wind + local froxel fog
+    // so open breezy water stays crisp while foggy coves soften naturally.
+    float precip_w_top = clamp(max(u_atmo.weather_and_season.y, u_atmo.weather_and_season.z), 0.0, 1.0);
+    float froxel_z = clamp(log(max(dist, FROXEL_NEAR) / FROXEL_NEAR) / log(FROXEL_FAR / FROXEL_NEAR), 0.0, 1.0);
+    vec4 fog_vol = texture(u_froxel_fog, vec3(screen_uv, froxel_z));
+    float local_fog = clamp(1.0 - fog_vol.a, 0.0, 1.0);
+    // Boost multi-scale wind capillary ripples across open water (dist > 25 m) so open-lake
+    // reflections break up naturally instead of looking like a flat mirror.
+    float open_wind_boost = mix(1.0, 1.32, smoothstep(25.0, 160.0, dist) * (1.0 - local_fog * 0.6));
+    float ripple_fade = mix(0.34, 0.62, 1.0 - smoothstep(150.0, 1800.0, dist))
+        * mix(1.0, 1.50, clamp(precip_w_top + local_fog * 0.65, 0.0, 1.0))
+        * open_wind_boost;
     vec2 wind_xz = v_world_pos.xz * vec2(1.0, 1.65);
     vec2 p1 = wind_xz * 0.55 + vec2(time_s * 0.32, time_s * 0.14);
     vec2 p2 = wind_xz * 1.15 + vec2(-time_s * 0.24, time_s * 0.28);
@@ -237,12 +247,33 @@ void main() {
         + (ripple_fbm(p3 + vec2(0.0, 0.04)) - ripple_fbm(p3)) * 0.45;
     vec3 n = normalize(v_normal + vec3(rx, 0.0, rz) * ripple_fade);
 
+    // Expanding concentric raindrop impact ripples when raining.
+    float rain_f = u_atmo.weather_and_season.y;
+    if (ro.y >= v_world_pos.y && rain_f > 0.01 && dist < 85.0) {
+        vec2 r_cell = v_world_pos.xz * 0.72;
+        vec2 ci = floor(r_cell);
+        vec2 cf = fract(r_cell) - 0.5;
+        float h_seed = hash21(ci);
+        float t_drop = fract(time_s * 1.45 + h_seed);
+        float d_drop = length(cf);
+        float ring = sin((d_drop - t_drop * 0.45) * 46.0)
+            * exp(-abs(d_drop - t_drop * 0.45) * 20.0)
+            * (1.0 - t_drop);
+        float r_fade = rain_f * (1.0 - smoothstep(32.0, 85.0, dist)) * 0.52;
+        vec2 r_dir = cf / max(d_drop, 0.02);
+        n = normalize(n + vec3(r_dir.x, 0.0, r_dir.y) * ring * r_fade);
+    }
+
+    bool underwater = ro.y < v_world_pos.y;
+
     // Refraction with fallback if perturbed sample hits above-water terrain or foreground occluders.
     vec2 refr_offset = n.xz * 0.018 * clamp(water_depth * 0.25, 0.0, 1.0);
     vec2 refr_uv = clamp(screen_uv + refr_offset, vec2(0.0), vec2(1.0));
-    float refr_d = texelFetch(u_depth, clamp(ivec2(refr_uv * vec2(depth_size)), ivec2(0), depth_size - 1), 0).r;
-    if (refr_d <= 1e-6 || refr_d > gl_FragCoord.z || reconstruct_world(refr_uv, refr_d).y > v_world_pos.y) {
-        refr_uv = screen_uv;
+    if (!underwater) {
+        float refr_d = texelFetch(u_depth, clamp(ivec2(refr_uv * vec2(depth_size)), ivec2(0), depth_size - 1), 0).r;
+        if (refr_d <= 1e-6 || refr_d > gl_FragCoord.z || reconstruct_world(refr_uv, refr_d).y > v_world_pos.y) {
+            refr_uv = screen_uv;
+        }
     }
     vec3 bed_color = texture(u_scene_color, refr_uv).rgb;
 
@@ -255,19 +286,80 @@ void main() {
     // Beer-Lambert absorption for clear emerald-turquoise shallows -> deep alpine blue.
     vec3 absorption = exp(-water_depth * vec3(0.55, 0.19, 0.22));
     float water_light = clamp(max(l.y, 0.0) * 2.2, 0.0, 1.0) * sun_above + 0.06 * moon_weight + 0.015;
-    vec3 deep_scatter = vec3(0.004, 0.022, 0.032) * water_light;
+    vec3 deep_scatter = mix(vec3(0.004, 0.022, 0.032), vec3(0.006, 0.013, 0.016), precip_w_top * 0.92) * water_light;
     vec3 refracted = mix(deep_scatter, bed_color, absorption);
 
-    bool underwater = ro.y < v_world_pos.y;
     vec3 color;
     float shadow = sample_csm_shadow(v_world_pos, dist);
     if (underwater) {
-        n = -n;
-        float cos_theta = max(dot(n, v), 0.0);
-        float snell = smoothstep(0.58, 0.74, cos_theta);
-        vec3 tir_col = vec3(0.012, 0.048, 0.068) * water_light;
-        vec3 transmit_col = bed_color * vec3(0.65, 0.88, 0.92);
-        color = mix(tir_col, transmit_col, snell) * exp(-dist * vec3(0.14, 0.05, 0.03));
+        // Continuous liquid-mirror underside ceiling with zero critical-angle ring
+        // and no spotted noise — smoothly blends sky refraction into wave reflection.
+        vec3 n_dn = normalize(-v_normal - vec3(rx, 0.0, rz) * 1.35);
+        float cos_theta = max(dot(n_dn, v), 0.0);
+        float grazing = pow(1.0 - cos_theta, 2.0);
+        float refl_mix = clamp(0.16 + 0.68 * grazing, 0.16, 0.84);
+
+        // Refracted outside world with chromatic dispersion across all viewing angles.
+        vec2 uw_refr_off = n_dn.xz * 0.062 * (1.0 - cos_theta * 0.42);
+        vec2 uv_r = clamp(screen_uv + uw_refr_off * 0.92, vec2(0.002), vec2(0.998));
+        vec2 uv_g = clamp(screen_uv + uw_refr_off, vec2(0.002), vec2(0.998));
+        vec2 uv_b = clamp(screen_uv + uw_refr_off * 1.08, vec2(0.002), vec2(0.998));
+        vec3 transmit_col = vec3(
+            texture(u_scene_color, uv_r).r,
+            texture(u_scene_color, uv_g).g,
+            texture(u_scene_color, uv_b).b
+        ) * vec3(0.76, 0.94, 0.98);
+
+        // Bright refracted Sun & Moon disc shimmer shining down through the ripples.
+        vec3 refr_ray = normalize(mix(-v, refract(-v, n_dn, 1.333), 0.65));
+        float sun_win = pow(max(dot(refr_ray, l), 0.0), 42.0) * 3.8 + pow(max(dot(refr_ray, l), 0.0), 220.0) * 12.0;
+        float moon_win = pow(max(dot(refr_ray, moon_dir), 0.0), 64.0) * 1.4 * moon_weight;
+        float r_cam = u_atmo.radii_km.x + max(v_world_pos.y * 0.001, 0.002);
+        vec3 sun_t = texture(u_transmittance, transmittance_uv(r_cam, l.y)).rgb;
+        transmit_col += sun_t * min(sun_win, 12.0) * sun_above + vec3(0.32, 0.46, 0.78) * moon_win;
+
+        // Smooth wave-slope-driven water reflection (replaces spotted TIR noise).
+        float wave_slope = clamp(length(n_dn.xz) * 2.4, 0.0, 1.0);
+        vec3 water_refl = mix(vec3(0.010, 0.044, 0.068), vec3(0.032, 0.125, 0.165), wave_slope) * water_light;
+        color = mix(transmit_col, water_refl, refl_mix);
+
+        // Continuous glossy wave highlights across all angles (including straight overhead).
+        vec3 sky_h = normalize(normalize(vec3(l.x, 0.88, l.z)) + v);
+        float crest_sheen = pow(max(dot(n_dn, sky_h), 0.0), 36.0) * 0.24
+            + pow(max(dot(n_dn, sky_h), 0.0), 180.0) * 1.35;
+        float overhead_rip = wave_slope * 0.18 * (1.0 - grazing * 0.5);
+        color += (vec3(0.76, 0.92, 0.98) * 0.65 + sun_t * 0.35)
+            * (crest_sheen + overhead_rip) * water_light * sun_above;
+
+        // Reflected dynamic point lights on the underside of the water ripples.
+        for (int pli = 0; pli < MAX_POINT_LIGHTS; pli++) {
+            vec4 col_int = u_shadow.point_lights_col_int[pli];
+            if (col_int.w <= 0.001) continue;
+            vec4 pos_rad = u_shadow.point_lights_pos_rad[pli];
+            vec3 to_l = pos_rad.xyz - v_world_pos;
+            float d2 = dot(to_l, to_l);
+            float rad = max(pos_rad.w, 0.1) * 1.4;
+            if (d2 >= rad * rad) continue;
+            float d = sqrt(d2);
+            vec3 pl = to_l / max(d, 1e-4);
+            float win = clamp(1.0 - pow(d / rad, 4.0), 0.0, 1.0);
+            float att = (win * win) / (d2 + 1.2);
+            vec3 ph = normalize(pl + v);
+            float p_ndh = max(dot(n_dn, ph), 0.0);
+            float p_spec = pow(p_ndh, 96.0) * 3.8 + pow(p_ndh, 18.0) * 0.45;
+            color += col_int.rgb * col_int.w * att * p_spec;
+        }
+
+        // Richer oceanic Beer-Lambert distance fog matching clipmap.frag (turquoise day -> indigo night).
+        vec3 uw_trans = exp(-dist * vec3(0.046, 0.016, 0.010));
+        float fwd_sun = pow(max(dot(-v, l), 0.0), 3.0) * sun_above;
+        float fwd_moon = pow(max(dot(-v, moon_dir), 0.0), 3.0) * moon_weight;
+        vec3 day_uw_fog = mix(vec3(0.006, 0.028, 0.050), vec3(0.016, 0.072, 0.098), clamp(-v.y * 0.5 + 0.5, 0.0, 1.0))
+            + vec3(0.020, 0.068, 0.082) * fwd_sun;
+        vec3 night_uw_fog = mix(vec3(0.008, 0.018, 0.048), vec3(0.016, 0.036, 0.082), clamp(-v.y * 0.5 + 0.5, 0.0, 1.0))
+            + vec3(0.022, 0.045, 0.092) * fwd_moon;
+        vec3 uw_fog = mix(day_uw_fog, night_uw_fog, night) * water_light;
+        color = color * uw_trans + uw_fog * (vec3(1.0) - uw_trans);
     } else {
         // Schlick Fresnel + binary-refined SSR + sky & cloud reflection fallback.
         float cos_theta = max(dot(n, v), 0.0);
@@ -308,10 +400,23 @@ void main() {
             }
         }
 
+        if (precip_w_top > 0.001) {
+            float day_k = smoothstep(-0.08, 0.22, l.y);
+            // Bright overcast silver-grey sky fallback; keep SSR + heightmap pine/cliff reflections crisp.
+            vec3 overcast_sky = vec3(0.48, 0.52, 0.56) * day_k;
+            sky_refl = mix(sky_refl, overcast_sky, precip_w_top * 0.55);
+        }
         vec4 hm_refl = trace_heightmap_reflection(v_world_pos, refl_dir, l, sun_t, night);
         vec3 env_refl = mix(sky_refl, hm_refl.rgb, hm_refl.a * smoothstep(0.20, 1.8, water_depth));
         vec4 ssr = trace_ssr(v_world_pos, refl_dir, dist, v_world_pos.y);
         vec3 reflected = mix(env_refl, ssr.rgb, ssr.a * 0.94);
+        if (precip_w_top > 0.001) {
+            float day_k = smoothstep(-0.08, 0.22, l.y);
+            // Only apply gentle distance mist matting beyond 180 m so near/mid reflections stay sharp.
+            float refl_dist_matte = smoothstep(180.0, 950.0, dist);
+            vec3 overcast_mist = vec3(0.42, 0.46, 0.50) * day_k;
+            reflected = mix(reflected, overcast_mist, refl_dist_matte * 0.38 * precip_w_top);
+        }
 
         // Sun specular glint modulated by CSM and cloud shadows.
         if (l.y > 0.05) {
@@ -323,18 +428,28 @@ void main() {
 
         vec3 h = normalize(l + v);
         float ndh = max(dot(n, h), 0.0);
-        float spec_glint = (pow(ndh, 160.0) * 6.5 + pow(ndh, 640.0) * 22.0) * shadow * sun_above;
-        spec_glint = min(spec_glint, 16.0);
+        // Dual-lobe sun sparkle: broad wave sheen + sharp capillary facet glitter (AgX-safe clamp).
+        float spec_glint = (pow(ndh, 52.0) * 1.15 + pow(ndh, 420.0) * 20.0) * shadow * sun_above;
+        spec_glint = min(spec_glint, 18.0);
         vec3 sun_spec = sun_t * spec_glint;
         if (moon_weight > 0.001) {
             vec3 mh = normalize(moon_dir + v);
             float m_ndh = max(dot(n, mh), 0.0);
-            sun_spec += vec3(0.35, 0.48, 0.78) * pow(m_ndh, 240.0) * 2.2 * moon_weight * shadow;
+            float m_spec = pow(m_ndh, 64.0) * 0.45 + pow(m_ndh, 320.0) * 2.8;
+            sun_spec += vec3(0.35, 0.48, 0.78) * m_spec * moon_weight * shadow;
         }
 
-        color = mix(refracted, reflected, clamp(fresnel, 0.02, 0.88)) + sun_spec;
+        float refl_fresnel = clamp(fresnel, 0.02, 0.88);
+        float mist_refl_atten = mix(1.0, 0.55, local_fog);
+        color = mix(refracted, reflected, refl_fresnel * mist_refl_atten) + sun_spec * mix(1.0, 0.08, precip_w_top) * mist_refl_atten;
+        // Under overcast precipitation, pull lake saturation ~30% down toward cold steel grey-blue.
+        if (precip_w_top > 0.001) {
+            float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+            vec3 steel_tint = vec3(0.86, 0.96, 1.06) * luma;
+            color = mix(color, steel_tint, 0.30 * precip_w_top);
+        }
 
-        // External dynamic HDR point light reflections on water ripples.
+        // External dynamic HDR point light dual-lobe reflections on water ripples.
         for (int pli = 0; pli < MAX_POINT_LIGHTS; pli++) {
             vec4 col_int = u_shadow.point_lights_col_int[pli];
             if (col_int.w <= 0.001) continue;
@@ -349,15 +464,17 @@ void main() {
             float att = (win * win) / (d2 + 1.2);
             vec3 ph = normalize(pl + v);
             float p_ndh = max(dot(n, ph), 0.0);
-            float p_spec = pow(p_ndh, 120.0) * 3.5 + max(dot(n, pl), 0.0) * 0.18;
+            float p_spec = (pow(p_ndh, 180.0) * 5.2 + pow(p_ndh, 24.0) * 0.95) * mix(0.35, 1.0, fresnel)
+                + max(dot(n, pl), 0.0) * 0.14;
             color += col_int.rgb * col_int.w * att * p_spec;
         }
     }
 
-    // Seamless water-edge feather blending smoothly into the wet pebble shoreline.
-    float edge_blend = smoothstep(0.0, 0.18, water_depth);
-    color = mix(bed_color, color, edge_blend);
     if (!underwater) {
+        // Seamless water-edge feather blending smoothly into the wet pebble shoreline.
+        float edge_blend = smoothstep(0.0, 0.18, water_depth);
+        color = mix(bed_color, color, edge_blend);
+
         float depth_aa = max(fwidth(water_depth), 0.05);
         float foam_noise = ripple_fbm(v_world_pos.xz * 0.52 + vec2(time_s * 0.18, -time_s * 0.12));
         float foam_fine = noise2d(v_world_pos.xz * 1.65 - vec2(time_s * 0.10, time_s * 0.08));
@@ -371,19 +488,44 @@ void main() {
         vec3 foam_night = vec3(0.06, 0.09, 0.15) * max(moon_weight, 0.25);
         vec3 foam_col = mix(foam_night, foam_day, sun_above);
         color = mix(color, foam_col, clamp(shore_foam + crest_foam, 0.0, 0.52));
+
+        // Froxel volumetric fog integration (sampled earlier for local_fog coupling).
+        color = color * fog_vol.a + fog_vol.rgb;
+
+        // Unified low-lying shore/cove water steam anchored to 3D froxel local_fog (no double-fogging).
+        float rain_w = clamp(u_atmo.weather_and_season.y, 0.0, 1.0);
+        float snow_w = clamp(u_atmo.weather_and_season.z, 0.0, 1.0);
+        float precip_w = max(rain_w, snow_w);
+        if (precip_w > 0.001 || local_fog > 0.01) {
+            float day_k = smoothstep(-0.08, 0.22, l.y);
+            float cove_n = ripple_fbm(v_world_pos.xz * 0.042 + vec2(time_s * 0.012, -time_s * 0.008));
+            float cove_wisp = noise2d(v_world_pos.xz * 0.095 - vec2(time_s * 0.018, time_s * 0.010));
+            float steam_strength = max(local_fog, precip_w * 0.36);
+            // Thinner, more broken noise-sculpted shore/cove steam drifting in delicate wisps.
+            float cove_mist = exp(-water_depth * 0.48)
+                * smoothstep(18.0, 115.0, dist)
+                * smoothstep(0.42, 0.84, cove_n * 0.68 + cove_wisp * 0.32)
+                * steam_strength
+                * (1.0 - local_fog * 0.55)
+                * 0.28;
+            vec3 cove_col = mix(vec3(0.36, 0.41, 0.46) * day_k, fog_vol.rgb / max(local_fog, 0.15), clamp(local_fog * 1.4, 0.0, 0.85));
+            color = mix(color, cove_col, clamp(cove_mist, 0.0, 0.30));
+        }
+
+        float alt_att = exp(-max(v_world_pos.y - 180.0, 0.0) * 0.0011);
+        float far_fade = clamp(1.0 - exp(-max(dist - 680.0, 0.0) * 0.00023 * alt_att), 0.0, 0.74);
+        float ocean_horizon = smoothstep(2600.0, 7800.0, dist);
+        far_fade = max(far_fade, ocean_horizon);
+        vec3 horizon = sample_sky(normalize(vec3(-v.x, max(-v.y, 0.025), -v.z))) + vec3(0.007, 0.012, 0.026) * night;
+        if (precip_w > 0.001) {
+            float day_k = smoothstep(-0.08, 0.22, l.y);
+            vec3 fog_day = mix(vec3(0.34, 0.38, 0.44), vec3(0.20, 0.23, 0.27), smoothstep(0.0, 0.2, rain_w));
+            vec3 fog_night = vec3(0.015, 0.020, 0.030);
+            vec3 w_fog_col = mix(fog_night, fog_day, day_k);
+            horizon = mix(horizon, w_fog_col, precip_w * 0.85);
+        }
+        color = mix(color, horizon, far_fade);
     }
-
-    // Froxel volumetric fog integration.
-    float froxel_z = clamp(log(max(dist, FROXEL_NEAR) / FROXEL_NEAR) / log(FROXEL_FAR / FROXEL_NEAR), 0.0, 1.0);
-    vec4 fog_vol = texture(u_froxel_fog, vec3(screen_uv, froxel_z));
-    color = color * fog_vol.a + fog_vol.rgb;
-
-    float alt_att = exp(-max(v_world_pos.y - 180.0, 0.0) * 0.0011);
-    float far_fade = clamp(1.0 - exp(-max(dist - 680.0, 0.0) * 0.00023 * alt_att), 0.0, 0.74);
-    float ocean_horizon = smoothstep(2600.0, 7800.0, dist);
-    far_fade = max(far_fade, ocean_horizon);
-    vec3 horizon = sample_sky(normalize(vec3(-v.x, max(-v.y, 0.025), -v.z))) + vec3(0.007, 0.012, 0.026) * night;
-    color = mix(color, horizon, far_fade);
 
     o_hdr_color = vec4(max(color, vec3(0.0)), 1.0);
 }

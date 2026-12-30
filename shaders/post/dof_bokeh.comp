@@ -29,7 +29,7 @@ float sample_exact_depth(vec2 uv, ivec2 depth_size) {
 
 float signed_coc(float dist, float focus_dist, float coc_scale) {
     float c = clamp(((dist - focus_dist) / max(dist, 0.5)) * coc_scale, -1.0, 1.0);
-    return sign(c) * pow(abs(c), 1.25);
+    return sign(c) * pow(abs(c), 1.15);
 }
 
 vec3 clamp_hdr_bokeh(vec3 c) {
@@ -62,16 +62,17 @@ void main() {
     float center_coc = signed_coc(center_dist, focus_dist, coc_scale);
     vec3 center_rgb = clamp_hdr_bokeh(texture(u_taa_hdr, uv).rgb);
 
-    // Softer, tightly bounded gather radius prevents tree-edge vaporization & water traces.
-    const float MAX_RADIUS_PX = 5.5;
-    const float MAX_FG_BLEED_PX = 3.5;
+    // Landscape hyperfocal f/9 optical feel: razor-sharp foreground (>= 1.8m)
+    // and only subtle optical roll-off on the far background (> 220m).
+    const float MAX_RADIUS_PX = 4.5;
+    const float MAX_FG_BLEED_PX = 2.0;
     float gather_radius = max(abs(center_coc) * MAX_RADIUS_PX, MAX_FG_BLEED_PX);
     float rot = interleaved_gradient_noise(vec2(coord)) * 6.2831853;
     const int TAPS = 24;
     const float GOLDEN_ANGLE = 2.39996323;
 
-    vec3 bg_sum = center_rgb * 0.35;
-    float bg_w = 0.35;
+    vec3 bg_sum = center_rgb * 0.30;
+    float bg_w = 0.30;
     vec3 fg_sum = vec3(0.0);
     float fg_w = 0.0;
     float fg_alpha = 0.0;
@@ -88,22 +89,22 @@ void main() {
         float tap_coc = signed_coc(tap_dist, focus_dist, coc_scale);
         vec3 tap_rgb = clamp_hdr_bokeh(texture(u_taa_hdr, suv).rgb);
 
-        // Background / focal layer with depth-discontinuity edge guard.
-        if (tap_coc >= -0.02 && tap_dist >= center_dist * 0.90) {
+        // Background / focal layer with depth-discontinuity edge guard (zero halo bleed).
+        if (tap_coc >= -0.02 && tap_dist >= center_dist * 0.92) {
             float rel_diff = abs(tap_dist - center_dist) / max(min(tap_dist, center_dist), 1.0);
-            float far_both = smoothstep(0.28, 0.70, min(center_coc, tap_coc));
-            float depth_w = mix(1.0 - smoothstep(0.15, 0.45, rel_diff), 1.0, far_both);
-            float coc_w = (center_coc > 0.06) ? smoothstep(0.03, 0.20, tap_coc) : 1.0;
+            float far_both = smoothstep(0.24, 0.65, min(center_coc, tap_coc));
+            float depth_w = mix(1.0 - smoothstep(0.12, 0.38, rel_diff), 1.0, far_both);
+            float coc_w = (center_coc > 0.06) ? smoothstep(0.03, 0.18, tap_coc) : 1.0;
             float w = depth_w * coc_w;
             bg_sum += tap_rgb * w;
             bg_w += w;
         }
 
-        // Foreground layer: strict depth separation + soft radial falloff (no water trace).
-        if (tap_coc < -0.14 && tap_dist < center_dist * 0.88) {
+        // Foreground layer: strictly near-lens (< 1.6m) with tight bleed so rocks >= 1.8m stay sharp.
+        if (tap_coc < -0.10 && tap_dist < 1.6 && tap_dist < center_dist * 0.88) {
             float tap_radius_px = min(abs(tap_coc) * MAX_RADIUS_PX, MAX_FG_BLEED_PX);
             if (r_px < tap_radius_px) {
-                float disc_w = 1.0 - smoothstep(0.20, 1.0, r_px / max(tap_radius_px, 0.5));
+                float disc_w = 1.0 - smoothstep(0.15, 1.0, r_px / max(tap_radius_px, 0.5));
                 float w = abs(tap_coc) * disc_w;
                 fg_sum += tap_rgb * w;
                 fg_w += w;
@@ -114,7 +115,7 @@ void main() {
 
     vec3 bg_rgb = bg_sum / max(bg_w, 1e-4);
     vec3 fg_rgb = (fg_w > 1e-4) ? (fg_sum / fg_w) : bg_rgb;
-    float fg_coverage = smoothstep(0.18, 0.65, fg_alpha);
+    float fg_coverage = smoothstep(0.16, 0.62, fg_alpha);
     vec3 final_rgb = mix(bg_rgb, fg_rgb, fg_coverage);
 
     imageStore(o_dof_bokeh, coord, vec4(final_rgb, fg_coverage));

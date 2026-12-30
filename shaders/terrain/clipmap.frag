@@ -399,10 +399,18 @@ void main() {
             blade_grain = noise2d(pom_xz * vec2(11.5, 16.5)) * 0.55
                 + noise2d(pom_xz * vec2(26.0, 19.0)) * 0.45;
             float turf_contrast = mix(0.84, 1.18, tussock * 0.58 + blade_grain * 0.42);
-            vec3 soil_fleck = vec3(0.038, 0.052, 0.024);
-            float soil_mask = (1.0 - smoothstep(0.18, 0.42, tussock)) * 0.24;
-            vec3 detailed_grass = mix(grass_col * turf_contrast, soil_fleck, soil_mask);
-            grass_col = mix(grass_col, detailed_grass, turf_near * 0.75);
+            // Wet moss/grass variation + damp dark mud pockets + fallen pine/shrub litter.
+            float moss_var = fbm3(pom_xz * 0.62 + vec2(4.7, 2.3));
+            vec3 wet_moss = vec3(0.020, 0.048, 0.022);
+            vec3 mud_col = vec3(0.032, 0.026, 0.020);
+            vec3 litter_col = vec3(0.058, 0.038, 0.020);
+            float mud_mask = (1.0 - smoothstep(0.18, 0.40, tussock)) * smoothstep(0.42, 0.78, gully_mask + (1.0 - moss_var) * 0.45) * 0.48;
+            float litter_mask = smoothstep(0.56, 0.84, noise2d(pom_xz * 2.4 + vec2(9.1, 3.7))) * (0.18 + forest_zone * 0.36);
+            vec3 detailed_grass = mix(grass_col * turf_contrast, wet_moss, smoothstep(0.35, 0.75, moss_var) * 0.28);
+            detailed_grass = mix(detailed_grass, litter_col, litter_mask * 0.42);
+            detailed_grass = mix(detailed_grass, mud_col, mud_mask);
+            grass_col = mix(grass_col, detailed_grass, turf_near * 0.78);
+            grass_rough = mix(grass_rough, 0.38, mud_mask * turf_near * 0.65);
         }
     }
 
@@ -519,8 +527,10 @@ void main() {
     float snow_elev = elev + (n_macro - 0.5) * 85.0 + gully_mask * 46.0 - couloir * 40.0;
     float w_snow = smoothstep(snow_line - 12.0, snow_line + 24.0, snow_elev)
         * (1.0 - smoothstep(0.32, 0.46, slope));
-    float w_shore = (1.0 - smoothstep(water_level - 0.5, water_level + 6.5, elev + (n_macro - 0.5) * 2.5))
-        * (1.0 - smoothstep(0.16, 0.34, slope));
+    // Multi-scale noise warp breaks up the horizontal shoreline edge around water_level.
+    float shore_warp = (n_macro - 0.5) * 3.8 + (n_mid - 0.5) * 1.4 + (n_micro - 0.5) * 0.45;
+    float w_shore = (1.0 - smoothstep(water_level - 0.8, water_level + 7.2, elev + shore_warp))
+        * (1.0 - smoothstep(0.16, 0.36, slope));
 
     // Layer height signals for crisp height-blending.
     float h_dirt = n_mid * 0.35;
@@ -555,27 +565,78 @@ void main() {
     float ledge_lichen = b_rock * smoothstep(0.68, 0.88, macro_n.y) * smoothstep(0.45, 0.78, n_mid) * (1.0 - smoothstep(snow_line - 60.0, snow_line + 10.0, elev));
     albedo = mix(albedo, vec3(0.072, 0.088, 0.042), ledge_lichen * 0.45);
 
-    float b_snow = height_blend_factor(1.0 - w_snow, h_rock, w_snow, h_snow, 0.025);
+    // Strengthen dark granite fractures, couloir crevices, and wind-scoured snow masks on high
+    // alpine peaks (elev > 290 m) BEFORE aerial/froxel fog so distant peaks stay sculpted.
+    float alpine_mask = smoothstep(290.0, 410.0, elev);
+    float alpine_scour = smoothstep(0.30, 0.74, couloir * 0.65 + (1.0 - gully_mask) * 0.35);
+    rock_col *= mix(1.0, mix(0.58, 1.06, pow(smoothstep(0.20, 0.78, couloir), 1.45) * cracks), alpine_mask);
+    float b_snow = height_blend_factor(1.0 - w_snow, h_rock, w_snow, h_snow, 0.025)
+        * mix(1.0, mix(1.0, 0.62, alpine_scour * smoothstep(0.18, 0.42, slope)), alpine_mask);
     albedo = mix(albedo, snow_col, b_snow);
     pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(snow_pbr_rg, macro_n, 0.70), b_snow);
     pbr_ao = mix(pbr_ao, snow_ao, b_snow);
     roughness = mix(roughness, snow_rough, b_snow);
 
-    // Shoreline shingle/pebbles band + wet darkening & gloss near the lake.
+    // Shoreline shingle/pebbles band + damp silt, wet dark stones & shallow shore puddles.
     float b_shore = height_blend_factor(1.0 - w_shore, h_grass, w_shore, h_scree, 0.12);
-    albedo = mix(albedo, shingle_col, b_shore * 0.82);
+    vec3 silt_col = mix(vec3(0.052, 0.047, 0.040), vec3(0.082, 0.074, 0.062), n_mid);
+    vec3 wet_stone_col = mix(vec3(0.038, 0.039, 0.042), vec3(0.095, 0.093, 0.088), pebble_tex);
+    float silt_mask = smoothstep(0.28, 0.72, n_macro * 0.65 + (1.0 - pebble_tex) * 0.35) * (1.0 - smoothstep(0.08, 0.22, slope));
+    float stone_mask = smoothstep(0.55, 0.82, pebble_tex) * near_fade;
+    vec3 shore_mix_col = mix(shingle_col, silt_col, silt_mask * 0.58);
+    shore_mix_col = mix(shore_mix_col, wet_stone_col, stone_mask * 0.55);
+    albedo = mix(albedo, shore_mix_col, b_shore * 0.84);
     pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(scree_pbr_rg, macro_n, 1.15), b_shore * 0.82);
     pbr_ao = mix(pbr_ao, scree_ao, b_shore * 0.82);
-    roughness = mix(roughness, scree_rough, b_shore * 0.82);
+    roughness = mix(roughness, mix(scree_rough, 0.28, stone_mask * 0.65), b_shore * 0.82);
 
     float above_water = smoothstep(water_level - 0.35, water_level + 0.25, elev);
-    float splash_wet = (1.0 - smoothstep(water_level + 0.05, water_level + 1.65, elev)) * above_water;
+    float splash_wet = (1.0 - smoothstep(water_level + 0.05, water_level + 1.85, elev + shore_warp * 0.25)) * above_water;
     float submerged_dark = mix(0.38, 1.0, above_water);
     albedo *= submerged_dark * mix(vec3(1.0), vec3(0.36, 0.31, 0.24), splash_wet);
     float kelp_mask = smoothstep(0.42, 0.78, n_mid);
     albedo = mix(albedo, vec3(0.022, 0.040, 0.026), kelp_mask * (1.0 - above_water) * 0.55);
     roughness = mix(0.84, roughness, above_water);
     roughness = mix(roughness, 0.16, splash_wet);
+
+    // Shallow shore puddles in flat depressions just above the waterline.
+    float shore_puddle_zone = (1.0 - smoothstep(water_level + 0.3, water_level + 2.6, elev)) * above_water * (1.0 - smoothstep(0.06, 0.16, slope));
+    float shore_puddle = smoothstep(0.50, 0.74, noise2d(v_world_pos.xz * 0.42 + vec2(1.7, 5.3))) * shore_puddle_zone;
+    albedo *= mix(1.0, 0.58, shore_puddle);
+    roughness = mix(roughness, 0.05, shore_puddle);
+
+    // 4 Seasons: Spring (0), Summer (1), Autumn (2), Winter (3) + Dynamic Wetness & Puddles.
+    float season_f = u_atmo.weather_and_season.x;
+    float snow_p = u_atmo.weather_and_season.z;
+    float wet = u_atmo.weather_and_season.w * above_water;
+    float is_spring = clamp(1.0 - abs(season_f - 0.0), 0.0, 1.0);
+    float is_autumn = clamp(1.0 - abs(season_f - 2.0), 0.0, 1.0);
+    float is_winter = clamp(1.0 - abs(season_f - 3.0), 0.0, 1.0);
+
+    float veg_mask = clamp(b_grass * (1.0 - b_snow) * above_water, 0.0, 1.0);
+    albedo = mix(albedo, albedo * vec3(0.92, 1.18, 0.88), is_spring * veg_mask * 0.65);
+    vec3 autumn_col = mix(vec3(0.14, 0.075, 0.022), vec3(0.19, 0.125, 0.032), n_macro);
+    albedo = mix(albedo, autumn_col, is_autumn * veg_mask * (0.52 + 0.38 * n_mid));
+
+    float melt_n = fbm3(v_world_pos.xz * 0.09) * 0.65 + n_mid * 0.35;
+    float melt_patch = smoothstep(0.28, 0.68, melt_n + (elev - water_level) * 0.008 - gully_mask * 0.18);
+    float season_snow = max(is_winter, snow_p * 0.62)
+        * smoothstep(0.34, 0.14, slope)
+        * smoothstep(water_level + 1.0, water_level + 6.5, elev)
+        * mix(1.0, melt_patch, near_fade * 0.75 + 0.25);
+    albedo = mix(albedo, vec3(0.76, 0.81, 0.88), season_snow * 0.90);
+    roughness = mix(roughness, 0.42, season_snow * 0.85);
+    float effective_snow = max(b_snow, season_snow);
+
+    if (wet > 0.005) {
+        float wet_dry = wet * (1.0 - effective_snow);
+        albedo *= mix(1.0, 0.58, wet_dry);
+        roughness = mix(roughness, 0.14, wet_dry * 0.88);
+        float puddle_n = noise2d(v_world_pos.xz * 0.28 + vec2(3.1, 7.4));
+        float puddle = smoothstep(0.48, 0.72, puddle_n) * (1.0 - smoothstep(0.05, 0.14, slope)) * wet_dry;
+        albedo *= mix(1.0, 0.52, puddle);
+        roughness = mix(roughness, 0.04, puddle);
+    }
 
     // Zero-tap 3D screen-space derivative bump mapping (dFdx/dFdy).
     float rock_hi = (near_fade > 0.01) ? (noise2d(pom_xz * 6.5) - 0.5) * 0.25 * near_fade : 0.0;
@@ -584,7 +645,9 @@ void main() {
         + ((blade_grain - 0.5) * 0.20) * turf_near;
     float relief_h = mix(turf_relief, rock_relief, clamp(b_rock + b_scree * 0.65, 0.0, 1.0));
     relief_h = mix(relief_h, n_micro * 0.35, b_snow);
-    float bump_scale = mix(mix(0.32, 0.58, turf_mid_fade), 1.25, b_rock);
+    float precip_lit = clamp(max(u_atmo.weather_and_season.y, u_atmo.weather_and_season.z), 0.0, 1.0);
+    // Sharpen rock bump/grain under wet overcast conditions for crisp dark cliffs.
+    float bump_scale = mix(mix(0.32, 0.58, turf_mid_fade), mix(1.25, 1.55, precip_lit), b_rock);
     bump_scale = mix(bump_scale, 0.65, b_scree);
     bump_scale = mix(bump_scale, 0.16, b_snow);
     bump_scale *= mix(0.55, 1.15, mid_fade);
@@ -625,7 +688,10 @@ void main() {
     float r_cam = u_atmo.radii_km.x + max(v_world_pos.y * 0.001, 0.002);
     vec3 sun_t = texture(u_transmittance, transmittance_uv(r_cam, l.y)).rgb;
     float sun_above = smoothstep(-0.02, 0.03, l.y);
-    vec3 sun_radiance = sun_t * 6.5 * shadow * sun_above;
+    // Stronger valley/crevice ambient occlusion during overcast rain/snow.
+    ao = pow(clamp(ao, 0.02, 1.0), mix(1.0, 1.65, precip_lit));
+    float sun_keep = mix(0.06, 0.14, clamp(snow_p, 0.0, 1.0));
+    vec3 sun_radiance = sun_t * 6.5 * shadow * sun_above * mix(1.0, sun_keep, precip_lit);
 
     float n_dot_l = max(dot(n, l), 0.0);
     float n_dot_v = max(dot(n, v), 1e-4);
@@ -639,18 +705,61 @@ void main() {
     float g = geometry_schlick(n_dot_v, roughness) * geometry_schlick(n_dot_l, roughness);
     vec3 spec = (d * g * fresnel) / max(4.0 * n_dot_v * n_dot_l, 1e-4);
     vec3 kd = (vec3(1.0) - fresnel);
-    vec3 direct = (kd * albedo * INV_PI + spec * above_water) * sun_radiance * n_dot_l;
 
-    // Animated dual-layer sunlight caustics on submerged lakebed.
+    // Underwater seabed micro-relief: current sand ripples, cobbles & wet sheen.
     float depth_below = max(water_level - elev, 0.0);
+    vec3 caustics_rgb = vec3(0.0);
+    float caust_g = 0.0;
     if (depth_below > 0.01) {
-        float caust_dist = 1.0 - smoothstep(15.0, 55.0, dist);
+        float flat_mask = 1.0 - smoothstep(0.25, 0.55, slope);
+        float uw_det_fade = smoothstep(0.05, 0.8, depth_below) * (1.0 - smoothstep(18.0, 55.0, dist)) * flat_mask;
+        if (uw_det_fade > 0.001) {
+            float warp_s = noise2d(v_world_pos.xz * 0.22) * 3.2;
+            float rip = sin(v_world_pos.x * 1.9 + v_world_pos.z * 0.85 + warp_s);
+            float rip_dx = cos(v_world_pos.x * 1.9 + v_world_pos.z * 0.85 + warp_s) * 1.9;
+            float rip_dz = cos(v_world_pos.x * 1.9 + v_world_pos.z * 0.85 + warp_s) * 0.85;
+            vec2 cob_p = v_world_pos.xz * 1.6;
+            float cob_x = noise2d(cob_p + vec2(0.08, 0.0)) - noise2d(cob_p);
+            float cob_z = noise2d(cob_p + vec2(0.0, 0.08)) - noise2d(cob_p);
+            n = normalize(n + vec3(rip_dx * 0.14 + cob_x * 0.9, 0.0, rip_dz * 0.14 + cob_z * 0.9) * uw_det_fade);
+            n_dot_l = max(dot(n, l), 0.0);
+            n_dot_v = max(dot(n, v), 1e-4);
+            h = normalize(l + v);
+            n_dot_h = max(dot(n, h), 0.0);
+            float crest = rip * 0.5 + 0.5;
+            albedo *= mix(0.64, 1.24, crest) * (1.0 - 0.14 * uw_det_fade) + vec3(0.025, 0.030, 0.024) * uw_det_fade * crest;
+            // Subtle dark-olive algae/seagrass micro-patches on shallow sunlit slopes.
+            float algae_n = noise2d(v_world_pos.xz * 0.35 + vec2(4.2, 8.1)) * noise2d(v_world_pos.xz * 1.15);
+            float algae_mask = smoothstep(0.32, 0.62, algae_n) * (1.0 - smoothstep(6.0, 16.0, depth_below)) * flat_mask;
+            albedo = mix(albedo, vec3(0.045, 0.062, 0.030), algae_mask * 0.48);
+            roughness = mix(roughness, mix(0.26, 0.52, 1.0 - crest), uw_det_fade * 0.7);
+            d = distribution_ggx(n_dot_h, roughness);
+            g = geometry_schlick(n_dot_v, roughness) * geometry_schlick(n_dot_l, roughness);
+            spec = (d * g * fresnel) / max(4.0 * n_dot_v * n_dot_l, 1e-4);
+        }
+
+        // Animated dual-layer chromatic sunlight & moonlight caustics on submerged lakebed.
+        bool cam_uw = ro.y < water_level;
+        float caust_dist = 1.0 - smoothstep(22.0, 75.0, dist);
         float t_uw = u_frame.resolution_and_time.z;
-        vec2 c_uv1 = v_world_pos.xz * 0.48 + vec2(t_uw * 0.09, t_uw * 0.06);
-        vec2 c_uv2 = v_world_pos.xz * 0.65 - vec2(t_uw * 0.07, -t_uw * 0.08);
-        float caustics = pow(clamp(ridged_fbm3(c_uv1) * ridged_fbm3(c_uv2) * 1.45, 0.0, 1.0), 3.0);
-        float c_atten = exp(-depth_below * 0.11) * max(n.y, 0.0) * sun_above * shadow;
-        direct += (sun_t * vec3(0.75, 0.92, 0.86)) * caustics * (0.22 * caust_dist) * c_atten;
+        vec2 c_uv1 = v_world_pos.xz * 0.46 + vec2(t_uw * 0.09, t_uw * 0.06);
+        vec2 c_uv2 = v_world_pos.xz * 0.63 - vec2(t_uw * 0.07, -t_uw * 0.08);
+        vec2 chr = vec2(0.032, -0.021);
+        float c_r = pow(clamp(ridged_fbm3(c_uv1 + chr) * ridged_fbm3(c_uv2 - chr) * 1.54, 0.0, 1.0), 2.4);
+        float c_g = pow(clamp(ridged_fbm3(c_uv1) * ridged_fbm3(c_uv2) * 1.54, 0.0, 1.0), 2.4);
+        float c_b = pow(clamp(ridged_fbm3(c_uv1 - chr) * ridged_fbm3(c_uv2 + chr) * 1.54, 0.0, 1.0), 2.4);
+        caustics_rgb = vec3(c_r, c_g, c_b);
+        caust_g = c_g;
+    }
+
+    vec3 direct = (kd * albedo * INV_PI + spec * mix(0.38, 1.0, above_water)) * sun_radiance * n_dot_l;
+    if (depth_below > 0.01) {
+        bool cam_uw = ro.y < water_level;
+        float caust_dist = 1.0 - smoothstep(22.0, 75.0, dist);
+        float c_boost = mix(0.38, 1.75, float(cam_uw));
+        float c_atten = exp(-depth_below * 0.08) * max(n.y, 0.0) * shadow * caust_dist * c_boost;
+        direct += (sun_t * vec3(1.02, 0.98, 0.84)) * caustics_rgb * (sun_above * c_atten);
+        direct += vec3(0.24, 0.38, 0.62) * caustics_rgb * (smoothstep(0.05, -0.08, l.y) * max(-l.y, 0.0) * c_atten * 0.85);
     }
 
     // 5-point upper-hemisphere sky irradiance with cool blue sunset/twilight shadow fill.
@@ -666,6 +775,12 @@ void main() {
     vec3 sky_irrad = mix(sky_horiz, sky_up, clamp(n.y * 0.65 + 0.22, 0.0, 1.0)) * 0.55 + sky_hemi * 0.45;
     // Lift sunset/twilight shadows with authentic cool zenith blue sky fill instead of black-brown crush.
     sky_irrad += (sky_up * 0.55 + vec3(0.018, 0.032, 0.068)) * (low_sun * clamp(n.y * 0.5 + 0.5, 0.25, 1.0));
+    if (precip_lit > 0.001) {
+        float day_k = smoothstep(-0.08, 0.22, l.y);
+        float overcast_hemi = clamp(n.y * 0.45 + 0.55, 0.35, 1.0);
+        vec3 overcast_sky = vec3(0.36, 0.42, 0.48) * day_k * overcast_hemi;
+        sky_irrad = mix(sky_irrad, overcast_sky, precip_lit * 0.84);
+    }
     vec3 ambient = albedo * sky_irrad * (1.42 * INV_PI) * ao;
 
     // Subtle ground bounce fill and low-sun horizon rim light to keep backlit slopes readable.
@@ -722,13 +837,20 @@ void main() {
         float p_g = geometry_schlick(n_dot_v, roughness) * geometry_schlick(p_ndl, roughness);
         vec3 p_spec = (p_d * p_g * p_f) / max(4.0 * n_dot_v * p_ndl, 1e-4);
         vec3 p_kd = vec3(1.0) - p_f;
-        color += (p_kd * albedo * INV_PI + p_spec * above_water) * (col_int.rgb * col_int.w * att) * p_ndl * ao;
+        float uw_caust_mod = (depth_below > 0.01) ? (0.82 + 0.36 * caust_g) : 1.0;
+        color += (p_kd * albedo * INV_PI + p_spec * mix(0.55, 1.0, above_water)) * (col_int.rgb * col_int.w * att * uw_caust_mod) * p_ndl * ao;
     }
 
     if (ro.y < water_level) {
-        vec3 uw_trans = exp(-dist * vec3(0.052, 0.020, 0.014));
-        float uw_light = clamp(max(l.y, 0.0) * 2.0, 0.0, 1.0) * sun_above + 0.06 * moon_weight + 0.02;
-        vec3 uw_fog = mix(vec3(0.008, 0.036, 0.058), vec3(0.016, 0.068, 0.092), clamp(-v.y * 0.5 + 0.5, 0.0, 1.0)) * uw_light;
+        vec3 uw_trans = exp(-dist * vec3(0.046, 0.016, 0.010));
+        float uw_light = clamp(max(l.y, 0.0) * 2.0, 0.0, 1.0) * sun_above + 0.08 * moon_weight + 0.018;
+        float fwd_sun = pow(max(dot(-v, l), 0.0), 3.0) * sun_above;
+        float fwd_moon = pow(max(dot(-v, moon_dir), 0.0), 3.0) * moon_weight;
+        vec3 day_uw_fog = mix(vec3(0.006, 0.028, 0.050), vec3(0.016, 0.072, 0.098), clamp(-v.y * 0.5 + 0.5, 0.0, 1.0))
+            + vec3(0.020, 0.068, 0.082) * fwd_sun;
+        vec3 night_uw_fog = mix(vec3(0.008, 0.018, 0.048), vec3(0.016, 0.036, 0.082), clamp(-v.y * 0.5 + 0.5, 0.0, 1.0))
+            + vec3(0.022, 0.045, 0.092) * fwd_moon;
+        vec3 uw_fog = mix(day_uw_fog, night_uw_fog, night) * uw_light;
         color = color * uw_trans + uw_fog * (vec3(1.0) - uw_trans);
     } else {
         // Froxel volumetric fog (CSM god-rays + Mie scattering).
@@ -736,12 +858,24 @@ void main() {
         vec4 fog_vol = texture(u_froxel_fog, vec3(screen_uv, froxel_z));
         color = color * fog_vol.a + fog_vol.rgb;
 
-        // Physical aerial perspective so distant mountains recede naturally into sky haze.
-        float alt_att = exp(-max(v_world_pos.y - 180.0, 0.0) * 0.0011);
-        float far_fade = clamp(1.0 - exp(-max(dist - 680.0, 0.0) * 0.00023 * alt_att), 0.0, 0.74);
+        // Physical aerial perspective so distant mountains recede naturally into the overcast sky horizon.
+        float rain_f = clamp(u_atmo.weather_and_season.y, 0.0, 1.0);
+        float snow_f = clamp(u_atmo.weather_and_season.z, 0.0, 1.0);
+        float precip = max(rain_f, snow_f);
+        float alt_att = exp(-max(v_world_pos.y - 180.0, 0.0) * mix(0.0011, 0.00072, precip));
+        float fade_start = mix(680.0, 440.0, precip);
+        float fade_rate = mix(0.00023, 0.00029, precip);
+        float far_fade = clamp(1.0 - exp(-max(dist - fade_start, 0.0) * fade_rate * alt_att), 0.0, mix(0.74, 0.84, precip));
         vec3 view_dir = -v;
         vec3 horizon = sample_sky(normalize(vec3(view_dir.x, max(view_dir.y, 0.025), view_dir.z)));
         horizon += vec3(0.007, 0.012, 0.026) * night;
+        if (precip > 0.001) {
+            float day_k = smoothstep(-0.08, 0.22, l.y);
+            vec3 fog_day = mix(vec3(0.32, 0.37, 0.43), vec3(0.24, 0.28, 0.34), smoothstep(0.0, 0.2, rain_f));
+            vec3 fog_night = vec3(0.015, 0.020, 0.030);
+            vec3 w_fog_col = mix(fog_night, fog_day, day_k);
+            horizon = mix(horizon, w_fog_col, precip * 0.78);
+        }
         color = mix(color, horizon, far_fade);
     }
 

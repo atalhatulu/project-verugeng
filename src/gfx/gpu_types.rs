@@ -123,7 +123,7 @@ impl FrameUniforms {
     }
 }
 
-/// std140 uniform matching `shaders/common/atmosphere_constants.glsl` (80 bytes).
+/// std140 uniform matching `shaders/common/atmosphere_constants.glsl` (96 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct AtmosphereUniforms {
@@ -132,6 +132,7 @@ pub struct AtmosphereUniforms {
     pub ozone_absorption_and_g: [f32; 4],
     pub ground_albedo_and_exposure: [f32; 4],
     pub radii_km: [f32; 4],
+    pub weather_and_season: [f32; 4],
 }
 
 impl AtmosphereUniforms {
@@ -166,7 +167,14 @@ impl AtmosphereUniforms {
                 a.planet_radius_km,
                 a.atmosphere_radius_km,
                 scene.debug_view as u32 as f32,
-                scene.cloud_preset.coverage_boost(),
+                (scene.cloud_preset.coverage_boost() + scene.weather.cloud_boost())
+                    .clamp(-0.20, 0.72),
+            ],
+            weather_and_season: [
+                scene.season.as_f32(),
+                scene.rain_intensity,
+                scene.snow_intensity,
+                scene.ground_wetness,
             ],
         }
     }
@@ -348,7 +356,7 @@ mod tests {
 
     #[test]
     fn atmosphere_uniforms_matches_std140_layout() {
-        assert_eq!(std::mem::size_of::<AtmosphereUniforms>(), 80);
+        assert_eq!(std::mem::size_of::<AtmosphereUniforms>(), 96);
         assert_eq!(std::mem::align_of::<AtmosphereUniforms>(), 4);
         assert_eq!(std::mem::size_of::<AtmosphereUniforms>() % 16, 0);
     }

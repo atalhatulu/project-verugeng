@@ -22,6 +22,7 @@ pub enum KeyAction {
     ToggleHud,
     ToggleMenu,
     ReloadShaders,
+    ScreenshotClipboard,
 }
 
 #[derive(Debug, Default)]
@@ -68,6 +69,9 @@ impl InputState {
                         }
                         KeyCode::F5 => {
                             return KeyAction::ReloadShaders;
+                        }
+                        KeyCode::PrintScreen | KeyCode::F12 => {
+                            return KeyAction::ScreenshotClipboard;
                         }
                         KeyCode::KeyM => {
                             return KeyAction::ToggleMenu;

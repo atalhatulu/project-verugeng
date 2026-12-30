@@ -147,12 +147,17 @@ void main() {
         }
     }
 
-    // Physical Mie solar corona + aureole + limb-darkened sun disk.
+    float rain_f = clamp(u_atmo.weather_and_season.y, 0.0, 1.0);
+    float snow_f = clamp(u_atmo.weather_and_season.z, 0.0, 1.0);
+    float raw_precip = max(rain_f, snow_f);
+
+    // Physical Mie solar corona + aureole + limb-darkened sun disk (suppressed under overcast).
+    float sun_glare_mask = 1.0 - smoothstep(0.01, 0.35, raw_precip);
     float cos_sun = dot(rd, sun_dir);
-    if (sun_dir.y > -0.05 && rd.y > -0.04) {
+    if (sun_dir.y > -0.05 && rd.y > -0.04 && sun_glare_mask > 0.001) {
         float r_cam = u_atmo.radii_km.x + max(ro.y * 0.001, 0.002);
         vec3 sun_t = texture(u_transmittance, transmittance_uv(r_cam, sun_dir.y)).rgb;
-        float sun_vis = smoothstep(-0.05, 0.06, sun_dir.y);
+        float sun_vis = smoothstep(-0.05, 0.06, sun_dir.y) * sun_glare_mask;
         float corona = pow(max(cos_sun, 0.0), 420.0) * 1.45
             + pow(max(cos_sun, 0.0), 48.0) * 0.22
             + pow(max(cos_sun, 0.0), 8.0) * 0.035;
@@ -162,7 +167,7 @@ void main() {
         if (cos_sun > sun_cos_radius && rd.y > -0.02 && sun_dir.y > -0.03) {
             float t_edge = clamp((cos_sun - sun_cos_radius) / (1.0 - sun_cos_radius), 0.0, 1.0);
             float limb = pow(t_edge, 0.4);
-            color += sun_t * limb * 80.0 * smoothstep(-0.03, 0.02, sun_dir.y);
+            color += sun_t * limb * 80.0 * smoothstep(-0.03, 0.02, sun_dir.y) * sun_glare_mask;
         }
     }
 
@@ -199,6 +204,27 @@ void main() {
             vec3 horizon = sample_sky(normalize(vec3(rd.x, max(rd.y, 0.01), rd.z)));
             color = mix(ground_lit, horizon, clamp(fog, 0.0, 1.0));
         }
+    }
+
+    float precip = clamp(rain_f * 0.94 + snow_f * 0.78, 0.0, 0.94);
+    if (precip > 0.01) {
+        float day_k = smoothstep(-0.08, 0.22, sun_dir.y);
+        float elev = clamp(rd.y * 0.85 + 0.15, 0.0, 1.0);
+        // Cohesive cool grey-blue overcast palette blending horizon gradually into the dark cloud canopy.
+        float break_n = noise3d(rd * 3.4 + vec3(time_s * 0.008, 0.0, time_s * 0.004)) * 0.62
+                      + noise3d(rd * 7.8 - vec3(time_s * 0.012, 0.0, 0.0)) * 0.38;
+        float silver_break = smoothstep(0.38, 0.80, break_n) * smoothstep(0.08, 0.62, max(rd.y, 0.0));
+        vec3 horizon_cool = vec3(0.24, 0.28, 0.33);
+        vec3 storm_base = vec3(0.20, 0.23, 0.28);
+        vec3 silver_top = vec3(0.48, 0.52, 0.58);
+        vec3 rain_grey = mix(storm_base, silver_top, elev * 0.42 + silver_break * 0.58);
+        rain_grey = mix(horizon_cool, rain_grey, smoothstep(0.0, 0.36, max(rd.y, 0.0)));
+        vec3 snow_grey = mix(vec3(0.25, 0.29, 0.35), vec3(0.58, 0.62, 0.68), elev * 0.45 + silver_break * 0.55);
+        snow_grey = mix(vec3(0.32, 0.36, 0.42), snow_grey, smoothstep(0.0, 0.36, max(rd.y, 0.0)));
+        vec3 overcast_day = mix(snow_grey, rain_grey, smoothstep(0.0, 0.2, rain_f));
+        vec3 overcast_night = vec3(0.014, 0.020, 0.032);
+        vec3 overcast_sky = mix(overcast_night, overcast_day, day_k);
+        color = mix(color, overcast_sky, precip);
     }
 
     gl_FragDepth = frag_depth;

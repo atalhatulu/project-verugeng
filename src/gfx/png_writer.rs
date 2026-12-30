@@ -1,19 +1,14 @@
 //! Zero-dependency uncompressed RGBA PNG writer for automated visual inspection.
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use crate::core::error::EngineError;
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
-pub fn write_rgba_png(
-    path: &Path,
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-) -> Result<(), EngineError> {
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, EngineError> {
     let expected = (width as usize) * (height as usize) * 4;
     if width == 0 || height == 0 || rgba.len() != expected {
         return Err(EngineError::InvalidConfig(format!(
@@ -22,17 +17,7 @@ pub fn write_rgba_png(
         )));
     }
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| EngineError::Vulkan(format!("create screenshot dir failed: {e}")))?;
-    }
-
-    let file = File::create(path)
-        .map_err(|e| EngineError::Vulkan(format!("create screenshot file failed: {e}")))?;
-    let mut out = BufWriter::new(file);
-
+    let mut out = Vec::with_capacity(expected + (height as usize) + 1024);
     let write_err = |e: std::io::Error| EngineError::Vulkan(format!("write PNG failed: {e}"));
 
     out.write_all(PNG_SIGNATURE).map_err(write_err)?;
@@ -60,8 +45,71 @@ pub fn write_rgba_png(
     let zlib = wrap_zlib_stored(&raw);
     write_chunk(&mut out, b"IDAT", &zlib).map_err(write_err)?;
     write_chunk(&mut out, b"IEND", &[]).map_err(write_err)?;
-    out.flush().map_err(write_err)?;
+    Ok(out)
+}
+
+pub fn write_rgba_png(
+    path: &Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), EngineError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| EngineError::Vulkan(format!("create screenshot dir failed: {e}")))?;
+    }
+    let png = encode_rgba_png(width, height, rgba)?;
+    std::fs::write(path, png)
+        .map_err(|e| EngineError::Vulkan(format!("write screenshot file failed: {e}")))?;
     Ok(())
+}
+
+/// Copies an encoded PNG image to the system clipboard on a background thread.
+/// Uses `wl-copy` on Wayland and falls back to `xclip` on X11.
+pub fn copy_png_to_clipboard(png_bytes: Vec<u8>) {
+    std::thread::spawn(move || {
+        let mut child = Command::new("wl-copy")
+            .args(["--type", "image/png"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .or_else(|_| {
+                Command::new("xclip")
+                    .args(["-selection", "clipboard", "-t", "image/png"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            });
+
+        match child.as_mut() {
+            Ok(proc) => {
+                if let Some(mut stdin) = proc.stdin.take()
+                    && let Err(err) = stdin.write_all(&png_bytes)
+                {
+                    log::warn!("clipboard write failed: {err}");
+                    return;
+                }
+                match proc.wait() {
+                    Ok(status) if status.success() => {
+                        log::info!("Screenshot copied to clipboard ({} bytes)", png_bytes.len());
+                    }
+                    Ok(status) => {
+                        log::warn!("clipboard helper exited with status: {status}");
+                    }
+                    Err(err) => {
+                        log::warn!("clipboard helper wait failed: {err}");
+                    }
+                }
+            }
+            Err(err) => {
+                log::warn!("no clipboard tool available (install wl-copy or xclip): {err}");
+            }
+        }
+    });
 }
 
 fn write_chunk<W: Write>(out: &mut W, tag: &[u8; 4], data: &[u8]) -> std::io::Result<()> {

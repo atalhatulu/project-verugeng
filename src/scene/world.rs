@@ -55,6 +55,98 @@ impl DebugViewMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Season {
+    Spring,
+    #[default]
+    Summer,
+    Autumn,
+    Winter,
+}
+
+impl Season {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Spring => Self::Summer,
+            Self::Summer => Self::Autumn,
+            Self::Autumn => Self::Winter,
+            Self::Winter => Self::Spring,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Spring => "SPRING",
+            Self::Summer => "SUMMER",
+            Self::Autumn => "AUTUMN",
+            Self::Winter => "WINTER",
+        }
+    }
+
+    pub fn as_f32(self) -> f32 {
+        match self {
+            Self::Spring => 0.0,
+            Self::Summer => 1.0,
+            Self::Autumn => 2.0,
+            Self::Winter => 3.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WeatherPreset {
+    #[default]
+    Clear,
+    Rain,
+    Snow,
+    Storm,
+}
+
+impl WeatherPreset {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Clear => Self::Rain,
+            Self::Rain => Self::Snow,
+            Self::Snow => Self::Storm,
+            Self::Storm => Self::Clear,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clear => "CLEAR",
+            Self::Rain => "RAIN",
+            Self::Snow => "SNOW",
+            Self::Storm => "STORM",
+        }
+    }
+
+    pub fn target_rain(self) -> f32 {
+        match self {
+            Self::Clear | Self::Snow => 0.0,
+            Self::Rain => 0.78,
+            Self::Storm => 1.0,
+        }
+    }
+
+    pub fn target_snow(self) -> f32 {
+        match self {
+            Self::Clear | Self::Rain => 0.0,
+            Self::Snow => 0.82,
+            Self::Storm => 0.0,
+        }
+    }
+
+    pub fn cloud_boost(self) -> f32 {
+        match self {
+            Self::Clear => 0.0,
+            Self::Rain => 0.24,
+            Self::Snow => 0.20,
+            Self::Storm => 0.42,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CloudCoverPreset {
     Clear,
     Partly,
@@ -112,6 +204,11 @@ pub struct SceneState {
     pub wind_storm_mode: bool,
     pub debug_view: DebugViewMode,
     pub cloud_preset: CloudCoverPreset,
+    pub season: Season,
+    pub weather: WeatherPreset,
+    pub rain_intensity: f32,
+    pub snow_intensity: f32,
+    pub ground_wetness: f32,
     pub point_lights: Vec<PointLight>,
     pub point_lights_enabled: bool,
     pub hovered_light: Option<usize>,
@@ -149,6 +246,11 @@ impl SceneState {
             wind_storm_mode: false,
             debug_view: DebugViewMode::Off,
             cloud_preset: CloudCoverPreset::Cloudy,
+            season: Season::Summer,
+            weather: WeatherPreset::Clear,
+            rain_intensity: 0.0,
+            snow_intensity: 0.0,
+            ground_wetness: 0.0,
             point_lights: Vec::new(),
             point_lights_enabled: true,
             hovered_light: None,
@@ -265,6 +367,38 @@ impl SceneState {
         self.point_lights_enabled = !self.point_lights_enabled;
     }
 
+    pub fn set_season(&mut self, season: Season) {
+        self.season = season;
+        if season == Season::Winter && self.weather == WeatherPreset::Rain {
+            self.set_weather_immediate(WeatherPreset::Snow);
+        }
+    }
+
+    pub fn set_weather_immediate(&mut self, weather: WeatherPreset) {
+        self.weather = weather;
+        let winter = self.season == Season::Winter;
+        if winter && matches!(weather, WeatherPreset::Rain | WeatherPreset::Storm) {
+            self.rain_intensity = 0.0;
+            self.snow_intensity = if weather == WeatherPreset::Storm {
+                1.0
+            } else {
+                0.82
+            };
+            self.ground_wetness = 0.35;
+        } else {
+            self.rain_intensity = weather.target_rain();
+            self.snow_intensity = weather.target_snow();
+            self.ground_wetness = if self.rain_intensity > 0.05 {
+                0.85
+            } else if self.snow_intensity > 0.05 {
+                0.35
+            } else {
+                0.0
+            };
+        }
+        self.wind_storm_mode = weather == WeatherPreset::Storm;
+    }
+
     pub fn is_dof_active(&self) -> bool {
         self.tree_lab_mode || self.dof_enabled
     }
@@ -330,6 +464,45 @@ impl SceneState {
     pub fn step_fixed(&mut self, dt_sec: f64) {
         let dt = dt_sec.max(0.0);
         self.elapsed_sec += dt;
+        let dt_f = dt as f32;
+        let winter = self.season == Season::Winter;
+        let target_rain = if winter {
+            0.0
+        } else {
+            self.weather.target_rain()
+        };
+        let target_snow =
+            if winter && matches!(self.weather, WeatherPreset::Rain | WeatherPreset::Storm) {
+                if self.weather == WeatherPreset::Storm {
+                    1.0
+                } else {
+                    0.82
+                }
+            } else {
+                self.weather.target_snow()
+            };
+        let lerp_w = (1.0 - (-1.2 * dt_f).exp()).clamp(0.0, 1.0);
+        self.rain_intensity += (target_rain - self.rain_intensity) * lerp_w;
+        self.snow_intensity += (target_snow - self.snow_intensity) * lerp_w;
+
+        let target_wet = if self.rain_intensity > 0.05 {
+            self.rain_intensity
+        } else if self.snow_intensity > 0.05 {
+            0.35
+        } else {
+            0.0
+        };
+        let wet_rate = if target_wet > self.ground_wetness {
+            0.22 * dt_f
+        } else {
+            0.06 * dt_f
+        };
+        if target_wet > self.ground_wetness {
+            self.ground_wetness = (self.ground_wetness + wet_rate).min(target_wet);
+        } else {
+            self.ground_wetness = (self.ground_wetness - wet_rate).max(target_wet);
+        }
+
         if self.orbit_auto_enabled {
             let hours_delta = dt * self.time_speed_multiplier() * (24.0 / GAME_DAY_SECONDS);
             self.time_of_day_hours = (self.time_of_day_hours + hours_delta).rem_euclid(24.0);
@@ -420,5 +593,20 @@ mod tests {
         s.camera.yaw_rad = -0.8;
         s.update_interaction(false, 0.5);
         assert!((s.point_lights[0].position - carried_pos).length() < 1e-5);
+    }
+
+    #[test]
+    fn season_and_weather_update_wetness_and_winter_snow() {
+        let mut s = SceneState::new(42);
+        s.weather = WeatherPreset::Rain;
+        for _ in 0..40 {
+            s.step_fixed(0.1);
+        }
+        assert!(s.rain_intensity > 0.7);
+        assert!(s.ground_wetness > 0.6);
+
+        s.set_season(Season::Winter);
+        assert_eq!(s.rain_intensity, 0.0);
+        assert!(s.snow_intensity > 0.7);
     }
 }

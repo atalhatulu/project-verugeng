@@ -1453,41 +1453,41 @@ fn build_procedural_meshes() -> (
     let variants = [
         // 0: Classic Tall Alpine
         SpruceVariant {
-            height: 10.6,
-            lean: [0.18, -0.10],
-            base_r: 2.85,
-            tiers: 10,
-            jitter: 0.14,
+            height: 12.2,
+            lean: [0.24, -0.14],
+            base_r: 3.05,
+            tiers: 11,
+            jitter: 0.16,
             green_tint: [0.036, 0.088, 0.034],
             seed_off: 1.0,
         },
         // 1: Full Mature Broad
         SpruceVariant {
-            height: 10.0,
-            lean: [-0.14, 0.16],
-            base_r: 3.20,
+            height: 10.6,
+            lean: [-0.20, 0.22],
+            base_r: 3.35,
             tiers: 10,
-            jitter: 0.18,
+            jitter: 0.20,
             green_tint: [0.032, 0.082, 0.032],
             seed_off: 2.7,
         },
         // 2: Wind-Sculpted Gnarled
         SpruceVariant {
-            height: 9.5,
-            lean: [0.36, -0.22],
-            base_r: 2.65,
+            height: 8.9,
+            lean: [0.46, -0.28],
+            base_r: 2.55,
             tiers: 9,
-            jitter: 0.28,
+            jitter: 0.30,
             green_tint: [0.038, 0.084, 0.030],
             seed_off: 4.3,
         },
         // 3: Slender Young Spruce
         SpruceVariant {
-            height: 8.8,
-            lean: [-0.08, -0.06],
-            base_r: 2.25,
-            tiers: 9,
-            jitter: 0.12,
+            height: 7.6,
+            lean: [-0.11, -0.09],
+            base_r: 2.05,
+            tiers: 8,
+            jitter: 0.14,
             green_tint: [0.044, 0.102, 0.038],
             seed_off: 6.1,
         },
@@ -2079,6 +2079,29 @@ fn push_spruce_lod(
         push_bent_trunk(verts, indices, var.height, var.lean, 5, 5);
     } else {
         push_bent_trunk(verts, indices, var.height, var.lean, 6, 6);
+        // Occasional dry/dead lower stub branches for natural age variation.
+        for di in 0..4u32 {
+            let dh = variant_hash(seed.wrapping_add(131), di, 0);
+            if dh < 0.35 {
+                continue;
+            }
+            let dy_base = 0.85 + dh * 1.15;
+            let dt = (dy_base / trunk_top).clamp(0.0, 1.0);
+            let d_root = Vec3::new(var.lean[0] * dt * dt, dy_base, var.lean[1] * dt * dt);
+            let d_az = var.seed_off + (di as f32) * 1.57 + (dh - 0.5) * 0.7;
+            let d_len = 0.55 + dh * 0.85;
+            push_woody_limb(
+                verts,
+                indices,
+                d_root,
+                d_az,
+                d_len,
+                -d_len * (0.35 + dh * 0.25),
+                0.038 + dh * 0.022,
+                0.0,
+                0.04,
+            );
+        }
     }
 
     let y_start = 1.45_f32;
@@ -2148,16 +2171,22 @@ fn push_spruce_lod(
                 + Vec3::Y * (tip_dy * 0.22);
             let lat_sway_root = sway_root + (sway_tip - sway_root) * 0.28;
             for sign in [-1.0_f32, 1.0_f32] {
+                let lat_jitter = if is_lod1 { 0.0 } else { (h - 0.5) * 0.14 };
+                let lat_root_j = if is_lod1 {
+                    lat_root
+                } else {
+                    lat_root + Vec3::Y * ((h2 - 0.5) * 0.10)
+                };
                 push_frond_card(
                     verts,
                     indices,
-                    lat_root,
-                    azimuth + sign * lat_angle,
-                    lat_len,
+                    lat_root_j,
+                    azimuth + sign * (lat_angle + lat_jitter),
+                    lat_len * (1.0 + if is_lod1 { 0.0 } else { (h2 - 0.5) * 0.12 }),
                     lat_w,
                     lat_dy,
                     arch * 0.8,
-                    sign * 0.56,
+                    sign * (0.56 + if is_lod1 { 0.0 } else { (h - 0.5) * 0.18 }),
                     lat_sway_root,
                     sway_tip,
                     2,
@@ -2774,8 +2803,8 @@ fn push_fractured_granite_boulder(verts: &mut Vec<FoliageVertex>, indices: &mut 
     // Subdivide 3x -> 1280 triangles
     let (mut ico_v, ico_t) = subdivide(base_v.to_vec(), base_t.to_vec(), 3);
 
-    // 16 sharp plane-clipped granite fracture planes that flatten faces into crisp chiseled slabs
-    let mut cuts: [(Vec3, f32); 16] = [(Vec3::Y, 1.0); 16];
+    // 22 multi-scale granite fracture planes + sculpted horizontal ledges
+    let mut cuts: [(Vec3, f32); 22] = [(Vec3::Y, 1.0); 22];
     for (i, slot) in cuts.iter_mut().enumerate() {
         let u = variant_hash(427, i as u32, 0);
         let v = variant_hash(427, i as u32, 1);
@@ -2784,22 +2813,33 @@ fn push_fractured_granite_boulder(verts: &mut Vec<FoliageVertex>, indices: &mut 
         let phi = v * std::f32::consts::TAU;
         let r = (1.0 - z * z).max(0.0).sqrt();
         let pn = Vec3::new(r * phi.cos(), z, r * phi.sin()).normalize();
-        let lim = 0.52 + w * 0.22;
+        let lim = if i < 14 {
+            0.48 + w * 0.22
+        } else {
+            // Secondary angular bevel planes for crisp cleaved Nordic granite facets
+            0.60 + w * 0.18
+        };
         *slot = (pn, lim);
     }
     for p in &mut ico_v {
         let dir = *p;
-        // Subtle ridged rock roughness before cleavage cuts
+        // Irregular jagged silhouette + deeper stepped strata ledges
         let r1 = 1.0 - (dir.x * 3.7 + dir.y * 5.3 + dir.z * 2.9).sin().abs();
         let r2 = 1.0 - (dir.x * 7.9 - dir.y * 4.1 + dir.z * 6.7).cos().abs();
-        let disp = (r1 - 0.5) * 0.045 + (r2 - 0.5) * 0.022;
+        let r3 = 1.0 - (dir.x * 13.3 + dir.y * 9.7 - dir.z * 11.1).sin().abs();
+        let raw_ledge = dir.y * 6.8 + (dir.x * 2.4 - dir.z * 2.1).sin() * 0.55;
+        let ledge = (raw_ledge - raw_ledge.floor() - 0.5) * 0.048;
+        let disp = (r1 - 0.5) * 0.095 + (r2 - 0.5) * 0.048 + (r3 - 0.5) * 0.022 + ledge;
         *p = dir * (1.0 + disp);
         for &(pn, lim) in &cuts {
             let d = p.dot(pn);
             if d > lim {
-                *p -= pn * (d - lim) * 0.96;
+                *p -= pn * (d - lim) * 1.0;
             }
         }
+        // Slightly flatten/lower the boulder profile so it embeds naturally in the slope.
+        p.y *= 0.78;
+        p.y -= 0.10;
         // Base skirt extending to y = -0.50 so rocks never float on slopes
         if p.y < -0.22 {
             p.y = -0.50;
@@ -2823,7 +2863,8 @@ fn push_fractured_granite_boulder(verts: &mut Vec<FoliageVertex>, indices: &mut 
         for n in &mut smooth_n {
             *n = n.normalize_or_zero();
         }
-        // Emit unshared triangle vertices with 75% flat-face + 25% smooth vertex normals
+        // Emit unshared triangle vertices with 75% flat-faceted / 25% smooth vertex normals
+        // for crisp cleaved Nordic granite planes.
         for tri in src_t {
             let p0 = src_v[tri[0]];
             let p1 = src_v[tri[1]];
@@ -2833,7 +2874,7 @@ fn push_fractured_granite_boulder(verts: &mut Vec<FoliageVertex>, indices: &mut 
             for &vi in tri {
                 let p = src_v[vi];
                 let n = (face_n * 0.75 + smooth_n[vi] * 0.25).normalize_or_zero();
-                let ao = 0.38 + ((p.y + 0.50) / 1.40).clamp(0.0, 1.0) * (1.0 - 0.38);
+                let ao = 0.34 + ((p.y + 0.50) / 1.40).clamp(0.0, 1.0) * (1.0 - 0.34);
                 out_v.push(FoliageVertex {
                     pos: p.to_array(),
                     normal: n.to_array(),
@@ -2847,15 +2888,17 @@ fn push_fractured_granite_boulder(verts: &mut Vec<FoliageVertex>, indices: &mut 
 
     emit_faceted(verts, indices, &ico_v, &ico_t);
 
-    // 1 companion rock shard (1x subdivided = 80 tris, faceted normals)
+    // 1 companion rock shard (2x subdivided = 320 tris, multi-plane granite normals)
     let shard_offset = Vec3::new(0.76, -0.20, 0.36);
     let shard_scale = 0.40_f32;
-    let shard_cuts: [(Vec3, f32); 3] = [
+    let shard_cuts: [(Vec3, f32); 5] = [
         (Vec3::new(-0.85, 0.42, -0.32).normalize(), 0.60),
         (Vec3::new(0.32, 0.88, 0.34).normalize(), 0.64),
         (Vec3::new(0.45, -0.40, -0.80).normalize(), 0.66),
+        (Vec3::new(-0.20, 0.55, 0.81).normalize(), 0.68),
+        (Vec3::new(0.78, 0.18, 0.59).normalize(), 0.70),
     ];
-    let (mut shard_v, shard_t) = subdivide(base_v.to_vec(), base_t.to_vec(), 1);
+    let (mut shard_v, shard_t) = subdivide(base_v.to_vec(), base_t.to_vec(), 2);
     for p in &mut shard_v {
         let dir = *p;
         let wave = (dir.x * 3.5 + dir.y * 5.2 - dir.z * 2.8).sin() * 0.065;
@@ -2872,15 +2915,15 @@ fn push_fractured_granite_boulder(verts: &mut Vec<FoliageVertex>, indices: &mut 
 }
 
 fn push_nordic_shrub_cluster(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
-    // 24 overlapping 1x1 quad cards (48 tris) reusing u_branch_tex (uv in [0,1]x[0,1])
-    // 10 outer radiating low-arching fronds
-    for i in 0..10u32 {
+    // 32 overlapping 1x1 quad cards (64 tris) reusing u_branch_tex (uv in [0,1]x[0,1])
+    // 12 outer radiating low-arching fronds
+    for i in 0..12u32 {
         let h = variant_hash(911, i, 0);
         let h2 = variant_hash(911, i, 1);
         let h3 = variant_hash(911, i, 2);
-        let az = (i as f32 / 10.0) * std::f32::consts::TAU + (h - 0.5) * 0.28;
-        let len = 1.15 + (1.55 - 1.15) * h2;
-        let width = 0.95 + (1.25 - 0.95) * h3;
+        let az = (i as f32 / 12.0) * std::f32::consts::TAU + (h - 0.5) * 0.28;
+        let len = 1.18 + (1.62 - 1.18) * h2;
+        let width = 0.98 + (1.30 - 0.98) * h3;
         let pitch = (6.0 + 18.0 * h).to_radians();
         let tip_dy = len * pitch.sin();
         let roll = (h2 - 0.5) * 0.70; // ±0.35 rad
@@ -2890,14 +2933,14 @@ fn push_nordic_shrub_cluster(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u
         );
     }
 
-    // 8 mid-tier angled fronds
-    for i in 0..8u32 {
+    // 11 mid-tier angled fronds
+    for i in 0..11u32 {
         let h = variant_hash(977, i, 0);
         let h2 = variant_hash(977, i, 1);
         let h3 = variant_hash(977, i, 2);
-        let az = (i as f32 / 8.0) * std::f32::consts::TAU + 0.20 + (h - 0.5) * 0.26;
-        let len = 0.85 + (1.15 - 0.85) * h2;
-        let width = 0.85 + (1.05 - 0.85) * h3;
+        let az = (i as f32 / 11.0) * std::f32::consts::TAU + 0.20 + (h - 0.5) * 0.26;
+        let len = 0.88 + (1.20 - 0.88) * h2;
+        let width = 0.88 + (1.10 - 0.88) * h3;
         let pitch = (28.0 + 22.0 * h).to_radians();
         let tip_dy = len * pitch.sin();
         let roll = (h2 - 0.5) * 0.90; // ±0.45 rad
@@ -2907,14 +2950,14 @@ fn push_nordic_shrub_cluster(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u
         );
     }
 
-    // 6 dense central crown/core fronds rooted near center (0, 0.05..0.25, 0)
-    for i in 0..6u32 {
+    // 9 dense central crown/core fronds rooted near center (0, 0.05..0.25, 0)
+    for i in 0..9u32 {
         let h = variant_hash(1031, i, 0);
         let h2 = variant_hash(1031, i, 1);
         let h3 = variant_hash(1031, i, 2);
-        let az = (i as f32 / 6.0) * std::f32::consts::TAU + 0.42 + (h - 0.5) * 0.30;
-        let len = 0.45 + (0.75 - 0.45) * h2;
-        let width = 0.72 + (0.90 - 0.72) * h3;
+        let az = (i as f32 / 9.0) * std::f32::consts::TAU + 0.42 + (h - 0.5) * 0.30;
+        let len = 0.48 + (0.78 - 0.48) * h2;
+        let width = 0.74 + (0.94 - 0.74) * h3;
         let pitch = (52.0 + 26.0 * h).to_radians();
         let tip_dy = len * pitch.sin();
         let roll = (h2 - 0.5) * 0.60;
@@ -2927,8 +2970,8 @@ fn push_nordic_shrub_cluster(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u
 }
 
 fn push_grass_clump(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
-    // 9 slender, varied-height curved 3D grass/sedge blades (3 vertical segments: 2 quads + 1 tip tri = 45 tris).
-    const BLADE_COUNT: u32 = 9;
+    // 14 multi-angle varied-height curved 3D grass/sedge blades (dense basal tuft breakup, 70 tris).
+    const BLADE_COUNT: u32 = 14;
     const SEGMENTS: usize = 3;
 
     for i in 0..BLADE_COUNT {
@@ -2937,15 +2980,22 @@ fn push_grass_clump(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
         let h2 = variant_hash(1301, i, 2);
         let h3 = variant_hash(1301, i, 3);
 
-        let az = (i as f32 / BLADE_COUNT as f32) * std::f32::consts::TAU + (h0 - 0.5) * 0.72;
+        // Multi-directional tuft fan with crossing yaw/pitch angles (never unidirectional).
+        let az = (i as f32 / BLADE_COUNT as f32) * std::f32::consts::TAU + (h0 - 0.5) * 1.15;
+        let twist = az + (h3 - 0.5) * 0.95;
         let outward = Vec3::new(az.cos(), 0.0, az.sin());
-        let side = Vec3::new(-az.sin(), 0.0, az.cos());
+        let side = Vec3::new(-twist.sin(), 0.0, twist.cos());
 
-        let radial = 0.03 + 0.25 * h1;
+        let radial = if i < 6 {
+            // Denser basal core blades near center
+            0.02 + 0.14 * h1
+        } else {
+            0.08 + 0.30 * h1
+        };
         let root = outward * radial;
-        let height = 0.30 + 0.42 * h2;
-        let base_half_w = (0.022 + 0.012 * h3) * 0.5;
-        let bend = 0.10 + 0.26 * h0;
+        let height = 0.24 + 0.50 * h2;
+        let base_half_w = (0.024 + 0.015 * h3) * 0.5;
+        let bend = 0.08 + 0.32 * h0;
 
         let normal = (outward * 0.45 + Vec3::Y * 0.9).normalize().to_array();
         let base_vert = verts.len() as u32;
