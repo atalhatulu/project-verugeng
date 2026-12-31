@@ -179,6 +179,8 @@ void main() {
         u_terrain.clipmap_params.x * (dist_cheb / max(ring0_half * 0.75, 1.0))
     );
     float h = sample_filtered_height(uv, eff_cell, world_size);
+    float h_raw = texture(u_heightmap, uv).r;
+    float h_shore = min(h, h_raw);
     vec4 nw = texture(u_normal_wear, uv);
     vec3 n = normalize(nw.xyz);
     float wear = nw.w;
@@ -195,22 +197,22 @@ void main() {
         // Dense Nordic spruce groves: multi-scale clumping + headland/treeline krummholz zone.
         float grove_macro = grove_noise(world_xz * 0.0038);
         float grove_meso = grove_noise(world_xz * 0.017 + vec2(4.1, 9.3));
-        float clump = smoothstep(0.28, 0.72, grove_macro * 0.58 + grove_meso * 0.42);
+        float clump = smoothstep(0.34, 0.72, grove_macro * 0.62 + grove_meso * 0.38);
         float valley_boost = clamp((0.55 - wear) * 1.6, -0.22, 0.38);
         float edge_stress = max(max(smoothstep(0.54, 0.70, wear), smoothstep(0.28, 0.40, slope)), smoothstep(265.0, 310.0, h));
         float density = clump + valley_boost - edge_stress * 0.52;
-        keep = (h > water_level + 3.2) && (h < 310.0) && (slope < 0.40) && (wear < 0.70)
+        keep = (h_shore > water_level + 0.95 + slope * 1.4) && (h < 310.0) && (slope < 0.40) && (wear < 0.70)
             && (density > 0.22) && (r > mix(0.62, 0.08, clamp(density, 0.0, 1.0)));
         float hs = hash21(cell_id + vec2(4.2, 8.7));
-        scale = mix(0.72, 1.38, hs);
+        scale = mix(0.55, 1.48, hs);
         if (edge_stress > 0.45) {
             scale = mix(scale, mix(0.28, 0.58, hs), smoothstep(0.45, 0.85, edge_stress));
         } else {
             float hr = hash21(cell_id + vec2(17.9, 3.3));
             if (hr < 0.22) {
-                scale = mix(0.38, 0.68, hs);
+                scale = mix(0.36, 0.64, hs);
             } else if (wear < 0.46 && hr > 0.88) {
-                scale = mix(1.35, 1.65, hs);
+                scale = mix(1.42, 1.72, hs);
             }
         }
         biome_var = edge_stress;
@@ -243,7 +245,7 @@ void main() {
         float clump_g = grove_noise(world_xz * 0.085);
         float grove_macro = grove_noise(world_xz * 0.0038);
         float density = clump_g - grove_macro * 0.14;
-        keep = (h > water_level + 2.4) && (h < 275.0) && (slope < 0.38) && (wear < 0.64)
+        keep = (h_shore > water_level + 0.45 + slope * 0.6) && (h < 275.0) && (slope < 0.38) && (wear < 0.64)
             && (density > 0.08) && (r > mix(0.28, 0.02, clamp(density, 0.0, 1.0)));
         float hs = hash21(cell_id + vec2(5.3, 9.7));
         scale = mix(0.80, 1.45, hs) * (1.0 - smoothstep(18.0, 28.0, dist3d));
@@ -252,7 +254,7 @@ void main() {
     } else {
         // Nordic shrub clusters (enriched in moist valleys and beneath spruce groves).
         float grove_s = grove_noise(world_xz * 0.0038) * 0.5 + (wear < 0.50 ? 0.25 : 0.0);
-        keep = (h > water_level + 2.2) && (h < 335.0) && (slope < 0.46)
+        keep = (h_shore > water_level + 0.65 + slope * 0.9) && (h < 335.0) && (slope < 0.46)
             && (r > mix(0.76, 0.18, clamp(grove_noise(world_xz * 0.024 + vec2(23.1, 7.8)) * 0.65 + grove_s * 0.35, 0.0, 1.0)));
         scale = mix(0.65, 1.45, hash21(cell_id + vec2(11.3, 2.5)))
             * mix(1.0, 0.65, smoothstep(0.28, 0.46, slope));
@@ -328,11 +330,8 @@ void main() {
         float hs = hash21(cell_id + vec2(37.4, 91.2));
         float sp_r = hash21(cell_id + vec2(73.1, 19.4));
         float dec_clump = grove_noise(world_xz * 0.009 + vec2(15.2, 6.8));
-        if (h < 252.0 && slope < 0.28 && dist < 420.0 && sp_r < mix(0.08, 0.20, dec_clump)) {
-            target_arch = 9u;
-            arch_type_f = 1.0;
-            scale = mix(0.85, 1.30, hs);
-        } else if (h < 278.0 && slope < 0.34 && dist < 420.0 && sp_r >= 0.20 && sp_r < mix(0.32, 0.48, dec_clump)) {
+        // Archetype 9 (ancient oak) disabled for Aşama A; keep spruce + silver birch only.
+        if (h < 278.0 && slope < 0.34 && dist < 420.0 && sp_r < mix(0.12, 0.28, dec_clump)) {
             target_arch = 10u;
             arch_type_f = 2.0;
             scale = mix(0.78, 1.25, hs);

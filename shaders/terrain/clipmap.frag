@@ -332,6 +332,7 @@ void main() {
     int dbg_flags = int(u_atmo.radii_km.z + 0.5);
     bool raw_mat = (dbg_flags & 256) != 0;
     bool fix_triplanar = (dbg_flags & 512) != 0;
+    bool fix_sky_sh = (dbg_flags & 1024) != 0;
     vec3 to_cam = ro - v_world_pos;
     float dist = length(to_cam);
     vec3 v = to_cam / max(dist, 1e-4);
@@ -840,16 +841,16 @@ void main() {
     float silt_mask = smoothstep(0.28, 0.72, n_macro * 0.65 + (1.0 - pebble_tex) * 0.35) * (1.0 - smoothstep(0.08, 0.22, slope));
     float stone_mask = smoothstep(0.55, 0.82, pebble_tex) * near_fade;
     vec3 shore_mix_col = raw_mat ? shingle_col : (shingle_col * mix(1.0, 0.72, silt_mask * 0.45));
-    albedo = mix(albedo, shore_mix_col, b_shore * 0.84);
+    albedo = mix(albedo, shore_mix_col, b_shore * 0.90);
     pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(scree_pbr_rg, macro_n, 1.15), b_shore * 0.82);
     pbr_ao = mix(pbr_ao, scree_ao, b_shore * 0.82);
     roughness = mix(roughness, mix(scree_rough, 0.28, stone_mask * 0.65), b_shore * 0.82);
 
     float above_water = smoothstep(water_level - 0.35, water_level + 0.25, elev);
     float splash_wet = (1.0 - smoothstep(water_level + 0.05, water_level + 1.85, elev + shore_warp * 0.25)) * above_water;
-    float submerged_dark = mix(0.38, 1.0, above_water);
+    float submerged_dark = mix(0.62, 1.0, above_water);
     // Physical wetness darkening preserves underlying 2K pebble/rock detail (no flat grey paint-over).
-    albedo *= submerged_dark * mix(1.0, 0.42, splash_wet);
+    albedo *= submerged_dark * mix(1.0, 0.48, splash_wet);
     float kelp_mask = smoothstep(0.42, 0.78, n_mid);
     albedo = mix(albedo, vec3(0.022, 0.040, 0.026), kelp_mask * (1.0 - above_water) * 0.55);
     roughness = mix(0.84, roughness, above_water);
@@ -1055,7 +1056,7 @@ void main() {
     float low_sun = smoothstep(0.35, 0.02, l.y) * sun_above;
     vec3 sky_up = sample_sky(vec3(0.0, 0.96, 0.0));
     vec3 sky_mid_sun = sample_sky(normalize(vec3(l.x, 0.40, l.z)));
-    vec3 sky_irrad = eval_sky_sh(bent_n) * INV_PI;
+    vec3 sky_irrad = fix_sky_sh ? eval_sky_sh(bent_n) : (eval_sky_sh(bent_n) * INV_PI);
     // Lift sunset/twilight shadows with authentic cool zenith blue sky fill instead of black-brown crush.
     sky_irrad += (sky_up * 0.55 + vec3(0.018, 0.032, 0.068)) * (low_sun * clamp(bent_n.y * 0.5 + 0.5, 0.25, 1.0));
     if (precip_lit > 0.001) {
@@ -1147,9 +1148,9 @@ void main() {
         float rain_f = clamp(u_atmo.weather_and_season.y, 0.0, 1.0);
         float snow_f = clamp(u_atmo.weather_and_season.z, 0.0, 1.0);
         float precip = max(rain_f, snow_f);
-        float alt_att = exp(-max(v_world_pos.y - 195.0, 0.0) * mix(0.0055, 0.0012, precip));
-        float fade_start = mix(420.0, 380.0, precip);
-        float fade_rate = mix(0.00034, 0.00032, precip);
+        float alt_att = exp(-max(v_world_pos.y - 195.0, 0.0) * mix(0.0038, 0.0012, precip));
+        float fade_start = mix(280.0, 260.0, precip);
+        float fade_rate = mix(0.00050, 0.00036, precip);
         float far_fade = clamp(1.0 - exp(-max(dist - fade_start, 0.0) * fade_rate * alt_att), 0.0, mix(0.68, 0.84, precip));
         vec3 view_dir = -v;
         vec3 horizon = sample_sky(normalize(vec3(view_dir.x, max(view_dir.y, 0.025), view_dir.z)));

@@ -401,10 +401,11 @@ void main() {
             float m_26 = noise2d(v_world_pos.xz * 26.0 - vec2(v_local_pos.y * 9.0, 5.3));
             float l_26 = noise2d(v_world_pos.xz * 26.0 + vec2(4.7, 9.1));
             float crevice = smoothstep(0.78, 0.22, rock_ao);
-            float moss_mask = smoothstep(0.42, 0.78, n.y) * smoothstep(0.46, 0.80, m_8 * 0.55 + m_26 * 0.45) * (0.30 + 0.70 * crevice);
+            float shore_moss_boost = mix(1.0, 1.45, smoothstep(WATER_LEVEL + 10.0, WATER_LEVEL + 0.5, v_world_pos.y));
+            float moss_mask = clamp(smoothstep(0.38, 0.74, n.y) * smoothstep(0.38, 0.76, m_8 * 0.55 + m_26 * 0.45) * (0.35 + 0.65 * crevice) * shore_moss_boost, 0.0, 1.0);
             float lichen_mask = smoothstep(0.44, 0.78, n.y) * smoothstep(0.58, 0.86, l_26 * 0.65 + g_48 * 0.35);
             rock_col = mix(rock_col, vec3(0.165, 0.175, 0.125), lichen_mask * 0.44);
-            rock_col = mix(rock_col, vec3(0.042, 0.086, 0.020), moss_mask * 0.68);
+            rock_col = mix(rock_col, vec3(0.052, 0.080, 0.026), moss_mask * 0.78);
         }
 
         // Crisp granular micro-speckled frost/snow dusting in crevices & ledges (zero smooth cow-spots).
@@ -586,7 +587,11 @@ void main() {
     }
     if (is_leaf > 0.5 && !is_tree_lab) {
         float fl_luma = dot(base_color, vec3(0.2126, 0.7152, 0.0722));
-        base_color = mix(base_color, vec3(fl_luma), 0.22) * vec3(0.86, 0.92, 0.84);
+        if (v_archetype < 5.5) {
+            base_color = mix(base_color, vec3(fl_luma), 0.32) * vec3(0.76, 0.84, 0.74);
+        } else {
+            base_color = mix(base_color, vec3(fl_luma), 0.22) * vec3(0.86, 0.92, 0.84);
+        }
     }
 
     float precip_lit = clamp(max(u_atmo.weather_and_season.y, u_atmo.weather_and_season.z), 0.0, 1.0);
@@ -622,7 +627,8 @@ void main() {
     vec3 sky_up = sample_sky(vec3(0.0, 0.96, 0.0));
     vec3 sky_mid_sun = sample_sky(normalize(vec3(l.x, 0.40, l.z)));
     vec3 sky_n = normalize(mix(n_shade, vec3(0.0, 1.0, 0.0), 0.35 * is_leaf));
-    vec3 sky_irrad = eval_sky_sh(sky_n) * INV_PI;
+    bool fix_sky_sh = (int(u_atmo.radii_km.z + 0.5) & 1024) != 0;
+    vec3 sky_irrad = fix_sky_sh ? eval_sky_sh(sky_n) : (eval_sky_sh(sky_n) * INV_PI);
     direct *= mix(1.0, 0.20, precip_lit);
     sky_irrad += (sky_up * 0.55 + vec3(0.018, 0.032, 0.068)) * (low_sun * clamp(sky_n.y * 0.5 + 0.5, 0.25, 1.0));
     if (precip_lit > 0.001) {

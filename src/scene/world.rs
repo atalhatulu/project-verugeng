@@ -406,6 +406,7 @@ pub struct LabInspectorState {
     pub pitch_rad: f32,
     pub distance: f32,
     pub auto_spin: bool,
+    pub camera_locked: bool,
 }
 
 impl Default for LabInspectorState {
@@ -416,6 +417,7 @@ impl Default for LabInspectorState {
             pitch_rad: 0.22,
             distance: 4.8,
             auto_spin: false,
+            camera_locked: false,
         }
     }
 }
@@ -467,6 +469,7 @@ pub struct SceneState {
     pub debug_view: DebugViewMode,
     pub raw_materials: bool,
     pub fix_triplanar: bool,
+    pub fix_sky_sh: bool,
     pub cloud_preset: CloudCoverPreset,
     pub season: Season,
     pub weather: WeatherPreset,
@@ -516,6 +519,7 @@ impl SceneState {
             debug_view: DebugViewMode::Off,
             raw_materials: false,
             fix_triplanar: false,
+            fix_sky_sh: true,
             cloud_preset: CloudCoverPreset::Cloudy,
             season: Season::Summer,
             weather: WeatherPreset::Clear,

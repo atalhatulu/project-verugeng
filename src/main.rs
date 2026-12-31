@@ -44,6 +44,7 @@ fn main() -> ExitCode {
     let debug_view = parse_debug_view(&args);
     let raw_materials = args.iter().any(|a| a == "--raw-materials");
     let fix_triplanar = args.iter().any(|a| a == "--fix-triplanar");
+    let fix_sky_sh = parse_fix_sky_sh(&args);
     let initial_season = parse_season(&args);
     let initial_weather = parse_weather(&args);
     let dump_heightmap_path = parse_dump_heightmap_path(&args);
@@ -65,6 +66,7 @@ fn main() -> ExitCode {
         debug_view,
         raw_materials,
         fix_triplanar,
+        fix_sky_sh,
         initial_season,
         initial_weather,
         dump_heightmap_path,
@@ -83,6 +85,18 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn parse_fix_sky_sh(args: &[String]) -> bool {
+    let mut enabled = true;
+    for arg in args {
+        if arg == "--fix-sky-sh" {
+            enabled = true;
+        } else if arg == "--no-fix-sky-sh" {
+            enabled = false;
+        }
+    }
+    enabled
 }
 
 fn parse_debug_view(args: &[String]) -> Option<verugeng::scene::world::DebugViewMode> {

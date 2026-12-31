@@ -45,6 +45,7 @@ pub fn run_windowed(
     debug_view: Option<crate::scene::world::DebugViewMode>,
     raw_materials: bool,
     fix_triplanar: bool,
+    fix_sky_sh: bool,
     initial_season: Option<crate::scene::world::Season>,
     initial_weather: Option<crate::scene::world::WeatherPreset>,
     dump_heightmap_path: Option<PathBuf>,
@@ -91,6 +92,7 @@ pub fn run_windowed(
     }
     scene.raw_materials = raw_materials;
     scene.fix_triplanar = fix_triplanar;
+    scene.fix_sky_sh = fix_sky_sh;
     if let Some(season) = initial_season {
         scene.set_season(season);
     }
@@ -114,7 +116,14 @@ pub fn run_windowed(
     if open_editor && open_menu {
         editor.chrome.force_open_scene_menu = true;
     }
-    if tree_lab {
+    let gltf_bench = std::env::args().any(|a| {
+        a.starts_with("--gltf-test=") || a == "--gltf-lod" || a == "--gltf-lineup"
+    });
+    if tree_lab && gltf_bench {
+        scene.lab.item = crate::scene::world::LabItem::SpruceLod0;
+        scene.lab.auto_spin = false;
+    }
+    if tree_lab && !gltf_bench {
         editor
             .chrome
             .add_empty_tab(crate::scene::asset::EmptyBackground::Dark, &mut scene);
@@ -426,6 +435,8 @@ impl ApplicationHandler for VerugengApp {
                     self.scene.camera.position = glam::Vec3::from_array(pos);
                     self.scene.camera.yaw_rad = yaw_deg.to_radians();
                     self.scene.camera.pitch_rad = pitch_deg.to_radians();
+                    self.scene.lab.camera_locked = true;
+                    self.scene.lab.auto_spin = false;
                     if self.walk_mode {
                         self.scene.camera.mode = crate::scene::camera::MovementMode::Walking;
                         let ground_y = self.scene.terrain_heights.sample_height_m(pos[0], pos[2]);

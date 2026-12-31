@@ -249,12 +249,15 @@ void main() {
     float froxel_z = clamp(log(max(dist, FROXEL_NEAR) / FROXEL_NEAR) / log(FROXEL_FAR / FROXEL_NEAR), 0.0, 1.0);
     vec4 fog_vol = texture(u_froxel_fog, vec3(screen_uv, froxel_z));
     float local_fog = clamp(1.0 - fog_vol.a, 0.0, 1.0);
-    // Boost multi-scale wind capillary ripples across open water (dist > 25 m) so open-lake
-    // reflections break up naturally instead of looking like a flat mirror.
+    // Low-frequency calm/breeze patches + shore shelter so near-shore reflections read softly.
+    float breeze_mask = mix(0.26, 0.90, smoothstep(0.28, 0.76, ripple_fbm(v_world_pos.xz * 0.0085 + vec2(3.7, 11.2))));
+    float shore_calm = smoothstep(0.0, 6.5, water_depth);
+    float calm_scale = mix(0.24, 0.65, breeze_mask * shore_calm);
     float open_wind_boost = mix(1.0, 1.32, smoothstep(25.0, 160.0, dist) * (1.0 - local_fog * 0.6));
     float ripple_fade = mix(0.34, 0.62, 1.0 - smoothstep(150.0, 1800.0, dist))
         * mix(1.0, 1.50, clamp(precip_w_top + local_fog * 0.65, 0.0, 1.0))
         * open_wind_boost
+        * calm_scale
         * max(u_atmo.tuning_b.y, 0.0);
     vec2 wind_xz = v_world_pos.xz * vec2(1.0, 1.65);
     vec2 p1 = wind_xz * 0.55 + vec2(time_s * 0.32, time_s * 0.14);
@@ -272,7 +275,7 @@ void main() {
     vec4 gf1 = texture(u_fft_grad_foam, vec3(v_world_pos.xz / L_CASCADE[1], 1.0));
     vec4 gf2 = texture(u_fft_grad_foam, vec3(v_world_pos.xz / L_CASCADE[2], 2.0));
     vec2 fft_slope = (gf0.xy + gf1.xy * 0.85 + gf2.xy * 0.65 * c2_fade)
-        * mix(1.0, 1.45, precip_w_top) * clamp(u_atmo.tuning_b.y, 0.2, 2.5);
+        * mix(1.0, 1.45, precip_w_top) * calm_scale * clamp(u_atmo.tuning_b.y, 0.2, 2.5);
     float fft_foam = clamp(max(gf0.z, gf1.z), 0.0, 1.0);
 
     float cap_fade = (1.0 - smoothstep(10.0, 35.0, dist)) * 0.45;
@@ -329,12 +332,12 @@ void main() {
     float moon_weight = smoothstep(0.05, -0.08, l.y) * max(moon_dir.y, 0.0);
     float sun_above = smoothstep(-0.02, 0.03, l.y);
 
-    // Jerlov Type III (clear coastal/alpine) -> Jerlov Type 1C (overcast/turbid rain) absorption.
-    vec3 k_clear = vec3(0.390, 0.065, 0.088) + 0.080;
+    // Shallow-readable clear coastal/alpine water -> turbid overcast rain absorption.
+    vec3 k_clear = vec3(0.26, 0.14, 0.16);
     vec3 k_overcast = vec3(0.450, 0.110, 0.220) + 0.150;
     vec3 absorption = exp(-water_depth * mix(k_clear, k_overcast, precip_w_top));
     float water_light = clamp(max(l.y, 0.0) * 2.2, 0.0, 1.0) * sun_above + 0.06 * moon_weight + 0.015;
-    vec3 deep_scatter = mix(vec3(0.004, 0.022, 0.032), vec3(0.006, 0.013, 0.016), precip_w_top * 0.92) * water_light;
+    vec3 deep_scatter = mix(vec3(0.007, 0.018, 0.019), vec3(0.006, 0.012, 0.015), precip_w_top * 0.92) * water_light;
     vec3 refracted = mix(deep_scatter, bed_color, absorption);
 
     vec3 color;
@@ -484,7 +487,7 @@ void main() {
             sun_spec += vec3(0.35, 0.48, 0.78) * m_spec * moon_weight * shadow;
         }
 
-        float refl_fresnel = clamp(fresnel * max(u_atmo.tuning_b.z, 0.0), 0.02, 0.96);
+        float refl_fresnel = clamp(fresnel * max(u_atmo.tuning_b.z, 0.0) * 1.12, 0.03, 0.96);
         float mist_refl_atten = mix(1.0, 0.55, local_fog);
         color = mix(refracted, reflected, refl_fresnel * mist_refl_atten) + sun_spec * mix(1.0, 0.08, precip_w_top) * mist_refl_atten;
         color *= mix(1.0, 0.68, water_cloud_sh * sun_above * (1.0 - precip_w_top * 0.8));
@@ -527,11 +530,11 @@ void main() {
         float foam_pat = foam_noise * 0.65 + foam_fine * 0.35;
         float foam_inner = smoothstep(0.0, max(0.18, depth_aa * 1.8), water_depth);
         float foam_band = exp(-water_depth * 2.8) * foam_inner;
-        float foam_dist_fade = mix(0.24, 0.10, smoothstep(80.0, 480.0, dist));
+        float foam_dist_fade = mix(0.10, 0.04, smoothstep(80.0, 480.0, dist));
         float shore_foam = foam_band * smoothstep(0.38, 0.80, foam_pat) * foam_dist_fade;
         float crest_foam = max(
-            smoothstep(0.75, 0.98, v_wave_crest) * smoothstep(0.50, 0.85, foam_noise) * 0.10,
-            fft_foam * smoothstep(0.32, 0.80, foam_pat) * mix(0.28, 0.45, precip_w_top)
+            smoothstep(0.75, 0.98, v_wave_crest) * smoothstep(0.50, 0.85, foam_noise) * 0.08,
+            fft_foam * smoothstep(0.32, 0.80, foam_pat) * mix(0.10, 0.28, precip_w_top)
         );
         vec3 foam_day = mix(vec3(0.45, 0.52, 0.58), vec3(0.90, 0.94, 0.97), max(l.y, 0.2) * shadow);
         vec3 foam_night = vec3(0.06, 0.09, 0.15) * max(moon_weight, 0.25);

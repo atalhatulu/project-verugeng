@@ -170,7 +170,8 @@ impl AtmosphereUniforms {
                 a.atmosphere_radius_km,
                 ((scene.debug_view as u32)
                     | if scene.raw_materials { 256 } else { 0 }
-                    | if scene.fix_triplanar { 512 } else { 0 }) as f32,
+                    | if scene.fix_triplanar { 512 } else { 0 }
+                    | if scene.fix_sky_sh { 1024 } else { 0 }) as f32,
                 (scene.cloud_preset.coverage_boost() + scene.weather.cloud_boost())
                     .clamp(-0.20, 0.72),
             ],
@@ -375,6 +376,18 @@ mod tests {
         assert_eq!(std::mem::size_of::<AtmosphereUniforms>(), 128);
         assert_eq!(std::mem::align_of::<AtmosphereUniforms>(), 4);
         assert_eq!(std::mem::size_of::<AtmosphereUniforms>() % 16, 0);
+    }
+
+    #[test]
+    fn atmosphere_uniforms_packs_fix_sky_sh_flag() {
+        let mut scene = SceneState::new(7);
+        scene.fix_sky_sh = true;
+        let on = AtmosphereUniforms::from_scene(&scene);
+        assert_ne!((on.radii_km[2] as u32) & 1024, 0);
+
+        scene.fix_sky_sh = false;
+        let off = AtmosphereUniforms::from_scene(&scene);
+        assert_eq!((off.radii_km[2] as u32) & 1024, 0);
     }
 
     #[test]
