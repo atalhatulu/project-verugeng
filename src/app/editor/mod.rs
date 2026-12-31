@@ -12,8 +12,7 @@ use std::path::Path;
 
 use crate::gfx::vulkan::hud::GpuPassTimings;
 use crate::scene::asset::{
-    EmptyBackground, EnvironmentMode, EnvironmentSection, PrimitiveKind, SceneAsset,
-    TerrainSection, TransformData,
+    EmptyBackground, EnvironmentMode, EnvironmentSection, SceneAsset, TerrainSection, TransformData,
 };
 use crate::scene::runtime::{EntityHandle, RuntimeScene};
 use crate::scene::world::SceneState;
@@ -308,22 +307,7 @@ fn apply_tab_mode(chrome: &mut EngineChromeState, scene: &mut SceneState, mode: 
             scene.camera.yaw_rad = to_target.x.atan2(-to_target.z);
             scene.camera.pitch_rad = to_target.y.clamp(-1.0, 1.0).asin();
             scene.runtime = RuntimeScene::default();
-            let cube = scene.runtime.create_entity(
-                "Test Cube",
-                None,
-                TransformData {
-                    position: [0.0, 0.5, 0.0],
-                    ..Default::default()
-                },
-            );
-            scene.runtime.set_mesh(cube, Some(PrimitiveKind::Cube));
             chrome.selected_entity = None;
-            if !matches!(
-                chrome.selected,
-                HierarchyNode::Environment | HierarchyNode::Camera
-            ) {
-                chrome.selected = HierarchyNode::Environment;
-            }
         }
     }
 }

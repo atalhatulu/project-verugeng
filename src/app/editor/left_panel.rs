@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use crate::scene::asset::{EnvironmentMode, PrimitiveKind, TransformData};
-use crate::scene::runtime::{EntityHandle, PointLightState};
+use crate::scene::asset::{PrimitiveKind, TransformData};
+use crate::scene::runtime::{EntityHandle, PointLightState, SceneFeature};
 use crate::scene::world::SceneState;
 
 use super::theme::{
@@ -98,7 +98,7 @@ fn draw_fs_tree(ui: &mut egui::Ui, entries: &[FsEntry], filter: &str, selected_p
 }
 
 pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut SceneState) {
-    let is_empty = matches!(scene.environment_mode, EnvironmentMode::Empty { .. });
+    let is_empty = !scene.runtime.has_any_procedural_feature();
     egui::Panel::left("verugeng_left_panel")
         .exact_size(240.0)
         .frame(
@@ -207,6 +207,24 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
                                     editor.push_log("Added Point Light node.");
                                     editor.chrome.add_node_menu_open = false;
                                 }
+                                ui.separator();
+                                for (label, feat) in [
+                                    ("Camera", SceneFeature::Camera),
+                                    ("Sun & Sky", SceneFeature::SunAndSky),
+                                    ("Volumetric Clouds", SceneFeature::Clouds),
+                                    ("Volumetric Fog", SceneFeature::VolumetricFog),
+                                    ("FFT Water", SceneFeature::Water),
+                                    ("Terrain & Erosion", SceneFeature::Terrain),
+                                    ("Foliage", SceneFeature::Foliage),
+                                ] {
+                                    if action_button(ui, label, false, w).clicked() {
+                                        let h = scene.runtime.create_entity(label, None, tr);
+                                        scene.runtime.set_feature(h, Some(feat));
+                                        editor.chrome.selected_entity = Some(h);
+                                        editor.push_log(format!("Added {label} node."));
+                                        editor.chrome.add_node_menu_open = false;
+                                    }
+                                }
                             });
                     }
                     filter_input(ui, &mut editor.chrome.search_query, "Filter Nodes...");
@@ -216,71 +234,17 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
                         .id_salt("scene_tree_scroll")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            if is_empty {
-                                let nodes = [HierarchyNode::Environment, HierarchyNode::Camera];
-                                for node in nodes {
-                                    let lbl = node.label();
-                                    if !q.is_empty() && !lbl.to_ascii_lowercase().contains(&q) {
-                                        continue;
-                                    }
-                                    draw_node_row(ui, editor, node, lbl);
-                                }
-                            } else {
-                                egui::CollapsingHeader::new("World")
-                                    .default_open(true)
-                                    .show(ui, |ui| {
-                                        let groups: [(&str, &[HierarchyNode]); 2] = [
-                                            (
-                                                "Environment",
-                                                &[
-                                                    HierarchyNode::SunAndSky,
-                                                    HierarchyNode::Clouds,
-                                                    HierarchyNode::VolumetricFog,
-                                                    HierarchyNode::FftWater,
-                                                    HierarchyNode::Terrain,
-                                                    HierarchyNode::Forest,
-                                                ],
-                                            ),
-                                            ("Cameras", &[HierarchyNode::Camera]),
-                                        ];
-                                        for (gname, nodes) in groups {
-                                            egui::CollapsingHeader::new(
-                                                egui::RichText::new(gname)
-                                                    .size(11.5)
-                                                    .color(TEXT_MUTED),
-                                            )
-                                            .default_open(true)
-                                            .show(
-                                                ui,
-                                                |ui| {
-                                                    for &node in nodes {
-                                                        let lbl = node.label();
-                                                        if !q.is_empty()
-                                                            && !lbl
-                                                                .to_ascii_lowercase()
-                                                                .contains(&q)
-                                                        {
-                                                            continue;
-                                                        }
-                                                        draw_node_row(ui, editor, node, lbl);
-                                                    }
-                                                },
-                                            );
-                                        }
-                                    });
-                            }
                             let roots = scene.runtime.children_of(None);
-                            if !roots.is_empty() {
-                                ui.add_space(SPACE_XS);
-                                egui::CollapsingHeader::new(
-                                    egui::RichText::new("Nodes").size(11.5).color(TEXT_MUTED),
-                                )
-                                .default_open(true)
-                                .show(ui, |ui| {
-                                    for root in roots {
-                                        draw_runtime_node_tree(ui, editor, scene, root, &q, 0);
-                                    }
-                                });
+                            if roots.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("Empty scene — click + to add nodes.")
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                );
+                            } else {
+                                for root in roots {
+                                    draw_runtime_node_tree(ui, editor, scene, root, &q, 0);
+                                }
                             }
                         });
                 });
@@ -351,6 +315,16 @@ fn draw_runtime_node_tree(
         HierarchyNode::PointLights
     } else if scene.runtime.meshes[idx].is_some() {
         HierarchyNode::TestCube
+    } else if let Some(feat) = scene.runtime.features[idx] {
+        match feat {
+            SceneFeature::SunAndSky => HierarchyNode::SunAndSky,
+            SceneFeature::Clouds => HierarchyNode::Clouds,
+            SceneFeature::VolumetricFog => HierarchyNode::VolumetricFog,
+            SceneFeature::Water => HierarchyNode::FftWater,
+            SceneFeature::Terrain => HierarchyNode::Terrain,
+            SceneFeature::Foliage => HierarchyNode::Forest,
+            SceneFeature::Camera => HierarchyNode::Camera,
+        }
     } else {
         HierarchyNode::Environment
     };
@@ -385,34 +359,5 @@ fn draw_runtime_node_tree(
     }
     for child in children {
         draw_runtime_node_tree(ui, editor, scene, child, filter, depth + 1);
-    }
-}
-
-fn draw_node_row(ui: &mut egui::Ui, editor: &mut EditorState, node: HierarchyNode, lbl: &str) {
-    let active = editor.chrome.selected_entity.is_none() && editor.chrome.selected == node;
-    let clicked = ui
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let (ir, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-            draw_node_icon(
-                ui.painter(),
-                ir.center(),
-                node,
-                if active { ACCENT } else { TEXT_MUTED },
-            );
-            ui.selectable_label(
-                active,
-                egui::RichText::new(lbl).color(if active {
-                    TEXT_ON_ACCENT
-                } else {
-                    TEXT_SECONDARY
-                }),
-            )
-            .clicked()
-        })
-        .inner;
-    if clicked {
-        editor.chrome.selected = node;
-        editor.chrome.selected_entity = None;
     }
 }

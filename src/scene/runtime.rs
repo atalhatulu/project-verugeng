@@ -130,6 +130,56 @@ impl SceneSource for FsSceneSource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SceneFeature {
+    SunAndSky,
+    Clouds,
+    VolumetricFog,
+    Water,
+    Terrain,
+    Foliage,
+    Camera,
+}
+
+impl SceneFeature {
+    pub fn to_component(self) -> ComponentData {
+        match self {
+            Self::SunAndSky => ComponentData::SunAndSky,
+            Self::Clouds => ComponentData::Clouds,
+            Self::VolumetricFog => ComponentData::VolumetricFog,
+            Self::Water => ComponentData::Water,
+            Self::Terrain => ComponentData::Terrain,
+            Self::Foliage => ComponentData::Foliage,
+            Self::Camera => ComponentData::Camera,
+        }
+    }
+
+    pub fn from_component(comp: &ComponentData) -> Option<Self> {
+        match comp {
+            ComponentData::SunAndSky => Some(Self::SunAndSky),
+            ComponentData::Clouds => Some(Self::Clouds),
+            ComponentData::VolumetricFog => Some(Self::VolumetricFog),
+            ComponentData::Water => Some(Self::Water),
+            ComponentData::Terrain => Some(Self::Terrain),
+            ComponentData::Foliage => Some(Self::Foliage),
+            ComponentData::Camera => Some(Self::Camera),
+            _ => None,
+        }
+    }
+
+    pub fn is_procedural(self) -> bool {
+        matches!(
+            self,
+            Self::SunAndSky
+                | Self::Clouds
+                | Self::VolumetricFog
+                | Self::Water
+                | Self::Terrain
+                | Self::Foliage
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ButtonState {
     pub pressed: bool,
@@ -204,6 +254,7 @@ pub struct RuntimeScene {
     pub doors: Vec<Option<DoorState>>,
     pub lights: Vec<Option<PointLightState>>,
     pub meshes: Vec<Option<PrimitiveKind>>,
+    pub features: Vec<Option<SceneFeature>>,
     pub connections: Vec<RuntimeConnection>,
     pub id_map: HashMap<PersistentId, EntityHandle>,
     next_id_counter: u64,
@@ -311,7 +362,12 @@ impl RuntimeScene {
             let mut door = None;
             let mut light = None;
             let mut mesh = None;
+            let mut feature = None;
             for comp in &edef.components {
+                if let Some(f) = SceneFeature::from_component(comp) {
+                    feature = Some(f);
+                    continue;
+                }
                 match comp {
                     ComponentData::Transform(t) => local_t = *t,
                     ComponentData::Mesh(kind) => mesh = Some(*kind),
@@ -336,6 +392,7 @@ impl RuntimeScene {
                             },
                         });
                     }
+                    _ => {}
                 }
             }
             let h = scene.alloc_entity(pid, edef.name.clone(), local_t)?;
@@ -344,6 +401,7 @@ impl RuntimeScene {
             scene.doors[idx] = door;
             scene.lights[idx] = light;
             scene.meshes[idx] = mesh;
+            scene.features[idx] = feature;
             if let Some(parent_local) = &edef.parent {
                 pending_parents.push((h, PersistentId::parse_relative(&[], parent_local)));
             }
@@ -380,6 +438,9 @@ impl RuntimeScene {
             let mut components = vec![ComponentData::Transform(self.local_transforms[i])];
             if let Some(kind) = self.meshes[i] {
                 components.push(ComponentData::Mesh(kind));
+            }
+            if let Some(f) = self.features[i] {
+                components.push(f.to_component());
             }
             if let Some(b) = self.buttons[i] {
                 components.push(ComponentData::Button { pressed: b.pressed });
@@ -463,6 +524,21 @@ impl RuntimeScene {
         if self.is_alive(h) {
             self.meshes[h.index as usize] = kind;
         }
+    }
+
+    pub fn set_feature(&mut self, h: EntityHandle, f: Option<SceneFeature>) {
+        if self.is_alive(h) {
+            self.features[h.index as usize] = f;
+        }
+    }
+
+    pub fn has_feature(&self, f: SceneFeature) -> bool {
+        (0..self.ids.len()).any(|i| self.alive[i] && self.features[i] == Some(f))
+    }
+
+    pub fn has_any_procedural_feature(&self) -> bool {
+        (0..self.ids.len())
+            .any(|i| self.alive[i] && self.features[i].is_some_and(SceneFeature::is_procedural))
     }
 
     pub fn set_point_light(&mut self, h: EntityHandle, light: Option<PointLightState>) {
@@ -558,6 +634,7 @@ impl RuntimeScene {
         let door = self.doors[sidx];
         let light = self.lights[sidx];
         let mesh = self.meshes[sidx];
+        let feature = self.features[sidx];
         let pid = self.next_unique_pid(&copy_name);
         let dst = self
             .alloc_entity(pid, copy_name, t)
@@ -568,6 +645,7 @@ impl RuntimeScene {
         self.doors[didx] = door;
         self.lights[didx] = light;
         self.meshes[didx] = mesh;
+        self.features[didx] = feature;
 
         let children = self.children_of(Some(src));
         for child in children {
@@ -753,6 +831,7 @@ impl RuntimeScene {
         self.doors.push(None);
         self.lights.push(None);
         self.meshes.push(None);
+        self.features.push(None);
         self.id_map.insert(pid, handle);
         Ok(handle)
     }
@@ -811,7 +890,12 @@ impl RuntimeScene {
             let mut door = None;
             let mut light = None;
             let mut mesh = None;
+            let mut feature = None;
             for comp in &edef.components {
+                if let Some(f) = SceneFeature::from_component(comp) {
+                    feature = Some(f);
+                    continue;
+                }
                 match comp {
                     ComponentData::Transform(t) => local_t = *t,
                     ComponentData::Mesh(kind) => mesh = Some(*kind),
@@ -836,6 +920,7 @@ impl RuntimeScene {
                             },
                         });
                     }
+                    _ => {}
                 }
             }
             let h = self.alloc_entity(pid.clone(), edef.name.clone(), local_t)?;
@@ -843,6 +928,7 @@ impl RuntimeScene {
             self.doors[h.index as usize] = door;
             self.lights[h.index as usize] = light;
             self.meshes[h.index as usize] = mesh;
+            self.features[h.index as usize] = feature;
             if let Some(parent_local) = &edef.parent {
                 pending_parents.push((h, PersistentId::parse_relative(chain, parent_local)));
             } else if let Some(ref root_pid) = inst_root_pid {

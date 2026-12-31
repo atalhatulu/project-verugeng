@@ -106,6 +106,13 @@ fn default_light_radius() -> f32 {
 pub enum ComponentData {
     Transform(TransformData),
     Mesh(PrimitiveKind),
+    SunAndSky,
+    Clouds,
+    VolumetricFog,
+    Water,
+    Terrain,
+    Foliage,
+    Camera,
     Button {
         pressed: bool,
     },

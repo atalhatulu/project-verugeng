@@ -24,6 +24,97 @@
     )),
     entities: [
         (
+            id: "sun_and_sky",
+            name: "Sun & Sky",
+            parent: None,
+            components: [
+                Transform((
+                    position: (0.0, 0.0, 0.0),
+                    rotation_deg: (0.0, 0.0, 0.0),
+                    scale: (1.0, 1.0, 1.0),
+                )),
+                SunAndSky,
+            ],
+        ),
+        (
+            id: "volumetric_clouds",
+            name: "Volumetric Clouds",
+            parent: None,
+            components: [
+                Transform((
+                    position: (0.0, 0.0, 0.0),
+                    rotation_deg: (0.0, 0.0, 0.0),
+                    scale: (1.0, 1.0, 1.0),
+                )),
+                Clouds,
+            ],
+        ),
+        (
+            id: "volumetric_fog",
+            name: "Volumetric Fog",
+            parent: None,
+            components: [
+                Transform((
+                    position: (0.0, 0.0, 0.0),
+                    rotation_deg: (0.0, 0.0, 0.0),
+                    scale: (1.0, 1.0, 1.0),
+                )),
+                VolumetricFog,
+            ],
+        ),
+        (
+            id: "fft_water",
+            name: "FFT Water",
+            parent: None,
+            components: [
+                Transform((
+                    position: (0.0, 195.0, 0.0),
+                    rotation_deg: (0.0, 0.0, 0.0),
+                    scale: (1.0, 1.0, 1.0),
+                )),
+                Water,
+            ],
+        ),
+        (
+            id: "terrain_erosion",
+            name: "Terrain & Erosion",
+            parent: None,
+            components: [
+                Transform((
+                    position: (0.0, 0.0, 0.0),
+                    rotation_deg: (0.0, 0.0, 0.0),
+                    scale: (1.0, 1.0, 1.0),
+                )),
+                Terrain,
+            ],
+        ),
+        (
+            id: "foliage",
+            name: "Foliage",
+            parent: None,
+            components: [
+                Transform((
+                    position: (0.0, 0.0, 0.0),
+                    rotation_deg: (0.0, 0.0, 0.0),
+                    scale: (1.0, 1.0, 1.0),
+                )),
+                Foliage,
+            ],
+        ),
+        (
+            id: "main_camera",
+            name: "Main Camera",
+            parent: None,
+            components: [
+                Transform((
+                    position: (0.0, 290.0, 420.0),
+                    rotation_deg: (-12.0, 0.0, 0.0),
+                    scale: (1.0, 1.0, 1.0),
+                )),
+                Camera,
+            ],
+        ),
+        (
             id: "fg_lantern",
             name: "Foreground Lantern",
             parent: None,

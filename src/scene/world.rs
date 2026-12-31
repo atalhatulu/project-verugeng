@@ -717,10 +717,9 @@ impl SceneState {
         self.runtime
             .resolve_ground_relative_lights(|x, z| hf.sample_height_m(x, z));
         if self.tree_lab_mode
-            || matches!(
-                self.environment_mode,
-                crate::scene::asset::EnvironmentMode::Empty { .. }
-            )
+            || !self
+                .runtime
+                .has_feature(crate::scene::runtime::SceneFeature::Terrain)
         {
             return;
         }

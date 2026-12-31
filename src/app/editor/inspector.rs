@@ -523,5 +523,113 @@ fn draw_entity_inspector(
                     });
                 });
             }
+
+            if let Some(feat) = scene.runtime.features[idx] {
+                use crate::scene::runtime::SceneFeature;
+                match feat {
+                    SceneFeature::SunAndSky => {
+                        card_frame().show(ui, |ui| {
+                            section_block(ui, "ent_sky", "Sun & Sky", |ui| {
+                                let mut hours = scene.time_of_day_hours as f32;
+                                if slider_row_hhmm(ui, "Time", &mut hours) {
+                                    scene.set_time_of_day(hours as f64);
+                                }
+                                slider_row_float(
+                                    ui,
+                                    "Exposure EV",
+                                    &mut scene.tuning.exposure_offset,
+                                    -2.0..=2.0,
+                                    2,
+                                );
+                            });
+                        });
+                    }
+                    SceneFeature::Clouds => {
+                        card_frame().show(ui, |ui| {
+                            section_block(ui, "ent_clouds", "Volumetric Clouds", |ui| {
+                                slider_row_float(
+                                    ui,
+                                    "Coverage",
+                                    &mut scene.tuning.cloud_coverage_offset,
+                                    -0.4..=0.5,
+                                    2,
+                                );
+                                slider_row_float(
+                                    ui,
+                                    "Wind Speed",
+                                    &mut scene.tuning.cloud_speed_scale,
+                                    0.0..=4.0,
+                                    2,
+                                );
+                            });
+                        });
+                    }
+                    SceneFeature::VolumetricFog => {
+                        card_frame().show(ui, |ui| {
+                            section_block(ui, "ent_fog", "Volumetric Fog", |ui| {
+                                slider_row_float(
+                                    ui,
+                                    "Density",
+                                    &mut scene.tuning.fog_density_scale,
+                                    0.0..=3.0,
+                                    2,
+                                );
+                                slider_row_float(
+                                    ui,
+                                    "Height (m)",
+                                    &mut scene.tuning.fog_height_bias,
+                                    -60.0..=80.0,
+                                    1,
+                                );
+                            });
+                        });
+                    }
+                    SceneFeature::Water => {
+                        card_frame().show(ui, |ui| {
+                            section_block(ui, "ent_water", "FFT Water", |ui| {
+                                slider_row_float(
+                                    ui,
+                                    "Water Level (m)",
+                                    &mut scene.terrain.water_level_m,
+                                    120.0..=260.0,
+                                    1,
+                                );
+                            });
+                        });
+                    }
+                    SceneFeature::Terrain => {
+                        card_frame().show(ui, |ui| {
+                            section_block(ui, "ent_terrain", "Terrain & Erosion", |ui| {
+                                ui.checkbox(&mut scene.show_terrain, "Visible");
+                                ui.checkbox(&mut scene.wireframe_mode, "Wireframe");
+                            });
+                        });
+                    }
+                    SceneFeature::Foliage => {
+                        card_frame().show(ui, |ui| {
+                            section_block(ui, "ent_foliage", "Foliage", |ui| {
+                                ui.checkbox(&mut scene.show_foliage, "Visible");
+                            });
+                        });
+                    }
+                    SceneFeature::Camera => {
+                        card_frame().show(ui, |ui| {
+                            section_block(ui, "ent_camera", "Camera", |ui| {
+                                if let Some(m) = segmented_row(
+                                    ui,
+                                    &[
+                                        (MovementMode::Flying, "Fly"),
+                                        (MovementMode::Walking, "Walk"),
+                                    ],
+                                    scene.camera.mode,
+                                ) {
+                                    scene.camera.mode = m;
+                                }
+                                ui.checkbox(&mut scene.dof_enabled, "Depth of Field");
+                            });
+                        });
+                    }
+                }
+            }
         });
 }

@@ -886,9 +886,14 @@ impl VulkanRenderer {
 
         let sc_image = self.swapchain.images[image_index as usize];
         let sc_view = self.swapchain.views[image_index as usize];
-        if let crate::scene::asset::EnvironmentMode::Empty { background } = scene.environment_mode {
-            // Empty scene: skip sky, shadow, terrain, GTAO, froxel, cloud, water, foliage passes.
-            let rgb = background.clear_rgb_f32();
+        let has_procedural = scene.runtime.has_any_procedural_feature();
+        if !has_procedural {
+            let rgb = match scene.environment_mode {
+                crate::scene::asset::EnvironmentMode::Empty { background } => {
+                    background.clear_rgb_f32()
+                }
+                crate::scene::asset::EnvironmentMode::Procedural => [0.0103, 0.0103, 0.0103],
+            };
             cmd_image_barrier(
                 device,
                 cmd,
@@ -927,7 +932,22 @@ impl VulkanRenderer {
                 write_ts(idx);
             }
         } else {
-            // Full procedural landscape render passes.
+            let has_terrain = scene
+                .runtime
+                .has_feature(crate::scene::runtime::SceneFeature::Terrain);
+            let has_sky = scene
+                .runtime
+                .has_feature(crate::scene::runtime::SceneFeature::SunAndSky);
+            let has_clouds = scene
+                .runtime
+                .has_feature(crate::scene::runtime::SceneFeature::Clouds);
+            let has_water = scene
+                .runtime
+                .has_feature(crate::scene::runtime::SceneFeature::Water);
+            let has_foliage = scene
+                .runtime
+                .has_feature(crate::scene::runtime::SceneFeature::Foliage);
+            // Full procedural landscape render passes (gated per RuntimeScene node).
             // 2. 3-cascade texel-snapped shadow map (CSM).
             write_ts(2);
             let updated_csm = self.shadows.record_csm(
@@ -943,7 +963,7 @@ impl VulkanRenderer {
                 self.terrain.base_cell_size_m,
                 64,
                 [scene.camera.position.x, scene.camera.position.z],
-                scene.show_terrain && !scene.tree_lab_mode,
+                has_terrain && scene.show_terrain && !scene.tree_lab_mode,
                 self.frame_counter,
                 crate::gfx::gpu_types::active_shadow_light_dir(scene.sun.direction()).to_array(),
             );
@@ -970,7 +990,7 @@ impl VulkanRenderer {
                 frame_idx,
                 &self.depth,
                 [scene.camera.position.x, scene.camera.position.z],
-                scene.show_terrain && !scene.tree_lab_mode,
+                has_terrain && scene.show_terrain && !scene.tree_lab_mode,
             );
             write_ts(5);
 
@@ -995,7 +1015,7 @@ impl VulkanRenderer {
 
             // 4. Half-res clouds compute.
             write_ts(8);
-            let cloud_idx = if scene.tree_lab_mode {
+            let cloud_idx = if scene.tree_lab_mode || !has_clouds {
                 0
             } else {
                 self.clouds.record_clouds(device, cmd, frame_idx)
@@ -1006,7 +1026,7 @@ impl VulkanRenderer {
             write_ts(10);
             if scene.tree_lab_mode {
                 self.foliage.record_tree_lab(device, cmd, scene.lab.item);
-            } else if scene.show_terrain && scene.show_foliage {
+            } else if has_terrain && has_foliage && scene.show_terrain && scene.show_foliage {
                 let ground_y = scene
                     .terrain_heights
                     .sample_height_m(scene.camera.position.x, scene.camera.position.z);
@@ -1049,20 +1069,24 @@ impl VulkanRenderer {
                 &self.hdr_color,
                 &self.depth,
                 [scene.camera.position.x, scene.camera.position.z],
-                scene.show_terrain && !scene.tree_lab_mode,
+                has_terrain && scene.show_terrain && !scene.tree_lab_mode,
                 scene.wireframe_mode,
             );
             write_ts(13);
 
             // 5a. Sky HDR (also draws flat y = 0 reference ground in tree_lab_mode).
             write_ts(14);
-            self.sky
-                .record_hdr_sky(device, cmd, frame_idx, &self.hdr_color, &self.depth);
+            if has_sky {
+                self.sky
+                    .record_hdr_sky(device, cmd, frame_idx, &self.hdr_color, &self.depth);
+            }
             write_ts(15);
 
             // 5b. Procedural foliage & rocks (optional, toggle with V).
             write_ts(16);
-            if scene.tree_lab_mode || (scene.show_terrain && scene.show_foliage) {
+            if scene.tree_lab_mode
+                || (has_terrain && has_foliage && scene.show_terrain && scene.show_foliage)
+            {
                 cmd_image_barrier(
                     device,
                     cmd,
@@ -1109,7 +1133,7 @@ impl VulkanRenderer {
 
             // 5c. Clouds composite.
             write_ts(18);
-            if !scene.tree_lab_mode {
+            if !scene.tree_lab_mode && has_clouds {
                 self.clouds
                     .record_composite(device, cmd, cloud_idx, &self.hdr_color, &self.depth);
             }
@@ -1117,7 +1141,7 @@ impl VulkanRenderer {
 
             // 5d. Water.
             write_ts(20);
-            if !scene.tree_lab_mode {
+            if !scene.tree_lab_mode && has_water {
                 self.water.record_water(
                     device,
                     cmd,

@@ -240,7 +240,7 @@ fn draw_plane_mesh(
 }
 
 fn draw_empty_scene_canvas(ctx: &egui::Context, scene: &SceneState) {
-    let is_empty = matches!(scene.environment_mode, EnvironmentMode::Empty { .. });
+    let is_empty = !scene.runtime.has_any_procedural_feature();
     if !is_empty && scene.runtime.iter_meshes().next().is_none() {
         return;
     }

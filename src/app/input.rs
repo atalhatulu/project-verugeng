@@ -210,15 +210,15 @@ impl InputState {
                 self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
             let zoom_held = self.keys.contains(&KeyCode::KeyZ);
 
-            let ground_y = if matches!(
-                scene.environment_mode,
-                crate::scene::asset::EnvironmentMode::Empty { .. }
-            ) {
-                0.0
-            } else {
+            let ground_y = if scene
+                .runtime
+                .has_feature(crate::scene::runtime::SceneFeature::Terrain)
+            {
                 scene
                     .terrain_heights
                     .sample_height_m(scene.camera.position.x, scene.camera.position.z)
+            } else {
+                0.0
             };
 
             scene.camera.step_movement(
