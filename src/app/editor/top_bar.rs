@@ -209,8 +209,12 @@ pub fn draw_top_bar(
                     });
                 });
 
-                // Align scene tabs' left edge with the viewport left edge (240 px left panel).
-                let viewport_left_x = bar_left + 236.0;
+                // Align scene tabs' left edge with the live left panel / viewport edge.
+                let left_w = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<f32>(egui::Id::new("left_panel_live_w")))
+                    .unwrap_or(244.0);
+                let viewport_left_x = bar_left + left_w + SPACE_XS;
                 let cur_x = ui.cursor().left();
                 if viewport_left_x > cur_x {
                     ui.add_space(viewport_left_x - cur_x);
@@ -245,11 +249,17 @@ pub fn draw_top_bar(
                         ui.allocate_exact_size(egui::vec2(w, HEIGHT_BAR_BTN), egui::Sense::click());
                     let p = ui.painter();
                     if active {
-                        p.rect_filled(rect, egui::CornerRadius::same(RADIUS_BUTTON), BG_INPUT);
+                        let tab_cr = egui::CornerRadius {
+                            nw: 6,
+                            ne: 6,
+                            sw: 0,
+                            se: 0,
+                        };
+                        p.rect_filled(rect, tab_cr, BG_INPUT);
                         p.line_segment(
                             [
-                                egui::pos2(rect.left() + 4.0, rect.bottom() - 1.0),
-                                egui::pos2(rect.right() - 4.0, rect.bottom() - 1.0),
+                                egui::pos2(rect.left() + 4.0, rect.top() + 1.0),
+                                egui::pos2(rect.right() - 4.0, rect.top() + 1.0),
                             ],
                             egui::Stroke::new(2.0, ACCENT),
                         );

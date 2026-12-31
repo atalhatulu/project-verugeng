@@ -523,25 +523,32 @@ pub fn section_block(ui: &mut egui::Ui, id: &str, title: &str, body: impl FnOnce
 }
 
 pub fn slider_row_hhmm(ui: &mut egui::Ui, label: &str, hours: &mut f32) -> bool {
+    let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).size(11.5).color(TEXT_PRIMARY));
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add_sized(
+            [92.0, 18.0],
+            egui::Label::new(egui::RichText::new(label).size(11.0).color(TEXT_PRIMARY)).truncate(),
+        );
+        let slider_w = (ui.available_width() - 48.0).max(56.0);
+        ui.spacing_mut().slider_width = slider_w;
+        changed = ui
+            .add(
+                egui::Slider::new(hours, 0.0..=23.9833)
+                    .show_value(false)
+                    .clamping(egui::SliderClamping::Always),
+            )
+            .changed();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(format_hhmm(*hours as f64))
                     .monospace()
-                    .size(11.0)
+                    .size(10.5)
                     .color(TEXT_SECONDARY),
             );
         });
     });
-    let w = ui.available_width();
-    ui.spacing_mut().slider_width = (w - SPACE_XS).max(60.0);
-    ui.add(
-        egui::Slider::new(hours, 0.0..=23.9833)
-            .show_value(false)
-            .clamping(egui::SliderClamping::Always),
-    )
-    .changed()
+    changed
 }
 
 pub fn slider_row_float(
@@ -551,23 +558,30 @@ pub fn slider_row_float(
     range: std::ops::RangeInclusive<f32>,
     decimals: usize,
 ) -> bool {
+    let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).size(11.5).color(TEXT_PRIMARY));
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add_sized(
+            [92.0, 18.0],
+            egui::Label::new(egui::RichText::new(label).size(11.0).color(TEXT_PRIMARY)).truncate(),
+        );
+        let slider_w = (ui.available_width() - 48.0).max(56.0);
+        ui.spacing_mut().slider_width = slider_w;
+        changed = ui
+            .add(
+                egui::Slider::new(value, range)
+                    .show_value(false)
+                    .clamping(egui::SliderClamping::Always),
+            )
+            .changed();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(format!("{value:.decimals$}"))
                     .monospace()
-                    .size(11.0)
+                    .size(10.5)
                     .color(TEXT_SECONDARY),
             );
         });
     });
-    let w = ui.available_width();
-    ui.spacing_mut().slider_width = (w - SPACE_XS).max(60.0);
-    ui.add(
-        egui::Slider::new(value, range)
-            .show_value(false)
-            .clamping(egui::SliderClamping::Always),
-    )
-    .changed()
+    changed
 }

@@ -530,9 +530,9 @@ pub fn draw_camera_script_panel(ui: &mut egui::Ui, scene: &mut SceneState) {
             .size(11.5)
             .color(TEXT_PRIMARY),
     )
-    .default_open(scene.camera_rig.active_camera_id.is_some())
+    .default_open(scene.camera_rig.script_playing)
     .show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.small_button("Add Camera").clicked() {
                 let name = format!("Cam {}", scene.camera_rig.nodes.len() + 1);
                 let id = scene.camera_rig.add_camera(

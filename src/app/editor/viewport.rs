@@ -4,9 +4,9 @@ use crate::scene::asset::EnvironmentMode;
 use crate::scene::world::SceneState;
 
 use super::theme::{
-    ACCENT, AXIS_X, AXIS_Y, AXIS_Z, BG_CANVAS, BG_HOVER, BG_PANEL, HAIRLINE, HEIGHT_BAR_BTN,
+    ACCENT, AXIS_X, AXIS_Y, AXIS_Z, BG_HOVER, BG_PANEL, HAIRLINE, HEIGHT_BAR_BTN,
     RADIUS_BUTTON, RADIUS_CONTROL, SPACE_SM, SPACE_XS, TEXT_MUTED, TEXT_ON_ACCENT, TEXT_PRIMARY,
-    TEXT_SECONDARY, bg_gizmo_disc, bg_overlay,
+    TEXT_SECONDARY, bg_overlay,
 };
 use super::{EditorActions, RuntimeOverlayState};
 
@@ -575,15 +575,11 @@ fn draw_translation_gizmo(
     p.circle_filled(p0, 3.5, TEXT_PRIMARY);
 }
 
-fn draw_scene_camera_gizmos(ctx: &egui::Context, scene: &SceneState) {
-    if scene.camera_rig.nodes.is_empty() {
+fn draw_scene_camera_gizmos(ctx: &egui::Context, scene: &SceneState, vp_rect: egui::Rect) {
+    if !scene.show_camera_gizmos || scene.camera_rig.nodes.is_empty() {
         return;
     }
     let screen = ctx.content_rect();
-    let vp_rect = egui::Rect::from_min_max(
-        egui::pos2(screen.left() + 240.0, screen.top() + 36.0),
-        egui::pos2(screen.right() - 290.0, screen.bottom() - 44.0),
-    );
     if vp_rect.width() < 20.0 || vp_rect.height() < 20.0 {
         return;
     }
@@ -610,57 +606,25 @@ fn draw_scene_camera_gizmos(ctx: &egui::Context, scene: &SceneState) {
         let cright = cfwd.cross(glam::Vec3::Y).normalize_or(glam::Vec3::X);
         let cup = cright.cross(cfwd).normalize_or(glam::Vec3::Y);
 
-        let (stroke_col, fill_col, label_col) = if node.active {
+        let (stroke_col, label_col) = if node.active {
             (
-                egui::Color32::from_rgba_unmultiplied(75, 215, 255, 215),
-                egui::Color32::from_rgba_unmultiplied(75, 215, 255, 38),
-                egui::Color32::from_rgb(130, 230, 255),
+                egui::Color32::from_rgba_unmultiplied(235, 120, 255, 235),
+                egui::Color32::from_rgb(240, 165, 255),
             )
         } else {
             (
-                egui::Color32::from_rgba_unmultiplied(210, 215, 225, 140),
-                egui::Color32::from_rgba_unmultiplied(210, 215, 225, 22),
-                egui::Color32::from_rgb(200, 206, 216),
+                egui::Color32::from_rgba_unmultiplied(210, 115, 230, 170),
+                egui::Color32::from_rgb(215, 160, 225),
             )
         };
-        let stroke = egui::Stroke::new(if node.active { 1.6 } else { 1.1 }, stroke_col);
+        let stroke = egui::Stroke::new(if node.active { 1.5 } else { 1.1 }, stroke_col);
         let proj = |w: glam::Vec3| project_world(w, cam_pos, fwd, right, up, focal, center);
 
-        // Camera body box (0.40 x 0.26 x 0.50 m)
-        let bx = 0.20_f32;
-        let by = 0.13_f32;
-        let bz_back = -0.35_f32;
-        let bz_front = 0.15_f32;
+        // Godot-style magenta wireframe frustum pyramid extending forward
         let o = node.position;
-        let body = [
-            o + cright * (-bx) + cup * (-by) + cfwd * bz_back,
-            o + cright * bx + cup * (-by) + cfwd * bz_back,
-            o + cright * bx + cup * by + cfwd * bz_back,
-            o + cright * (-bx) + cup * by + cfwd * bz_back,
-            o + cright * (-bx) + cup * (-by) + cfwd * bz_front,
-            o + cright * bx + cup * (-by) + cfwd * bz_front,
-            o + cright * bx + cup * by + cfwd * bz_front,
-            o + cright * (-bx) + cup * by + cfwd * bz_front,
-        ];
-        let bp: Vec<Option<egui::Pos2>> = body.iter().map(|&w| proj(w)).collect();
-        for (a, b) in [
-            (0, 1), (1, 2), (2, 3), (3, 0),
-            (4, 5), (5, 6), (6, 7), (7, 4),
-            (0, 4), (1, 5), (2, 6), (3, 7),
-        ] {
-            if let (Some(pa), Some(pb)) = (bp[a], bp[b]) {
-                p.line_segment([pa, pb], stroke);
-            }
-        }
-        // Translucent front & top faces
-        if let (Some(a), Some(b), Some(c), Some(d)) = (bp[4], bp[5], bp[6], bp[7]) {
-            p.add(egui::Shape::convex_polygon(vec![a, b, c, d], fill_col, egui::Stroke::NONE));
-        }
-
-        // Translucent frustum pyramid extending 1.5 m forward
-        let fdist = 1.5_f32;
+        let fdist = 1.6_f32;
         let half_h = fdist * (node.fov_y_deg.to_radians() * 0.5).tan() * 0.45;
-        let half_w = half_h * 1.6;
+        let half_w = half_h * 1.55;
         let f_center = o + cfwd * fdist;
         let fr = [
             f_center + cright * (-half_w) + cup * (-half_h),
@@ -668,10 +632,9 @@ fn draw_scene_camera_gizmos(ctx: &egui::Context, scene: &SceneState) {
             f_center + cright * half_w + cup * half_h,
             f_center + cright * (-half_w) + cup * half_h,
         ];
-        let apex = proj(o + cfwd * bz_front);
+        let apex = proj(o);
         let fp: Vec<Option<egui::Pos2>> = fr.iter().map(|&w| proj(w)).collect();
         if let (Some(a), Some(b), Some(c), Some(d)) = (fp[0], fp[1], fp[2], fp[3]) {
-            p.add(egui::Shape::convex_polygon(vec![a, b, c, d], fill_col, egui::Stroke::NONE));
             p.line_segment([a, b], stroke);
             p.line_segment([b, c], stroke);
             p.line_segment([c, d], stroke);
@@ -682,11 +645,29 @@ fn draw_scene_camera_gizmos(ctx: &egui::Context, scene: &SceneState) {
                 p.line_segment([ap, c], stroke);
                 p.line_segment([ap, d], stroke);
             }
-            // Top-up indicator triangle
-            let up_tip = proj(f_center + cup * (half_h + 0.28));
+            // Wireframe upward-pointing triangle on the top edge
+            let up_tip = proj(f_center + cup * (half_h + 0.30));
             if let Some(ut) = up_tip {
-                p.add(egui::Shape::convex_polygon(vec![d, c, ut], fill_col, stroke));
+                p.line_segment([d, ut], stroke);
+                p.line_segment([c, ut], stroke);
             }
+        }
+
+        // Godot-style cream-yellow 2D film camera icon at origin
+        if let Some(ic) = apex {
+            let icon_fill = egui::Color32::from_rgb(244, 237, 210);
+            let icon_outline = egui::Stroke::new(1.3, egui::Color32::from_rgb(28, 28, 32));
+            let body_r = egui::Rect::from_center_size(ic, egui::vec2(14.0, 9.5));
+            p.rect(body_r, egui::CornerRadius::same(2), icon_fill, icon_outline, egui::StrokeKind::Outside);
+            p.circle(egui::pos2(ic.x - 4.0, ic.y - 7.0), 3.6, icon_fill, icon_outline);
+            p.circle(egui::pos2(ic.x + 3.5, ic.y - 7.0), 3.6, icon_fill, icon_outline);
+            let lens = vec![
+                egui::pos2(ic.x + 7.5, ic.y - 2.0),
+                egui::pos2(ic.x + 12.0, ic.y - 4.2),
+                egui::pos2(ic.x + 12.0, ic.y + 4.2),
+                egui::pos2(ic.x + 7.5, ic.y + 2.0),
+            ];
+            p.add(egui::Shape::convex_polygon(lens, icon_fill, icon_outline));
         }
 
         if let Some(lbl_p) = proj(o + cup * 0.45) {
@@ -708,21 +689,21 @@ fn draw_scene_camera_gizmos(ctx: &egui::Context, scene: &SceneState) {
 
 pub fn draw_runtime_viewport_overlay(
     ctx: &egui::Context,
+    vp_rect: egui::Rect,
     runtime: &mut RuntimeOverlayState,
     scene: &mut SceneState,
     selected: Option<crate::scene::runtime::EntityHandle>,
     actions: &mut EditorActions,
 ) {
     draw_empty_scene_canvas(ctx, scene);
-    draw_scene_camera_gizmos(ctx, scene);
+    draw_scene_camera_gizmos(ctx, scene, vp_rect);
     draw_translation_gizmo(ctx, runtime, scene, selected);
-    let left_offset = 240.0 + SPACE_SM;
-    let right_offset = 290.0 + SPACE_SM;
-    let top_offset = 36.0 + SPACE_SM;
+    let left_offset = vp_rect.left() + SPACE_SM;
+    let right_offset = (ctx.content_rect().right() - vp_rect.right()).max(0.0) + SPACE_SM;
+    let top_offset = vp_rect.top() + SPACE_SM;
 
     // 0. Subtle translucent top-center Live / Frozen toggle pill for the 3D viewport
-    let screen_w = ctx.content_rect().width();
-    let vp_center_x = left_offset + (screen_w - left_offset - right_offset).max(160.0) * 0.5;
+    let vp_center_x = vp_rect.center().x;
     let pill_w = 88.0;
     egui::Area::new(egui::Id::new("viewport_live_sim_pill"))
         .order(egui::Order::Foreground)
@@ -901,7 +882,7 @@ pub fn draw_runtime_viewport_overlay(
                         ] {
                             let selected = runtime.gizmo_mode == mode;
                             let fg = if selected {
-                                ACCENT
+                                TEXT_ON_ACCENT
                             } else {
                                 TEXT_SECONDARY
                             };
@@ -939,39 +920,44 @@ pub fn draw_runtime_viewport_overlay(
                 });
         });
 
-    // 2. Live Interactive Godot-style 3D X/Y/Z Axis Gizmo (top-right inside viewport)
+    // 2. Live Interactive Draggable 3D X/Y/Z Orientation Gizmo (top-right inside viewport)
     egui::Area::new(egui::Id::new("viewport_top_right_gizmo"))
         .anchor(egui::Align2::RIGHT_TOP, [-right_offset, top_offset])
         .fade_in(false)
         .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(78.0, 78.0), egui::Sense::click());
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(82.0, 82.0), egui::Sense::click_and_drag());
             let center = rect.center();
             let p = ui.painter();
+            let is_hot_disc = resp.hovered() || resp.dragged();
 
-            p.circle_filled(center, 36.0, bg_gizmo_disc());
+            // Subtle translucent disc normally, pronounced dark disc + rim on hover/drag.
+            let disc_bg = if is_hot_disc {
+                egui::Color32::from_rgba_unmultiplied(16, 18, 24, 175)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(16, 18, 24, 38)
+            };
+            let disc_rim = if is_hot_disc {
+                egui::Stroke::new(1.2, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 82))
+            } else {
+                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18))
+            };
+            p.circle(center, 37.0, disc_bg, disc_rim);
+
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                let d = resp.drag_delta();
+                scene.camera.rotate(d.x * 0.010, -d.y * 0.010);
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
 
             let fwd = scene.camera.forward();
             let right = scene.camera.right();
             let up = right.cross(fwd).normalize_or_zero();
-            let radius = 25.0;
+            let radius = 26.0;
 
             let mut axes: [(glam::Vec3, egui::Color32, &str, bool, f32, f32); 6] = [
-                (
-                    glam::Vec3::X,
-                    AXIS_X,
-                    "X",
-                    true,
-                    -std::f32::consts::FRAC_PI_2,
-                    0.0,
-                ),
-                (
-                    -glam::Vec3::X,
-                    AXIS_X,
-                    "-X",
-                    false,
-                    std::f32::consts::FRAC_PI_2,
-                    0.0,
-                ),
+                (glam::Vec3::X, AXIS_X, "X", true, -std::f32::consts::FRAC_PI_2, 0.0),
+                (-glam::Vec3::X, AXIS_X, "-X", false, std::f32::consts::FRAC_PI_2, 0.0),
                 (glam::Vec3::Y, AXIS_Y, "Y", true, 0.0, -1.45),
                 (-glam::Vec3::Y, AXIS_Y, "-Y", false, 0.0, 1.45),
                 (glam::Vec3::Z, AXIS_Z, "Z", true, std::f32::consts::PI, 0.0),
@@ -999,10 +985,11 @@ pub fn draw_runtime_viewport_overlay(
                     .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
                     .map(|(_, lbl)| lbl)
             });
-            if hovered_lbl.is_some() {
+            if hovered_lbl.is_some() && !resp.dragged() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
 
+            p.circle_filled(center, 2.8, egui::Color32::from_rgba_unmultiplied(235, 238, 245, 210));
             for (dir, col, lbl, positive, snap_yaw, snap_pitch) in axes {
                 let sx = dir.dot(right) * radius;
                 let sy = -dir.dot(up) * radius;
@@ -1010,32 +997,36 @@ pub fn draw_runtime_viewport_overlay(
                 let is_hot = hovered_lbl == Some(lbl);
                 if positive {
                     let draw_col = if is_hot { brighten_color(col, 0.35) } else { col };
-                    let line_w = if is_hot { 3.2 } else { 2.2 };
-                    let dot_r = if is_hot { 10.5 } else { 8.5 };
+                    let line_w = if is_hot { 2.8 } else { 2.0 };
+                    let dot_r = if is_hot { 9.8 } else { 8.0 };
                     p.line_segment([center, tip], egui::Stroke::new(line_w, draw_col));
-                    p.circle_filled(tip, dot_r, draw_col);
+                    p.circle(
+                        tip,
+                        dot_r,
+                        draw_col,
+                        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(10, 12, 16, 180)),
+                    );
                     p.text(
                         tip,
                         egui::Align2::CENTER_CENTER,
                         lbl,
                         egui::FontId::proportional(9.5),
-                        BG_CANVAS,
+                        egui::Color32::WHITE,
                     );
                 } else {
-                    let dot_r = if is_hot { 7.2 } else { 5.5 };
+                    let dot_r = if is_hot { 6.6 } else { 4.8 };
                     let stroke_col = if is_hot { brighten_color(col, 0.35) } else { col };
-                    let dim = egui::Color32::from_rgba_unmultiplied(
+                    let fill = egui::Color32::from_rgba_unmultiplied(
                         stroke_col.r(),
                         stroke_col.g(),
                         stroke_col.b(),
-                        if is_hot { 210 } else { 150 },
+                        if is_hot { 150 } else { 48 },
                     );
-                    p.circle_filled(tip, dot_r, dim);
-                    p.circle_stroke(tip, dot_r, egui::Stroke::new(if is_hot { 1.6 } else { 1.0 }, stroke_col));
+                    p.circle(tip, dot_r, fill, egui::Stroke::new(if is_hot { 1.6 } else { 1.1 }, stroke_col));
                 }
 
                 if let Some(cp) = click_pos
-                    && cp.distance(tip) <= 10.0
+                    && cp.distance(tip) <= 10.5
                 {
                     scene.camera.yaw_rad = snap_yaw;
                     scene.camera.pitch_rad = snap_pitch;

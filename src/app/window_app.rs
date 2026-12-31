@@ -701,6 +701,39 @@ impl ApplicationHandler for VerugengApp {
                             self.set_cursor_lock(false);
                         }
                     }
+                    KeyAction::TogglePlayStop => {
+                        if self.editor.editor_mode {
+                            self.editor.runtime.gizmo_dragging_axis = None;
+                            self.editor.runtime.watchdog_paused = false;
+                            self.low_fps_streak = 0;
+                            self.cloth_lmb_down = false;
+                            self.input.clear_held_inputs();
+                            let (snapshot, warning) = self.scene.enter_play_mode();
+                            self.play_snapshot = Some(snapshot);
+                            if let Some(msg) = warning {
+                                log::warn!("{msg}");
+                                self.editor.push_log(msg);
+                            }
+                            self.editor.editor_mode = false;
+                            self.editor.runtime.play_state =
+                                crate::app::editor::PlayState::Playing;
+                            self.set_cursor_lock(true);
+                        } else {
+                            if let Some(snapshot) = self.play_snapshot.take() {
+                                self.scene.exit_play_mode(snapshot);
+                            }
+                            self.editor.editor_mode = true;
+                            self.editor.runtime.play_state =
+                                crate::app::editor::PlayState::Editing;
+                            self.editor.runtime.live_sim = false;
+                            self.editor.runtime.gizmo_dragging_axis = None;
+                            self.editor.runtime.watchdog_paused = false;
+                            self.low_fps_streak = 0;
+                            self.cloth_lmb_down = false;
+                            self.input.clear_held_inputs();
+                            self.set_cursor_lock(false);
+                        }
+                    }
                     KeyAction::ReloadShaders => {
                         if let Some(renderer) = self.renderer.as_mut()
                             && let Err(err) = renderer.reload_shaders()
@@ -950,18 +983,18 @@ impl ApplicationHandler for VerugengApp {
                     };
                 }
 
-                let enable_mesh_collision = !self.editor.editor_mode
-                    && self.editor.runtime.play_state == crate::app::editor::PlayState::Playing;
+                let mode = self.editor.engine_mode();
+                let enable_mesh_collision = mode == crate::app::editor::EngineMode::Play;
                 let allow_interaction = !self.editor.editor_mode;
-                self.input.apply_to_scene(
-                    &mut self.scene,
-                    dt as f32,
-                    enable_mesh_collision,
-                    allow_interaction,
-                );
-                let sim_active = !self.editor.editor_mode
-                    || self.editor.runtime.play_state == crate::app::editor::PlayState::Playing
-                    || self.editor.runtime.live_sim;
+                if mode.allows_camera_input() {
+                    self.input.apply_to_scene(
+                        &mut self.scene,
+                        dt as f32,
+                        enable_mesh_collision,
+                        allow_interaction,
+                    );
+                }
+                let sim_active = mode.allows_sim();
                 if self.smoke_frames.is_none()
                     && self.total_frames >= 12
                     && !self.editor.is_paused()
@@ -1158,7 +1191,7 @@ impl ApplicationHandler for VerugengApp {
                             editor_actions =
                                 draw_editor_ui(ui, &mut self.editor, &mut self.scene, &metrics);
                         });
-                        if self.editor.editor_mode && !self.editor.runtime.live_sim {
+                        if self.editor.engine_mode().allows_undo_sync() {
                             self.editor.chrome.sync_document(&self.scene);
                         }
                         ew.handle_platform_output(w, full_output.platform_output);

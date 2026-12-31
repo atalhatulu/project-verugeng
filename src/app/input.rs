@@ -23,6 +23,7 @@ pub enum KeyAction {
     ToggleMenu,
     ToggleTuningMenu,
     TogglePause,
+    TogglePlayStop,
     ReloadShaders,
     ScreenshotClipboard,
 }
@@ -71,6 +72,9 @@ impl InputState {
                         self.keys.insert(code);
                     }
                     if code == KeyCode::F5 {
+                        return KeyAction::TogglePlayStop;
+                    }
+                    if code == KeyCode::F6 {
                         return KeyAction::ReloadShaders;
                     }
                     if matches!(code, KeyCode::PrintScreen | KeyCode::F12) {
@@ -95,6 +99,9 @@ impl InputState {
                             scene.set_tree_lab_mode(!scene.tree_lab_mode);
                         }
                         KeyCode::F5 => {
+                            return KeyAction::TogglePlayStop;
+                        }
+                        KeyCode::F6 => {
                             return KeyAction::ReloadShaders;
                         }
                         KeyCode::PrintScreen | KeyCode::F12 => {
@@ -109,7 +116,7 @@ impl InputState {
                         KeyCode::F7 => {
                             return KeyAction::ToggleTuningMenu;
                         }
-                        KeyCode::KeyC | KeyCode::F6 => {
+                        KeyCode::KeyC => {
                             scene.dof_enabled = !scene.dof_enabled;
                             log::info!(
                                 "DoF / Autofocus mode (C): {}",
@@ -228,11 +235,22 @@ impl InputState {
 
             let ctrl_down = self.keys.contains(&KeyCode::ControlLeft)
                 || self.keys.contains(&KeyCode::ControlRight);
-            let suppress_editor_ctrl = !allow_interaction && ctrl_down && !self.right_mouse_down;
+            let editor_fly_active = allow_interaction || (self.right_mouse_down && !ctrl_down);
+
+            // Dual mouse wheel in editor: dolly when idle, adjust fly speed while RMB-flying.
+            if !allow_interaction && wheel != 0.0 {
+                if self.right_mouse_down {
+                    scene.camera.move_speed_mps =
+                        (scene.camera.move_speed_mps * 1.15_f32.powf(wheel)).clamp(2.0, 240.0);
+                } else {
+                    let step = (scene.camera.move_speed_mps * 0.12).clamp(0.5, 18.0);
+                    scene.camera.position += scene.camera.forward() * (wheel * step);
+                }
+            }
 
             let mut forward = 0.0;
             let mut right = 0.0;
-            if !suppress_editor_ctrl {
+            if editor_fly_active {
                 if self.keys.contains(&KeyCode::KeyW) {
                     forward += 1.0;
                 }
@@ -247,13 +265,20 @@ impl InputState {
                 }
             }
 
-            let jump_held = !suppress_editor_ctrl && self.keys.contains(&KeyCode::Space);
-            let jump_just_pressed = !suppress_editor_ctrl && self.pending_jump;
+            let jump_held = editor_fly_active
+                && (self.keys.contains(&KeyCode::Space)
+                    || (!allow_interaction && self.keys.contains(&KeyCode::KeyE)));
+            let jump_just_pressed = allow_interaction && self.pending_jump;
             self.pending_jump = false;
-            let crouch_held = !suppress_editor_ctrl && ctrl_down;
-            let sprint_held =
-                self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
-            let zoom_held = !suppress_editor_ctrl && self.keys.contains(&KeyCode::KeyZ);
+            let crouch_held = if allow_interaction {
+                ctrl_down
+            } else {
+                editor_fly_active && self.keys.contains(&KeyCode::KeyQ)
+            };
+            let sprint_held = editor_fly_active
+                && (self.keys.contains(&KeyCode::ShiftLeft)
+                    || self.keys.contains(&KeyCode::ShiftRight));
+            let zoom_held = editor_fly_active && self.keys.contains(&KeyCode::KeyZ);
 
             let ground_y = if scene
                 .runtime
@@ -376,5 +401,57 @@ mod tests {
         assert!(input.keys.is_empty());
         assert!(!input.right_mouse_down);
         assert!(!input.left_mouse_down);
+    }
+
+    #[test]
+    fn f5_f6_and_editor_rmb_camera_gate() {
+        let mut input = InputState::default();
+        let mut scene = SceneState::new(7);
+        assert_eq!(
+            input.on_key(PhysicalKey::Code(KeyCode::F5), ElementState::Pressed, &mut scene, false, true),
+            KeyAction::TogglePlayStop
+        );
+        assert_eq!(
+            input.on_key(PhysicalKey::Code(KeyCode::F6), ElementState::Pressed, &mut scene, false, true),
+            KeyAction::ReloadShaders
+        );
+        input.clear_held_inputs();
+
+        // Without RMB in editor mode, WASD/E/Q must NOT move the camera.
+        let p0 = scene.camera.position;
+        for k in [KeyCode::KeyW, KeyCode::KeyE, KeyCode::KeyD] {
+            input.on_key(PhysicalKey::Code(k), ElementState::Pressed, &mut scene, false, true);
+        }
+        input.apply_to_scene(&mut scene, 1.0 / 60.0, false, false);
+        assert_eq!(scene.camera.position, p0);
+
+        // With RMB held in editor mode, WASD/E moves the camera.
+        input.on_mouse_button(MouseButton::Right, ElementState::Pressed);
+        input.apply_to_scene(&mut scene, 1.0 / 60.0, false, false);
+        assert!((scene.camera.position - p0).length() > 0.01);
+
+        // Ctrl + RMB must NOT push the editor camera down.
+        input.clear_held_inputs();
+        let p_ctrl = scene.camera.position;
+        input.on_key(PhysicalKey::Code(KeyCode::ControlLeft), ElementState::Pressed, &mut scene, false, true);
+        input.on_mouse_button(MouseButton::Right, ElementState::Pressed);
+        input.apply_to_scene(&mut scene, 1.0 / 60.0, false, false);
+        assert_eq!(scene.camera.position.y, p_ctrl.y);
+
+        // Dual wheel: idle wheel dollies position, RMB wheel adjusts move_speed_mps.
+        input.clear_held_inputs();
+        let speed0 = scene.camera.move_speed_mps;
+        let pos0 = scene.camera.position;
+        input.on_mouse_wheel(2.0);
+        input.apply_to_scene(&mut scene, 1.0 / 60.0, false, false);
+        assert_eq!(scene.camera.move_speed_mps, speed0);
+        assert!((scene.camera.position - pos0).dot(scene.camera.forward()) > 0.5);
+
+        let pos1 = scene.camera.position;
+        input.on_mouse_button(MouseButton::Right, ElementState::Pressed);
+        input.on_mouse_wheel(2.0);
+        input.apply_to_scene(&mut scene, 1.0 / 60.0, false, false);
+        assert!(scene.camera.move_speed_mps > speed0);
+        assert!((scene.camera.position - pos1).length() < 1e-4);
     }
 }

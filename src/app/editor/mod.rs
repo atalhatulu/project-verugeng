@@ -700,6 +700,28 @@ impl EngineChromeState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineMode {
+    EditFrozen,
+    EditLive,
+    Play,
+    Paused,
+}
+
+impl EngineMode {
+    pub fn allows_sim(self) -> bool {
+        matches!(self, Self::EditLive | Self::Play)
+    }
+
+    pub fn allows_undo_sync(self) -> bool {
+        matches!(self, Self::EditFrozen)
+    }
+
+    pub fn allows_camera_input(self) -> bool {
+        !matches!(self, Self::Paused)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GizmoMode {
     #[default]
@@ -748,6 +770,20 @@ pub struct EditorState {
 }
 
 impl EditorState {
+    pub fn engine_mode(&self) -> EngineMode {
+        if self.editor_mode {
+            if self.runtime.live_sim {
+                EngineMode::EditLive
+            } else {
+                EngineMode::EditFrozen
+            }
+        } else if self.runtime.play_state == PlayState::Paused {
+            EngineMode::Paused
+        } else {
+            EngineMode::Play
+        }
+    }
+
     pub fn push_log(&mut self, msg: impl Into<String>) {
         self.chrome.push_log(msg);
     }
@@ -807,18 +843,27 @@ pub fn handle_shortcuts(
     editor: &mut EditorState,
     scene: &mut SceneState,
 ) {
-    if !editor.editor_mode || ctx.egui_wants_keyboard_input() {
+    if !editor.editor_mode
+        || ctx.egui_wants_keyboard_input()
+        || editor.chrome.save_as_path.is_some()
+        || editor.chrome.pending_close_tab.is_some()
+    {
         return;
     }
     let (cmd, shift, save, undo, redo, dup, del, focus, tool) = ctx.input(|i| {
-        let tool = if i.key_pressed(egui::Key::Num0) {
-            Some(GizmoMode::All)
-        } else if i.key_pressed(egui::Key::Num1) {
-            Some(GizmoMode::Translate)
-        } else if i.key_pressed(egui::Key::Num2) {
-            Some(GizmoMode::Rotate)
-        } else if i.key_pressed(egui::Key::Num3) {
-            Some(GizmoMode::Scale)
+        let rmb_down = i.pointer.secondary_down();
+        let tool = if !i.modifiers.command && !rmb_down {
+            if i.key_pressed(egui::Key::Num0) || i.key_pressed(egui::Key::T) {
+                Some(GizmoMode::All)
+            } else if i.key_pressed(egui::Key::Num1) || i.key_pressed(egui::Key::W) {
+                Some(GizmoMode::Translate)
+            } else if i.key_pressed(egui::Key::Num2) || i.key_pressed(egui::Key::E) {
+                Some(GizmoMode::Rotate)
+            } else if i.key_pressed(egui::Key::Num3) || i.key_pressed(egui::Key::R) {
+                Some(GizmoMode::Scale)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -829,8 +874,8 @@ pub fn handle_shortcuts(
             i.key_pressed(egui::Key::Z),
             i.key_pressed(egui::Key::Y),
             i.key_pressed(egui::Key::D),
-            i.key_pressed(egui::Key::Delete),
-            i.key_pressed(egui::Key::F),
+            !rmb_down && i.key_pressed(egui::Key::Delete),
+            !i.modifiers.command && !rmb_down && i.key_pressed(egui::Key::F),
             tool,
         )
     });
@@ -1065,14 +1110,16 @@ pub fn draw_editor_ui(
     bottom_panel::draw_bottom_panel(ui, editor, scene, metrics);
     left_panel::draw_left_panel(ui, editor, scene);
     inspector::draw_inspector_panel(ui, editor, scene, metrics);
-    let screen = ctx.content_rect();
-    let vp_rect = egui::Rect::from_min_max(
-        egui::pos2(screen.left() + 240.0, screen.top() + 36.0),
-        egui::pos2(screen.right() - 290.0, screen.bottom() - 44.0),
-    );
+    let vp_rect = ui.available_rect_before_wrap();
+    let vp_rect = if vp_rect.width() >= 20.0 && vp_rect.height() >= 20.0 {
+        vp_rect
+    } else {
+        ctx.content_rect()
+    };
     workbench::draw_workbench_overlays(&ctx, &editor.workbench, scene, metrics, vp_rect);
     viewport::draw_runtime_viewport_overlay(
         &ctx,
+        vp_rect,
         &mut editor.runtime,
         scene,
         editor.chrome.selected_entity,
@@ -1542,5 +1589,35 @@ mod tests {
         scene.set_season(crate::scene::world::Season::Winter);
         assert_eq!(scene.rain_intensity, 0.0);
         assert!(scene.snow_intensity > 0.0);
+    }
+
+    #[test]
+    fn engine_mode_contract_truth_table() {
+        let mut ed = EditorState::default();
+        ed.editor_mode = true;
+        ed.runtime.live_sim = false;
+        assert_eq!(ed.engine_mode(), EngineMode::EditFrozen);
+        assert!(!ed.engine_mode().allows_sim());
+        assert!(ed.engine_mode().allows_undo_sync());
+        assert!(ed.engine_mode().allows_camera_input());
+
+        ed.runtime.live_sim = true;
+        assert_eq!(ed.engine_mode(), EngineMode::EditLive);
+        assert!(ed.engine_mode().allows_sim());
+        assert!(!ed.engine_mode().allows_undo_sync());
+        assert!(ed.engine_mode().allows_camera_input());
+
+        ed.editor_mode = false;
+        ed.runtime.play_state = PlayState::Playing;
+        assert_eq!(ed.engine_mode(), EngineMode::Play);
+        assert!(ed.engine_mode().allows_sim());
+        assert!(!ed.engine_mode().allows_undo_sync());
+        assert!(ed.engine_mode().allows_camera_input());
+
+        ed.runtime.play_state = PlayState::Paused;
+        assert_eq!(ed.engine_mode(), EngineMode::Paused);
+        assert!(!ed.engine_mode().allows_sim());
+        assert!(!ed.engine_mode().allows_undo_sync());
+        assert!(!ed.engine_mode().allows_camera_input());
     }
 }

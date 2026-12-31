@@ -253,6 +253,7 @@ pub struct RuntimeScene {
     pub parents: Vec<Option<EntityHandle>>,
     pub local_transforms: Vec<TransformData>,
     pub world_transforms: Vec<Mat4>,
+    pub visible: Vec<bool>,
     pub buttons: Vec<Option<ButtonState>>,
     pub doors: Vec<Option<DoorState>>,
     pub lights: Vec<Option<PointLightState>>,
@@ -536,7 +537,34 @@ impl RuntimeScene {
     }
 
     pub fn has_feature(&self, f: SceneFeature) -> bool {
-        (0..self.ids.len()).any(|i| self.alive[i] && self.features[i] == Some(f))
+        (0..self.ids.len())
+            .any(|i| self.alive[i] && self.is_visible_idx(i) && self.features[i] == Some(f))
+    }
+
+    pub fn is_visible_idx(&self, mut idx: usize) -> bool {
+        for _ in 0..64 {
+            if idx >= self.alive.len() || !self.alive[idx] {
+                return false;
+            }
+            if !self.visible.get(idx).copied().unwrap_or(true) {
+                return false;
+            }
+            match self.parents.get(idx).copied().flatten() {
+                Some(p) => idx = p.index as usize,
+                None => return true,
+            }
+        }
+        true
+    }
+
+    pub fn is_visible(&self, h: EntityHandle) -> bool {
+        self.is_alive(h) && self.is_visible_idx(h.index as usize)
+    }
+
+    pub fn set_visible(&mut self, h: EntityHandle, visible: bool) {
+        if self.is_alive(h) {
+            self.visible[h.index as usize] = visible;
+        }
     }
 
     pub fn has_any_procedural_feature(&self) -> bool {
@@ -715,7 +743,7 @@ impl RuntimeScene {
         &self,
     ) -> impl Iterator<Item = (EntityHandle, Vec3, PointLightState)> + '_ {
         (0..self.ids.len()).filter_map(move |i| {
-            if !self.alive[i] {
+            if !self.alive[i] || !self.is_visible_idx(i) {
                 return None;
             }
             let light = self.lights[i]?;
@@ -730,7 +758,7 @@ impl RuntimeScene {
 
     pub fn iter_meshes(&self) -> impl Iterator<Item = (EntityHandle, PrimitiveKind, Mat4)> + '_ {
         (0..self.ids.len()).filter_map(move |i| {
-            if !self.alive[i] {
+            if !self.alive[i] || !self.is_visible_idx(i) {
                 return None;
             }
             let kind = self.meshes[i]?;
@@ -884,6 +912,7 @@ impl RuntimeScene {
         self.parents.push(None);
         self.local_transforms.push(local_transform);
         self.world_transforms.push(Mat4::IDENTITY);
+        self.visible.push(true);
         self.buttons.push(None);
         self.doors.push(None);
         self.lights.push(None);

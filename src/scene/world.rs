@@ -514,6 +514,7 @@ pub struct SceneState {
     pub cloth_projectile_handles: Vec<crate::scene::runtime::EntityHandle>,
     pub fog_sim: Option<crate::scene::fog::FogSim>,
     pub camera_rig: crate::scene::camera_script::CameraRig,
+    pub show_camera_gizmos: bool,
     pub base_terrain_heights: Option<TerrainHeightField>,
     pub in_play_mode: bool,
     pub tree_lab_mode: bool,
@@ -596,6 +597,7 @@ impl SceneState {
                 rig
             },
             in_play_mode: false,
+            show_camera_gizmos: true,
             base_terrain_heights: None,
             tree_lab_mode: false,
             lab: LabInspectorState::default(),

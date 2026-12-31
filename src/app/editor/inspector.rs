@@ -21,7 +21,9 @@ pub fn draw_inspector_panel(
     _metrics: &EditorMetrics,
 ) {
     egui::Panel::right("verugeng_inspector")
-        .exact_size(290.0)
+        .resizable(true)
+        .default_size(304.0)
+        .size_range(260.0..=420.0)
         .frame(
             egui::Frame::NONE
                 .fill(BG_CANVAS)
@@ -304,28 +306,39 @@ fn draw_scene_environment(ui: &mut egui::Ui, editor: &mut EditorState, scene: &m
         .id_salt("scene_env_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            draw_sun_card(ui, scene, "scene_env_sun");
-            draw_cloud_card(ui, scene, "scene_env_clouds");
-            draw_fog_card(ui, scene, "scene_env_fog");
-            if matches!(
-                scene.environment_mode,
-                crate::scene::asset::EnvironmentMode::Procedural
-            ) {
-                draw_water_card(ui, scene, "scene_env_water");
-            }
-            card_frame().show(ui, |ui| {
-                section_block(ui, "scene_env_visibility", "Scene & View", |ui| {
-                    ui.checkbox(&mut scene.show_terrain, "Show Terrain");
-                    ui.checkbox(&mut scene.show_foliage, "Show Foliage");
-                    ui.checkbox(&mut scene.wireframe_mode, "Wireframe");
-                    ui.checkbox(&mut scene.point_lights_enabled, "Point Lights");
-                    ui.checkbox(&mut scene.dof_enabled, "Depth of Field");
-                    ui.checkbox(&mut scene.show_crosshair, "Crosshair");
+            egui::Frame::NONE
+                .inner_margin(egui::Margin {
+                    right: 8,
+                    ..Default::default()
+                })
+                .show(ui, |ui| {
+                    draw_sun_card(ui, scene, "scene_env_sun");
+                    draw_cloud_card(ui, scene, "scene_env_clouds");
+                    draw_fog_card(ui, scene, "scene_env_fog");
+                    if matches!(
+                        scene.environment_mode,
+                        crate::scene::asset::EnvironmentMode::Procedural
+                    ) {
+                        draw_water_card(ui, scene, "scene_env_water");
+                    }
+                    card_frame().show(ui, |ui| {
+                        section_block(ui, "scene_env_visibility", "Scene & View", |ui| {
+                            ui.checkbox(&mut scene.show_terrain, "Show Terrain");
+                            ui.checkbox(&mut scene.show_foliage, "Show Foliage");
+                            ui.checkbox(&mut scene.wireframe_mode, "Wireframe");
+                            ui.checkbox(&mut scene.point_lights_enabled, "Point Lights");
+                            ui.checkbox(&mut scene.dof_enabled, "Depth of Field");
+                            ui.checkbox(&mut scene.show_crosshair, "Crosshair");
+                        });
+                    });
+                    if scene.water_lab_mode || scene.water_sim_enabled {
+                        super::workbench::draw_workbench_inspector(ui, editor, scene);
+                    }
+                    if scene.cloth_sim.is_some() {
+                        super::workbench::draw_cloth_lab_panel(ui, scene);
+                    }
+                    super::workbench::draw_camera_script_panel(ui, scene);
                 });
-            });
-            super::workbench::draw_workbench_inspector(ui, editor, scene);
-            super::workbench::draw_cloth_lab_panel(ui, scene);
-            super::workbench::draw_camera_script_panel(ui, scene);
         });
 }
 
@@ -585,7 +598,34 @@ fn draw_entity_inspector(
                                 ) {
                                     scene.camera.mode = m;
                                 }
+                                let mut fov_deg = scene.camera.fov_y_rad.to_degrees().clamp(25.0, 110.0);
+                                if slider_row_float(ui, "FOV (deg)", &mut fov_deg, 25.0..=110.0, 1) {
+                                    scene.camera.fov_y_rad = fov_deg.clamp(25.0, 110.0).to_radians();
+                                    if let Some(node) = scene.camera_rig.active_node_mut() {
+                                        node.fov_y_deg = fov_deg.clamp(25.0, 110.0);
+                                    }
+                                }
+                                slider_row_float(ui, "Near (m)", &mut scene.camera.near_m, 0.05..=5.0, 2);
+                                slider_row_float(
+                                    ui,
+                                    "Move Speed (m/s)",
+                                    &mut scene.camera.move_speed_mps,
+                                    2.0..=240.0,
+                                    1,
+                                );
+                                slider_row_float(
+                                    ui,
+                                    "Exposure EV",
+                                    &mut scene.tuning.exposure_offset,
+                                    -2.0..=2.0,
+                                    2,
+                                );
                                 ui.checkbox(&mut scene.dof_enabled, "Depth of Field");
+                                ui.checkbox(&mut scene.show_camera_gizmos, "Show Camera Gizmos");
+                                let mut vis = scene.runtime.visible.get(idx).copied().unwrap_or(true);
+                                if ui.checkbox(&mut vis, "Node Visible").changed() {
+                                    scene.runtime.set_visible(handle, vis);
+                                }
                             });
                         });
                     }

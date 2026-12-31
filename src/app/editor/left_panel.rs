@@ -125,8 +125,10 @@ fn draw_fs_tree(
 
 pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut SceneState) {
     let is_empty = !scene.runtime.has_any_procedural_feature();
-    egui::Panel::left("verugeng_left_panel")
-        .exact_size(240.0)
+    let panel_resp = egui::Panel::left("verugeng_left_panel")
+        .resizable(true)
+        .default_size(244.0)
+        .size_range(210.0..=360.0)
         .frame(
             egui::Frame::NONE
                 .fill(BG_CANVAS)
@@ -134,9 +136,16 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
         )
         .show(ui, |ui| {
             let total_h = ui.available_height();
-            let gap = SPACE_XS;
-            let scene_h = ((total_h - gap) * 0.54).max(160.0);
-            let fs_h = (total_h - gap - scene_h).max(120.0);
+            let splitter_h = 8.0;
+            let split_id = egui::Id::new("left_panel_scene_fs_split");
+            let mut ratio = ui
+                .ctx()
+                .data(|d| d.get_temp::<f32>(split_id))
+                .unwrap_or(0.50)
+                .clamp(0.22, 0.78);
+            let avail_for_boxes = (total_h - splitter_h).max(240.0);
+            let scene_h = (avail_for_boxes * ratio).clamp(130.0, avail_for_boxes - 110.0);
+            let fs_h = (avail_for_boxes - scene_h).max(110.0);
 
             // Box 1: Scene hierarchy (own card + own scroll)
             egui::Frame::NONE
@@ -301,15 +310,34 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
                         });
                 });
 
-            ui.add_space(gap);
-
             // Box 2: FileSystem browser (own card + own scroll)
+            let (sr, sresp) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), splitter_h),
+                egui::Sense::drag(),
+            );
+            if sresp.hovered() || sresp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if sresp.dragged() {
+                ratio = ((scene_h + sresp.drag_delta().y) / avail_for_boxes).clamp(0.22, 0.78);
+                ui.ctx().data_mut(|d| d.insert_temp(split_id, ratio));
+            }
+            let bar_col = if sresp.dragged() {
+                ACCENT
+            } else if sresp.hovered() {
+                TEXT_SECONDARY
+            } else {
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+            };
+            let pill = egui::Rect::from_center_size(sr.center(), egui::vec2(38.0, 2.5));
+            ui.painter().rect_filled(pill, egui::CornerRadius::same(2), bar_col);
             egui::Frame::NONE
                 .fill(BG_PANEL)
                 .corner_radius(egui::CornerRadius::same(RADIUS_PANEL))
                 .inner_margin(egui::Margin::same(SPACE_SM as i8))
                 .show(ui, |ui| {
                     ui.set_min_height((fs_h - SPACE_SM * 2.0).max(80.0));
+                    ui.set_max_height((fs_h - SPACE_SM * 2.0).max(80.0));
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("FileSystem")
@@ -350,9 +378,16 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
                             if let Some(path) = open_scene_path {
                                 editor.chrome.load_scene_from_path(&path, scene);
                             }
+                            ui.add_space(SPACE_SM);
                         });
                 });
         });
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new("left_panel_live_w"),
+            panel_resp.response.rect.width(),
+        );
+    });
 }
 
 fn node_matches_filter(
@@ -416,54 +451,130 @@ fn draw_runtime_node_tree(
         HierarchyNode::Environment
     };
     let is_sel = editor.chrome.selected_entity == Some(handle);
+    let children = scene.runtime.children_of(Some(handle));
+    let has_children = !children.is_empty();
+    let expand_id = egui::Id::new(("scene_tree_expand", handle.index, handle.generation));
+    let mut expanded = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(expand_id))
+        .unwrap_or(true);
+    let node_vis = scene.runtime.visible.get(idx).copied().unwrap_or(true);
     let mut menu_focus = false;
     let mut menu_duplicate = false;
     let mut menu_delete = false;
     let mut menu_add_child = false;
+    let mut toggle_vis = false;
 
     let row = ui.horizontal(|ui| {
         if depth > 0 {
-            ui.add_space(depth as f32 * 14.0);
+            for _ in 0..depth {
+                let (gr, _) = ui.allocate_exact_size(egui::vec2(12.0, 16.0), egui::Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(gr.center().x, gr.top()),
+                        egui::pos2(gr.center().x, gr.bottom()),
+                    ],
+                    egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+                );
+            }
         }
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let (ar, aresp) = ui.allocate_exact_size(egui::vec2(12.0, 14.0), egui::Sense::click());
+        if has_children {
+            let arrow = if expanded { "▾" } else { "▸" };
+            ui.painter().text(
+                ar.center(),
+                egui::Align2::CENTER_CENTER,
+                arrow,
+                egui::FontId::proportional(10.0),
+                TEXT_MUTED,
+            );
+            if aresp.clicked() {
+                expanded = !expanded;
+                ui.ctx().data_mut(|d| d.insert_temp(expand_id, expanded));
+            }
+        }
         let (ir, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-        draw_node_icon(
-            ui.painter(),
-            ir.center(),
-            icon_kind,
-            if is_sel { ACCENT } else { TEXT_MUTED },
-        );
-        let resp = ui
-            .selectable_label(
-                is_sel,
-                egui::RichText::new(&name).color(if is_sel {
-                    TEXT_ON_ACCENT
+        let icon_col = if is_sel {
+            ACCENT
+        } else if node_vis {
+            TEXT_MUTED
+        } else {
+            egui::Color32::from_rgba_unmultiplied(120, 125, 135, 110)
+        };
+        draw_node_icon(ui.painter(), ir.center(), icon_kind, icon_col);
+        let text_col = if is_sel {
+            TEXT_ON_ACCENT
+        } else if node_vis {
+            TEXT_SECONDARY
+        } else {
+            egui::Color32::from_rgba_unmultiplied(140, 145, 155, 120)
+        };
+        let mut clicked = false;
+        let mut double_clicked = false;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (er, eresp) = ui.allocate_exact_size(egui::vec2(18.0, 14.0), egui::Sense::click());
+            let eye_col = if node_vis {
+                if eresp.hovered() {
+                    TEXT_PRIMARY
                 } else {
-                    TEXT_SECONDARY
-                }),
-            )
-            .on_hover_text("Double-click to focus");
-        resp.context_menu(|ui| {
-            if ui.button("Focus (F)").clicked() {
-                menu_focus = true;
-                ui.close();
+                    TEXT_MUTED
+                }
+            } else {
+                egui::Color32::from_rgba_unmultiplied(130, 135, 145, 115)
+            };
+            let ec = er.center();
+            let ep = ui.painter();
+            ep.circle_stroke(ec, 3.8, egui::Stroke::new(1.1, eye_col));
+            if node_vis {
+                ep.circle_filled(ec, 1.5, eye_col);
+            } else {
+                ep.line_segment(
+                    [egui::pos2(ec.x - 4.8, ec.y + 4.0), egui::pos2(ec.x + 4.8, ec.y - 4.0)],
+                    egui::Stroke::new(1.2, eye_col),
+                );
             }
-            if ui.button("Add Child Cube").clicked() {
-                menu_add_child = true;
-                ui.close();
+            if eresp.on_hover_text(if node_vis { "Hide" } else { "Show" }).clicked() {
+                toggle_vis = true;
             }
-            if ui.button("Duplicate (Ctrl+D)").clicked() {
-                menu_duplicate = true;
-                ui.close();
-            }
-            if ui.button("Delete (Del)").clicked() {
-                menu_delete = true;
-                ui.close();
-            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let resp = ui
+                    .selectable_label(is_sel, egui::RichText::new(&name).color(text_col))
+                    .on_hover_text("Double-click to focus");
+                resp.context_menu(|ui| {
+                    if ui.button("Focus (F)").clicked() {
+                        menu_focus = true;
+                        ui.close();
+                    }
+                    if ui.button("Add Child Cube").clicked() {
+                        menu_add_child = true;
+                        ui.close();
+                    }
+                    if ui.button("Duplicate (Ctrl+D)").clicked() {
+                        menu_duplicate = true;
+                        ui.close();
+                    }
+                    if ui.button("Delete (Del)").clicked() {
+                        menu_delete = true;
+                        ui.close();
+                    }
+                });
+                clicked = resp.clicked();
+                double_clicked = resp.double_clicked();
+            });
         });
-        (resp.clicked(), resp.double_clicked())
+        (clicked, double_clicked)
     });
     let (clicked, double_clicked) = row.inner;
+    if toggle_vis {
+        let next = !node_vis;
+        scene.runtime.set_visible(handle, next);
+        match scene.runtime.features[idx] {
+            Some(SceneFeature::Terrain) => scene.show_terrain = next,
+            Some(SceneFeature::Foliage) => scene.show_foliage = next,
+            _ => {}
+        }
+    }
     if clicked {
         editor.chrome.selected_entity = Some(handle);
     }
@@ -504,8 +615,9 @@ fn draw_runtime_node_tree(
         return;
     }
 
-    let children = scene.runtime.children_of(Some(handle));
-    for child in children {
-        draw_runtime_node_tree(ui, editor, scene, child, filter, depth + 1);
+    if expanded {
+        for child in children {
+            draw_runtime_node_tree(ui, editor, scene, child, filter, depth + 1);
+        }
     }
 }
