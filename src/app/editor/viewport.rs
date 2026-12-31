@@ -1,6 +1,6 @@
 //! Runtime viewport overlays: standalone `Perspective` pill and interactive 3D axis gizmo.
 
-use crate::scene::asset::{EnvironmentMode, PrimitiveKind};
+use crate::scene::asset::EnvironmentMode;
 use crate::scene::world::SceneState;
 
 use super::theme::{
@@ -32,216 +32,9 @@ fn project_world(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_cube_mesh(
-    p: &egui::Painter,
-    world: glam::Mat4,
-    cam_pos: glam::Vec3,
-    fwd: glam::Vec3,
-    right: glam::Vec3,
-    up: glam::Vec3,
-    focal: f32,
-    center: egui::Pos2,
-    wireframe: bool,
-    white_bg: bool,
-    edge_col: egui::Color32,
-) {
-    let local = [
-        glam::Vec3::new(-0.5, -0.5, -0.5),
-        glam::Vec3::new(0.5, -0.5, -0.5),
-        glam::Vec3::new(0.5, -0.5, 0.5),
-        glam::Vec3::new(-0.5, -0.5, 0.5),
-        glam::Vec3::new(-0.5, 0.5, -0.5),
-        glam::Vec3::new(0.5, 0.5, -0.5),
-        glam::Vec3::new(0.5, 0.5, 0.5),
-        glam::Vec3::new(-0.5, 0.5, 0.5),
-    ];
-    let verts: [glam::Vec3; 8] = local.map(|v| world.transform_point3(v));
-    let proj: Vec<Option<egui::Pos2>> = verts
-        .iter()
-        .map(|&v| project_world(v, cam_pos, fwd, right, up, focal, center))
-        .collect();
-    if wireframe {
-        let edges = [
-            (0, 1),
-            (1, 2),
-            (2, 3),
-            (3, 0),
-            (4, 5),
-            (5, 6),
-            (6, 7),
-            (7, 4),
-            (0, 4),
-            (1, 5),
-            (2, 6),
-            (3, 7),
-        ];
-        for (a, b) in edges {
-            if let (Some(pa), Some(pb)) = (proj[a], proj[b]) {
-                p.line_segment([pa, pb], egui::Stroke::new(1.4, edge_col));
-            }
-        }
-    } else {
-        let faces = [
-            ([0, 1, 2, 3], glam::Vec3::NEG_Y),
-            ([4, 7, 6, 5], glam::Vec3::Y),
-            ([0, 4, 5, 1], glam::Vec3::NEG_Z),
-            ([2, 6, 7, 3], glam::Vec3::Z),
-            ([0, 3, 7, 4], glam::Vec3::NEG_X),
-            ([1, 5, 6, 2], glam::Vec3::X),
-        ];
-        let light_dir = glam::Vec3::new(0.45, 0.82, 0.35).normalize();
-        let mut sorted: Vec<([usize; 4], glam::Vec3, f32)> = faces
-            .iter()
-            .map(|&(f, n)| {
-                let c = (verts[f[0]] + verts[f[1]] + verts[f[2]] + verts[f[3]]) * 0.25;
-                let wn = world.transform_vector3(n).normalize_or_zero();
-                (f, wn, c.distance_squared(cam_pos))
-            })
-            .collect();
-        sorted.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-        for (f, n, _) in sorted {
-            let mut pts = Vec::with_capacity(4);
-            let mut ok = true;
-            for idx in f {
-                if let Some(pt) = proj[idx] {
-                    pts.push(pt);
-                } else {
-                    ok = false;
-                }
-            }
-            if !ok {
-                continue;
-            }
-            let ndl = n.dot(light_dir).max(0.0);
-            let shade = (0.35 + 0.55 * ndl).clamp(0.0, 1.0);
-            let base = if white_bg {
-                (shade * 190.0) as u8
-            } else {
-                (shade * 215.0) as u8
-            };
-            let fill = egui::Color32::from_rgb(base, base, base);
-            p.add(egui::Shape::convex_polygon(
-                pts,
-                fill,
-                egui::Stroke::new(1.0, edge_col),
-            ));
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_sphere_mesh(
-    p: &egui::Painter,
-    world: glam::Mat4,
-    cam_pos: glam::Vec3,
-    fwd: glam::Vec3,
-    right: glam::Vec3,
-    up: glam::Vec3,
-    focal: f32,
-    center: egui::Pos2,
-    edge_col: egui::Color32,
-) {
-    let segs = 16usize;
-    let rings = [(-0.5_f32, 0.866_f32), (0.0, 1.0), (0.5, 0.866)];
-    for (y, r) in rings {
-        for i in 0..segs {
-            let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
-            let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
-            let p0 = world.transform_point3(glam::Vec3::new(
-                a0.cos() * r * 0.5,
-                y * 0.5,
-                a0.sin() * r * 0.5,
-            ));
-            let p1 = world.transform_point3(glam::Vec3::new(
-                a1.cos() * r * 0.5,
-                y * 0.5,
-                a1.sin() * r * 0.5,
-            ));
-            if let (Some(s0), Some(s1)) = (
-                project_world(p0, cam_pos, fwd, right, up, focal, center),
-                project_world(p1, cam_pos, fwd, right, up, focal, center),
-            ) {
-                p.line_segment([s0, s1], egui::Stroke::new(1.2, edge_col));
-            }
-        }
-    }
-    for j in 0..4usize {
-        let phi = (j as f32 / 4.0) * std::f32::consts::PI;
-        let (sp, cp) = phi.sin_cos();
-        for i in 0..segs {
-            let t0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
-            let t1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
-            let p0 = world.transform_point3(glam::Vec3::new(
-                t0.cos() * cp * 0.5,
-                t0.sin() * 0.5,
-                t0.cos() * sp * 0.5,
-            ));
-            let p1 = world.transform_point3(glam::Vec3::new(
-                t1.cos() * cp * 0.5,
-                t1.sin() * 0.5,
-                t1.cos() * sp * 0.5,
-            ));
-            if let (Some(s0), Some(s1)) = (
-                project_world(p0, cam_pos, fwd, right, up, focal, center),
-                project_world(p1, cam_pos, fwd, right, up, focal, center),
-            ) {
-                p.line_segment([s0, s1], egui::Stroke::new(1.0, edge_col));
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_plane_mesh(
-    p: &egui::Painter,
-    world: glam::Mat4,
-    cam_pos: glam::Vec3,
-    fwd: glam::Vec3,
-    right: glam::Vec3,
-    up: glam::Vec3,
-    focal: f32,
-    center: egui::Pos2,
-    wireframe: bool,
-    white_bg: bool,
-    edge_col: egui::Color32,
-) {
-    let corners = [
-        glam::Vec3::new(-1.0, 0.0, -1.0),
-        glam::Vec3::new(1.0, 0.0, -1.0),
-        glam::Vec3::new(1.0, 0.0, 1.0),
-        glam::Vec3::new(-1.0, 0.0, 1.0),
-    ]
-    .map(|v| world.transform_point3(v));
-    let mut pts = Vec::with_capacity(4);
-    for c in corners {
-        if let Some(sp) = project_world(c, cam_pos, fwd, right, up, focal, center) {
-            pts.push(sp);
-        }
-    }
-    if pts.len() == 4 {
-        if wireframe {
-            for i in 0..4 {
-                p.line_segment([pts[i], pts[(i + 1) % 4]], egui::Stroke::new(1.3, edge_col));
-            }
-        } else {
-            let fill = if white_bg {
-                egui::Color32::from_rgba_unmultiplied(150, 156, 166, 175)
-            } else {
-                egui::Color32::from_rgba_unmultiplied(120, 128, 140, 155)
-            };
-            p.add(egui::Shape::convex_polygon(
-                pts,
-                fill,
-                egui::Stroke::new(1.0, edge_col),
-            ));
-        }
-    }
-}
-
 fn draw_empty_scene_canvas(ctx: &egui::Context, scene: &SceneState) {
     let is_empty = !scene.runtime.has_any_procedural_feature();
-    if !is_empty && scene.runtime.iter_meshes().next().is_none() {
+    if !is_empty && scene.runtime.find_player_start().is_none() {
         return;
     }
     let white_bg = match scene.environment_mode {
@@ -351,45 +144,11 @@ fn draw_empty_scene_canvas(ctx: &egui::Context, scene: &SceneState) {
                 }
             }
 
-            // 3. RuntimeScene mesh nodes (Cube, Sphere, Plane) transformed by world matrix
             let edge_col = if white_bg {
                 egui::Color32::from_rgb(0x18, 0x1A, 0x20)
             } else {
                 egui::Color32::from_rgb(0xE6, 0xE6, 0xE6)
             };
-            for (_h, kind, world) in scene.runtime.iter_meshes() {
-                match kind {
-                    PrimitiveKind::Cube => draw_cube_mesh(
-                        &p,
-                        world,
-                        cam_pos,
-                        fwd,
-                        right,
-                        up,
-                        focal,
-                        center,
-                        scene.wireframe_mode,
-                        white_bg,
-                        edge_col,
-                    ),
-                    PrimitiveKind::Sphere => draw_sphere_mesh(
-                        &p, world, cam_pos, fwd, right, up, focal, center, edge_col,
-                    ),
-                    PrimitiveKind::Plane => draw_plane_mesh(
-                        &p,
-                        world,
-                        cam_pos,
-                        fwd,
-                        right,
-                        up,
-                        focal,
-                        center,
-                        scene.wireframe_mode,
-                        white_bg,
-                        edge_col,
-                    ),
-                }
-            }
             if is_empty {
                 for (_h, pos, light) in scene.runtime.iter_point_lights() {
                     if let Some(sp) = project_world(pos, cam_pos, fwd, right, up, focal, center) {

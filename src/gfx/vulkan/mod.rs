@@ -8,6 +8,7 @@ pub mod hot_reload;
 pub mod hud;
 pub mod image;
 pub mod materials;
+pub mod mesh;
 pub mod physics;
 pub mod pipeline;
 pub mod post;
@@ -44,6 +45,7 @@ use crate::gfx::vulkan::hot_reload::compile_glsl_to_spv;
 use crate::gfx::vulkan::hud::{GpuPassTimings, HudMetrics, HudSystem};
 use crate::gfx::vulkan::image::GpuImage;
 use crate::gfx::vulkan::materials::MaterialLibrary;
+use crate::gfx::vulkan::mesh::PrimitiveMeshSystem;
 use crate::gfx::vulkan::physics::PhysicsSystem;
 use crate::gfx::vulkan::post::PostProcessSystem;
 use crate::gfx::vulkan::shadows::ShadowSystem;
@@ -82,6 +84,7 @@ pub struct VulkanRenderer {
     clouds: CloudSystem,
     water: WaterSystem,
     foliage: FoliageSystem,
+    meshes: PrimitiveMeshSystem,
     physics: PhysicsSystem,
     post: PostProcessSystem,
     hud: HudSystem,
@@ -343,6 +346,20 @@ impl VulkanRenderer {
             context.wireframe_supported,
         )?;
 
+        let meshes = PrimitiveMeshSystem::new(
+            &context.device,
+            &mut context.allocator,
+            &mut budget,
+            hdr_color.format,
+            swapchain.format,
+            depth.format,
+            &frame_ubos,
+            &shadow_ubos,
+            shadows.csm_map.view,
+            shadows.sampler,
+            context.wireframe_supported,
+        )?;
+
         let physics = PhysicsSystem::new(&context.device, &mut context.allocator, &mut budget)?;
 
         sky.attach_post_outputs(
@@ -431,6 +448,7 @@ impl VulkanRenderer {
             clouds,
             water,
             foliage,
+            meshes,
             physics,
             post,
             hud,
@@ -928,6 +946,34 @@ impl VulkanRenderer {
                 device.cmd_begin_rendering(cmd, &rendering);
                 device.cmd_end_rendering(cmd);
             }
+            let white_bg = matches!(
+                scene.environment_mode,
+                crate::scene::asset::EnvironmentMode::Empty { background } if background.is_white()
+            );
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.depth.image,
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            );
+            self.meshes.record_swapchain_meshes(
+                device,
+                cmd,
+                frame_idx,
+                sc_view,
+                extent,
+                &self.depth,
+                &scene.runtime,
+                white_bg,
+                scene.wireframe_mode,
+            );
             for idx in 2..=22 {
                 write_ts(idx);
             }
@@ -966,6 +1012,14 @@ impl VulkanRenderer {
                 has_terrain && scene.show_terrain && !scene.tree_lab_mode,
                 self.frame_counter,
                 crate::gfx::gpu_types::active_shadow_light_dir(scene.sun.direction()).to_array(),
+            );
+            self.meshes.record_shadows(
+                device,
+                cmd,
+                frame_idx,
+                &self.shadows.csm_map,
+                &scene.runtime,
+                updated_csm,
             );
             write_ts(3);
 
@@ -1110,6 +1164,51 @@ impl VulkanRenderer {
                     frame_idx,
                     &self.hdr_color,
                     &self.depth,
+                    scene.wireframe_mode,
+                );
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    self.depth.image,
+                    vk::ImageAspectFlags::DEPTH,
+                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ
+                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+                );
+            }
+            if scene.runtime.iter_meshes().next().is_some() {
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    self.depth.image,
+                    vk::ImageAspectFlags::DEPTH,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                );
+                self.meshes.record_hdr_meshes(
+                    device,
+                    cmd,
+                    frame_idx,
+                    &self.hdr_color,
+                    &self.depth,
+                    &scene.runtime,
+                    !has_sky,
                     scene.wireframe_mode,
                 );
                 cmd_image_barrier(
@@ -1443,6 +1542,11 @@ impl Drop for VulkanRenderer {
             &mut self.budget,
         );
         self.physics.destroy(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+        );
+        self.meshes.destroy(
             &self.context.device,
             &mut self.context.allocator,
             &mut self.budget,

@@ -382,6 +382,24 @@ impl ApplicationHandler for VerugengApp {
                         }
                     }
                     self.scene.set_terrain_heights(heights);
+                    if std::env::args().any(|a| a == "--demo-terrain-cube") {
+                        let cx = -89.0_f32;
+                        let cz = 296.0_f32;
+                        let cy = self.scene.terrain_heights.sample_height_m(cx, cz);
+                        let cube = self.scene.runtime.create_entity(
+                            "Buried Cube",
+                            None,
+                            crate::scene::asset::TransformData {
+                                position: [cx, cy, cz],
+                                rotation_deg: [0.0, 28.0, 0.0],
+                                scale: [5.0, 5.0, 5.0],
+                            },
+                        );
+                        self.scene
+                            .runtime
+                            .set_mesh(cube, Some(crate::scene::asset::PrimitiveKind::Cube));
+                        self.editor.chrome.selected_entity = Some(cube);
+                    }
                 }
                 if let Some((pos, yaw_deg, pitch_deg)) = self.camera_override {
                     self.scene.camera.position = glam::Vec3::from_array(pos);
