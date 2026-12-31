@@ -170,19 +170,40 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
             scene.runtime.set_mesh(marker, Some(PrimitiveKind::Cube));
 
             scene.camera_rig.clear();
+            let script_mode = std::env::var("VERUGENG_CAMERA_SCRIPT").ok();
+            let (script, script_label) = match script_mode.as_deref() {
+                Some("waypoints" | "path") => (
+                    crate::scene::camera_script::CameraScript::Path {
+                        points: vec![
+                            glam::Vec3::new(-6.0, 2.5, 6.0),
+                            glam::Vec3::new(6.0, 3.0, 6.0),
+                            glam::Vec3::new(6.0, 2.2, -6.0),
+                            glam::Vec3::new(-6.0, 2.8, -6.0),
+                        ],
+                        speed_m_s: 3.0,
+                        loop_mode: true,
+                        progress: 0.0,
+                    },
+                    "Waypoints",
+                ),
+                _ => (
+                    crate::scene::camera_script::CameraScript::Orbit {
+                        target: glam::Vec3::new(0.0, 0.8, 0.0),
+                        radius: 7.0,
+                        height: 2.8,
+                        speed_rad_s: 0.6,
+                        angle_rad: 0.0,
+                    },
+                    "Orbit",
+                ),
+            };
             let cam_id = scene.camera_rig.add_camera(
                 "Main Script Cam",
                 glam::Vec3::new(0.0, 2.8, 7.0),
                 0.0,
                 -0.25,
                 60.0,
-                crate::scene::camera_script::CameraScript::Orbit {
-                    target: glam::Vec3::new(0.0, 0.8, 0.0),
-                    radius: 7.0,
-                    height: 2.8,
-                    speed_rad_s: 0.6,
-                    angle_rad: 0.0,
-                },
+                script,
             );
             scene.camera_rig.set_active(Some(cam_id));
             scene.camera_rig.script_playing = true;
@@ -200,7 +221,7 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
                     glam::Vec3::new(0.0, 1.2, 1.5),
                 );
             }
-            log::info!("empty_scene initialized with scripted Orbit camera (id={cam_id})");
+            log::info!("empty_scene initialized with scripted {script_label} camera (id={cam_id})");
         }
         ScenePreset::WaterLab => {
             reset_water_basin(scene, basin_center, wl, -12.0, true);

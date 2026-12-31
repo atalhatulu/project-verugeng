@@ -286,7 +286,7 @@ fn look_at(pos: Vec3, target: Vec3, yaw_rad: &mut f32, pitch_rad: &mut f32) {
     let dir = (target - pos).normalize_or_zero();
     if dir.length_squared() > 1e-6 && dir.is_finite() {
         *yaw_rad = dir.x.atan2(-dir.z);
-        *pitch_rad = dir.y.clamp(-1.0, 1.0).asin();
+        *pitch_rad = dir.y.clamp(-1.0, 1.0).asin().clamp(-1.55, 1.55);
     }
 }
 
@@ -742,5 +742,62 @@ mod tests {
         assert!(rig.remove_camera(b));
         assert_eq!(rig.active_camera_id, Some(a));
         assert_eq!(rig.nodes.iter().filter(|n| n.active).count(), 1);
+    }
+
+    #[test]
+    fn detach_and_stop_script_preserve_fly_forward_alignment() {
+        let mut rig = CameraRig::default();
+        let target = Vec3::new(0.0, 0.8, 0.0);
+        let id = rig.add_camera(
+            "OrbitCam",
+            Vec3::new(0.0, 2.8, 7.0),
+            0.0,
+            0.0,
+            60.0,
+            CameraScript::Orbit {
+                target,
+                radius: 7.0,
+                height: 2.8,
+                speed_rad_s: 0.7,
+                angle_rad: 0.0,
+            },
+        );
+        rig.set_active(Some(id));
+        rig.script_playing = true;
+
+        let mut cam = crate::scene::camera::FreeCamera::default();
+        let ctx = CameraScriptCtx { entities: &[] };
+        for _ in 0..30 {
+            let (p, yaw, pitch, fov) = rig.step(&ctx, 1.0 / 60.0).unwrap();
+            cam.position = p;
+            cam.yaw_rad = yaw;
+            cam.pitch_rad = pitch;
+            cam.fov_y_rad = fov;
+        }
+        let to_target = (target - cam.position).normalize();
+        assert!(cam.forward().dot(to_target) > 0.999);
+
+        let fwd_before = cam.forward();
+        let yaw_before = cam.yaw_rad;
+        let pitch_before = cam.pitch_rad;
+
+        // Stop Script path.
+        rig.script_playing = false;
+        assert!(!rig.is_script_controlling());
+        assert!(rig.step(&ctx, 1.0 / 60.0).is_none());
+        cam.rotate(0.0, 0.0);
+        assert!((cam.forward() - fwd_before).length() < 1e-6);
+        assert_eq!(cam.yaw_rad, yaw_before);
+        assert_eq!(cam.pitch_rad, pitch_before);
+
+        // Detach Script path.
+        rig.script_playing = true;
+        assert!(rig.detach_script(id));
+        assert!(!rig.is_script_controlling());
+        assert!(rig.step(&ctx, 1.0 / 60.0).is_none());
+        cam.rotate(0.0, 0.0);
+        assert!((cam.forward() - fwd_before).length() < 1e-6);
+        assert_eq!(cam.yaw_rad, yaw_before);
+        assert_eq!(cam.pitch_rad, pitch_before);
     }
 }
