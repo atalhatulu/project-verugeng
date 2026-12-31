@@ -327,8 +327,27 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
             cloth.obstacles.push(crate::scene::cloth::ClothBoxObstacle {
                 min: obs_center - obs_half,
                 max: obs_center + obs_half,
-                padding: 0.04,
+                padding: 0.06,
             });
+            match std::env::var("VERUGENG_CLOTH_DEMO").ok().as_deref() {
+                Some("drape") => {
+                    cloth.wind_base = glam::Vec3::ZERO;
+                    cloth.wind_gust_amp = 0.0;
+                    cloth.set_pin_mode(crate::scene::cloth::ClothPinMode::Drape);
+                }
+                Some("tear") => {
+                    cloth.tear_ratio = 1.45;
+                    for s in 0..=8 {
+                        let x = -1.2 + (s as f32 / 8.0) * 2.4;
+                        let _ = cloth.cut_near_ray(
+                            obs_center + glam::Vec3::new(x, 0.55, 3.0),
+                            glam::Vec3::NEG_Z,
+                            0.24,
+                        );
+                    }
+                }
+                _ => {}
+            }
             scene.cloth_sim = Some(cloth);
             frame_camera(
                 scene,

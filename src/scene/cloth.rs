@@ -60,6 +60,7 @@ pub struct ClothSim {
     pub prev_positions: Vec<Vec3>,
     pub velocities: Vec<Vec3>,
     pub inv_masses: Vec<f32>,
+    pub isolated: Vec<bool>,
     pub constraints: Vec<DistanceConstraint>,
     pub tri_broken: Vec<bool>,
     pub obstacles: Vec<ClothBoxObstacle>,
@@ -155,6 +156,7 @@ impl ClothSim {
             prev_positions,
             velocities,
             inv_masses,
+            isolated: vec![false; n],
             constraints,
             tri_broken: vec![false; tri_count],
             obstacles: Vec::new(),
@@ -227,6 +229,7 @@ impl ClothSim {
             c.broken = false;
         }
         self.tri_broken.fill(false);
+        self.isolated.fill(false);
         self.torn_count = 0;
         self.last_obstacle_hits = 0;
         self.projectiles.clear();
@@ -295,13 +298,9 @@ impl ClothSim {
             if self.inv_masses[c.a] <= 0.0 || self.inv_masses[c.b] <= 0.0 {
                 continue;
             }
-            let mid = (self.positions[c.a] + self.positions[c.b]) * 0.5;
-            let t = (mid - ray_orig).dot(dir);
-            if t < 0.1 {
-                continue;
-            }
-            let closest = ray_orig + dir * t;
-            if closest.distance(mid) <= radius {
+            let pa = self.positions[c.a];
+            let pb = self.positions[c.b];
+            if ray_segment_dist(ray_orig, dir, pa, pb) <= radius {
                 c.broken = true;
                 self.torn_count += 1;
                 newly.push((c.a, c.b));
@@ -311,7 +310,101 @@ impl ClothSim {
         for (a, b) in newly {
             self.mark_triangles_for_broken_edge(a, b);
         }
+        if count > 0 {
+            self.prune_isolated_nodes();
+            self.break_crossing_bending();
+        }
         count
+    }
+
+    /// Breaks skip-1 bending constraints whose underlying structural edge or middle node is broken.
+    fn break_crossing_bending(&mut self) {
+        let broken_edges: std::collections::HashSet<(usize, usize)> = self
+            .constraints
+            .iter()
+            .filter(|c| c.broken && c.is_tearable)
+            .map(|c| (c.a.min(c.b), c.a.max(c.b)))
+            .collect();
+        for c in &mut self.constraints {
+            if c.broken || c.is_tearable {
+                continue;
+            }
+            let mid = (c.a + c.b) / 2;
+            let e1 = (c.a.min(mid), c.a.max(mid));
+            let e2 = (mid.min(c.b), mid.max(c.b));
+            if broken_edges.contains(&e1)
+                || broken_edges.contains(&e2)
+                || self.isolated[c.a]
+                || self.isolated[c.b]
+                || self.isolated[mid]
+            {
+                c.broken = true;
+            }
+        }
+    }
+
+    /// BFS from pinned (`inv_mass == 0`) nodes over all intact constraints.
+    pub fn pin_reachable_mask(&self) -> Vec<bool> {
+        let n = self.positions.len();
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for c in &self.constraints {
+            if !c.broken {
+                adj[c.a].push(c.b);
+                adj[c.b].push(c.a);
+            }
+        }
+        let mut visited = vec![false; n];
+        let mut queue = std::collections::VecDeque::new();
+        for (i, &im) in self.inv_masses.iter().enumerate() {
+            if im <= 0.0 {
+                visited[i] = true;
+                queue.push_back(i);
+            }
+        }
+        while let Some(u) = queue.pop_front() {
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+        visited
+    }
+
+    /// Detaches and damps dangling nodes with fewer than 3 intact tearable neighbors.
+    fn prune_isolated_nodes(&mut self) {
+        let n = self.positions.len();
+        let mut deg = vec![0u8; n];
+        for _ in 0..2 {
+            deg.fill(0);
+            for c in &self.constraints {
+                if !c.broken && c.is_tearable {
+                    deg[c.a] = deg[c.a].saturating_add(1);
+                    deg[c.b] = deg[c.b].saturating_add(1);
+                }
+            }
+            let mut pruned_edges = Vec::new();
+            for i in 0..n {
+                if self.inv_masses[i] > 0.0 && deg[i] > 0 && deg[i] < 3 {
+                    self.isolated[i] = true;
+                    self.velocities[i] *= 0.45;
+                }
+            }
+            for c in &mut self.constraints {
+                if !c.broken && c.is_tearable && (self.isolated[c.a] || self.isolated[c.b]) {
+                    c.broken = true;
+                    self.torn_count += 1;
+                    pruned_edges.push((c.a, c.b));
+                }
+            }
+            if pruned_edges.is_empty() {
+                break;
+            }
+            for (a, b) in pruned_edges {
+                self.mark_triangles_for_broken_edge(a, b);
+            }
+        }
     }
 
     fn mark_triangles_for_broken_edge(&mut self, a: usize, b: usize) {
@@ -426,13 +519,16 @@ impl ClothSim {
                 }
             }
 
-            // 2b. Interactive grab pull.
+            // 2b. Velocity-limited spring grab pull (prevents teleport spikes and false tears).
             if let Some((gi, _, target)) = self.grabbed
                 && gi < n
                 && self.inv_masses[gi] > 0.0
                 && target.is_finite()
             {
-                self.positions[gi] = self.positions[gi].lerp(target, 0.65);
+                const MAX_GRAB_SPEED: f32 = 6.0;
+                let delta = target - self.positions[gi];
+                let max_step = MAX_GRAB_SPEED * h;
+                self.positions[gi] += delta.clamp_length_max(max_step);
             }
 
             // 3. XPBD Gauss-Seidel distance constraints + capped tearing.
@@ -453,21 +549,32 @@ impl ClothSim {
                 if len < 1e-6 || !len.is_finite() {
                     continue;
                 }
+                let ratio = len / c.rest_len;
+                let touches_grab = self.grabbed.is_some_and(|(gi, _, _)| c.a == gi || c.b == gi);
                 if c.is_tearable
+                    && !touches_grab
                     && self.tear_ratio > 1.0
                     && wa > 0.0
                     && wb > 0.0
                     && tears_this_step < self.max_tears_per_step
-                    && len > c.rest_len * self.tear_ratio
+                    && ratio > self.tear_ratio
                 {
                     c.broken = true;
                     self.torn_count += 1;
                     tears_this_step += 1;
+                    self.velocities[c.a] *= 0.55;
+                    self.velocities[c.b] *= 0.55;
                     newly_broken.push((c.a, c.b));
                     continue;
                 }
                 let err = len - c.rest_len;
-                let alpha = c.compliance / h2;
+                let mut eff_compliance = c.compliance;
+                if c.is_tearable && self.tear_ratio > 1.0 && ratio > self.tear_ratio * 0.88 {
+                    let t_rel = ((ratio - self.tear_ratio * 0.88) / (self.tear_ratio * 0.12))
+                        .clamp(0.0, 1.0);
+                    eff_compliance *= 1.0 + 18.0 * t_rel * t_rel;
+                }
+                let alpha = eff_compliance / h2;
                 let dl = -(err + alpha * lambdas[ci]) / (w_sum + alpha);
                 lambdas[ci] += dl;
                 let corr = (delta / len) * dl;
@@ -476,58 +583,75 @@ impl ClothSim {
                     self.positions[c.b] += corr * wb;
                 }
             }
-            for &(a, b) in &newly_broken {
-                self.mark_triangles_for_broken_edge(a, b);
+            if !newly_broken.is_empty() {
+                for &(a, b) in &newly_broken {
+                    self.mark_triangles_for_broken_edge(a, b);
+                }
+                self.prune_isolated_nodes();
+                self.break_crossing_bending();
             }
 
-            // 4. 3D box/pole collision projection.
+            // 4. Rounded-box SDF obstacle collision + tighter contact damping (avoids needle spikes).
             for obs in &self.obstacles {
-                let pad = obs.padding.max(0.0);
-                let mn = obs.min - Vec3::splat(pad);
-                let mx = obs.max + Vec3::splat(pad);
+                let center = (obs.min + obs.max) * 0.5;
+                let half = (obs.max - obs.min) * 0.5;
+                let fillet = obs.padding.max(0.06);
                 for i in 0..n {
                     if self.inv_masses[i] <= 0.0 {
                         continue;
                     }
                     let p = self.positions[i];
-                    if p.x > mn.x
-                        && p.x < mx.x
-                        && p.y > mn.y
-                        && p.y < mx.y
-                        && p.z > mn.z
-                        && p.z < mx.z
-                    {
-                        let dx0 = p.x - mn.x;
-                        let dx1 = mx.x - p.x;
-                        let dy0 = p.y - mn.y;
-                        let dy1 = mx.y - p.y;
-                        let dz0 = p.z - mn.z;
-                        let dz1 = mx.z - p.z;
-                        let mut best = dx0;
-                        let mut np = Vec3::new(mn.x, p.y, p.z);
-                        if dx1 < best {
-                            best = dx1;
-                            np = Vec3::new(mx.x, p.y, p.z);
+                    let rel = p - center;
+                    let q = rel.abs() - half;
+                    let outside = q.max(Vec3::ZERO);
+                    let out_sq = outside.length_squared();
+                    if out_sq > 1e-8 {
+                        let d_out = out_sq.sqrt();
+                        if d_out < fillet {
+                            let sgn = Vec3::new(
+                                if rel.x >= 0.0 { 1.0 } else { -1.0 },
+                                if rel.y >= 0.0 { 1.0 } else { -1.0 },
+                                if rel.z >= 0.0 { 1.0 } else { -1.0 },
+                            );
+                            let n_dir = (outside / d_out) * sgn;
+                            let np = p + n_dir * (fillet - d_out);
+                            self.positions[i] = np;
+                            self.prev_positions[i] = self.prev_positions[i].lerp(np, 0.65);
+                            self.last_obstacle_hits += 1;
                         }
-                        if dy0 < best {
-                            best = dy0;
-                            np = Vec3::new(p.x, mn.y, p.z);
-                        }
-                        if dy1 < best {
-                            best = dy1;
-                            np = Vec3::new(p.x, mx.y, p.z);
-                        }
-                        if dz0 < best {
-                            best = dz0;
-                            np = Vec3::new(p.x, p.y, mn.z);
-                        }
-                        if dz1 < best {
-                            np = Vec3::new(p.x, p.y, mx.z);
-                        }
+                    } else {
+                        let dx = half.x + fillet - rel.x.abs();
+                        let dy = half.y + fillet - rel.y.abs();
+                        let dz = half.z + fillet - rel.z.abs();
+                        let np = if dx <= dy && dx <= dz {
+                            Vec3::new(
+                                center.x + (half.x + fillet) * if rel.x >= 0.0 { 1.0 } else { -1.0 },
+                                p.y,
+                                p.z,
+                            )
+                        } else if dy <= dz {
+                            Vec3::new(
+                                p.x,
+                                center.y + (half.y + fillet) * if rel.y >= 0.0 { 1.0 } else { -1.0 },
+                                p.z,
+                            )
+                        } else {
+                            Vec3::new(
+                                p.x,
+                                p.y,
+                                center.z + (half.z + fillet) * if rel.z >= 0.0 { 1.0 } else { -1.0 },
+                            )
+                        };
                         self.positions[i] = np;
-                        self.prev_positions[i] = self.prev_positions[i].lerp(np, 0.35);
+                        self.prev_positions[i] = self.prev_positions[i].lerp(np, 0.65);
                         self.last_obstacle_hits += 1;
                     }
+                }
+            }
+            for i in 0..n {
+                if self.inv_masses[i] > 0.0 && self.positions[i].y < 0.02 {
+                    self.positions[i].y = 0.02;
+                    self.prev_positions[i] = self.prev_positions[i].lerp(self.positions[i], 0.70);
                 }
             }
 
@@ -575,7 +699,10 @@ impl ClothSim {
                     self.velocities[i] = Vec3::ZERO;
                     continue;
                 }
-                let v = ((p - prev) / h).clamp_length_max(MAX_CLOTH_SPEED);
+                let mut v = ((p - prev) / h).clamp_length_max(MAX_CLOTH_SPEED);
+                if self.isolated[i] {
+                    v *= 0.90;
+                }
                 self.velocities[i] = if v.is_finite() { v } else { Vec3::ZERO };
             }
         }
@@ -683,6 +810,19 @@ impl ClothSim {
             .count();
         (center_sag, mean_z, max_v, nans)
     }
+}
+
+fn ray_segment_dist(ray_orig: Vec3, ray_dir: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let mut best = f32::MAX;
+    for frac in [0.25_f32, 0.5_f32, 0.75_f32] {
+        let p = a.lerp(b, frac);
+        let t = (p - ray_orig).dot(ray_dir);
+        if t >= 0.1 {
+            let closest = ray_orig + ray_dir * t;
+            best = best.min(closest.distance(p));
+        }
+    }
+    best
 }
 
 #[cfg(test)]
@@ -833,5 +973,88 @@ mod tests {
         cloth.end_grab();
         let (_, _, _, nans) = cloth.stats();
         assert_eq!(nans, 0);
+    }
+
+    #[test]
+    fn isolated_nodes_under_three_neighbors_are_pruned_and_damped() {
+        let mut cloth = ClothSim::new(16, 16, Vec3::new(0.0, 4.0, 0.0), 4.0, 2.0);
+        // Break 2 tearable edges touching the bottom-left corner (leaves 1 < 3).
+        let corner = (cloth.height - 1) * cloth.width;
+        let mut broke = 0;
+        for c in &mut cloth.constraints {
+            if c.is_tearable && (c.a == corner || c.b == corner) && broke < 2 {
+                c.broken = true;
+                broke += 1;
+            }
+        }
+        cloth.prune_isolated_nodes();
+        assert!(cloth.isolated[corner], "expected dangling corner to be pruned");
+        let (_, _, _, nans) = cloth.stats();
+        assert_eq!(nans, 0);
+    }
+
+    #[test]
+    fn drape_over_box_settles_smoothly_without_spikes_or_nan() {
+        let mut cloth = ClothSim::new(24, 24, Vec3::new(0.0, 3.85, 0.0), 4.2, 2.4);
+        cloth.obstacles.push(ClothBoxObstacle {
+            min: Vec3::new(-0.45, 2.1, 0.0),
+            max: Vec3::new(0.45, 3.0, 0.9),
+            padding: 0.06,
+        });
+        cloth.wind_base = Vec3::ZERO;
+        cloth.wind_gust_amp = 0.0;
+        cloth.set_pin_mode(ClothPinMode::Drape);
+        for i in 0..120 {
+            cloth.step(i as f32 / 60.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
+        }
+        let (_, _, max_v, nans) = cloth.stats();
+        assert_eq!(nans, 0);
+        assert!(max_v < MAX_CLOTH_SPEED + 1e-3);
+        assert!(cloth.last_obstacle_hits > 0, "expected drape contact with box");
+    }
+
+    #[test]
+    fn knife_cut_across_top_drops_bottom_piece_under_gravity() {
+        let mut cloth = ClothSim::new(16, 16, Vec3::new(0.0, 4.0, 0.0), 4.0, 2.0);
+        cloth.wind_base = Vec3::ZERO;
+        cloth.wind_gust_amp = 0.0;
+        let bottom_mid = (cloth.height - 1) * cloth.width + cloth.width / 2;
+        let y_start = cloth.positions[bottom_mid].y;
+
+        for s in 0..=12 {
+            let x = -2.2 + (s as f32 / 12.0) * 4.4;
+            let _ = cloth.cut_near_ray(Vec3::new(x, 3.4, 4.0), Vec3::NEG_Z, 0.28);
+        }
+        let reachable = cloth.pin_reachable_mask();
+        assert!(
+            !reachable[bottom_mid],
+            "bottom piece should be disconnected from pinned corners after cut"
+        );
+        for i in 0..90 {
+            cloth.step(i as f32 / 60.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
+        }
+        let drop = y_start - cloth.positions[bottom_mid].y;
+        assert!(drop > 0.8, "expected detached bottom piece to fall > 0.8m, got {drop}");
+        assert_eq!(cloth.stats().3, 0);
+    }
+
+    #[test]
+    fn grab_pull_moves_node_smoothly_without_accidental_tearing() {
+        let mut cloth = ClothSim::new(16, 16, Vec3::new(0.0, 4.0, 0.0), 4.0, 2.0);
+        cloth.tear_ratio = 1.65;
+        let mid = (cloth.height / 2) * cloth.width + cloth.width / 2;
+        let start_z = cloth.positions[mid].z;
+        assert!(cloth.begin_grab(cloth.positions[mid] + Vec3::new(0.0, 0.0, 3.0), Vec3::NEG_Z));
+        for i in 0..45 {
+            cloth.update_grab(
+                cloth.positions[mid] + Vec3::new(0.0, 0.0, 3.0),
+                Vec3::new(0.0, 0.0, -1.0),
+            );
+            cloth.step(i as f32 / 60.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
+        }
+        cloth.end_grab();
+        assert_eq!(cloth.torn_count, 0, "grab pull should not accidentally tear adjacent constraints");
+        assert!(cloth.positions[mid].z >= start_z - 0.5);
+        assert_eq!(cloth.stats().3, 0);
     }
 }
