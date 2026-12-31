@@ -371,6 +371,7 @@ pub struct FloatingBody {
     pub linear_damping: f32,
     pub angular_damping: f32,
     pub slope_gain: f32,
+    pub righting_stiffness: f32,
     pub sleep_linear_thresh: f32,
     pub sleep_angular_thresh: f32,
     pub sample_points: Vec<BuoyancyPoint>,
@@ -438,6 +439,7 @@ impl FloatingBody {
                 .filter(|v| v.is_finite())
                 .map(|v| v.clamp(0.0, 2.0))
                 .unwrap_or(0.75),
+            righting_stiffness: 0.0,
             sleep_linear_thresh: SLEEP_LINEAR_THRESH,
             sleep_angular_thresh: SLEEP_ANGULAR_THRESH,
             sample_points,
@@ -452,7 +454,10 @@ impl FloatingBody {
     }
 
     pub fn hollow_crate(position: Vec3, half_extents: Vec3) -> Self {
-        Self::from_box_preset(position, half_extents, 320.0, 1.05, 0.15, 0.20)
+        let mut body = Self::from_box_preset(position, half_extents, 320.0, 1.05, 0.15, 0.65);
+        body.slope_gain = body.slope_gain.min(0.50);
+        body.righting_stiffness = 1.8;
+        body
     }
 
     pub fn granite_rock(position: Vec3, half_extents: Vec3) -> Self {
@@ -545,16 +550,17 @@ where
                 avg_fluid_vel += sample.velocity;
                 max_wave_speed = max_wave_speed.max(sample.velocity.length());
 
-                // Archimedes buoyancy + Froude-Krylov wave-slope pressure gradient.
+                // Archimedes buoyancy + damped lateral wave-slope pressure gradient.
                 let v_sub = pt.volume_m3 * sub_ratio;
                 let f_buoy_y = WATER_DENSITY_KG_M3 * GRAVITY_M_S2 * v_sub;
-                let f_buoy = Vec3::new(
+                let f_buoy_vert = Vec3::Y * f_buoy_y;
+                let f_slope = Vec3::new(
                     sample.normal.x * f_buoy_y * body.slope_gain,
-                    f_buoy_y,
+                    0.0,
                     sample.normal.z * f_buoy_y * body.slope_gain,
                 );
-                total_force += f_buoy;
-                total_torque += r.cross(f_buoy);
+                total_force += f_buoy_vert + f_slope;
+                total_torque += r.cross(f_buoy_vert) + r.cross(f_slope) * 0.35;
 
                 // Pressure drag & lift against relative fluid velocity.
                 let u_rel = v_pt - sample.velocity;
@@ -582,26 +588,29 @@ where
                     }
                 }
 
-                // Emit ripple impulse on water entry, waterline bobbing, or fast horizontal wake.
-                if (!pt.was_submerged && v_pt.y < -0.35)
-                    || (pt.was_submerged && sub_ratio > 0.08 && sub_ratio < 0.88 && v_pt.y.abs() > 0.45)
-                {
-                    let scale = if !pt.was_submerged { 0.045 } else { 0.015 };
-                    let impact = v_pt.y.abs().min(6.0) * pt.area_m2 * scale;
-                    impulses.push(WaterImpulse {
-                        world_xz: [p_world.x, p_world.z],
-                        radius_m: pt.point_height_m.clamp(0.25, 1.6),
-                        delta_h: -impact.min(0.18),
-                    });
-                } else if pt.was_submerged && sub_ratio > 0.08 && sub_ratio < 0.88 {
-                    let u_horiz = Vec3::new(v_pt.x - sample.velocity.x, 0.0, v_pt.z - sample.velocity.z).length();
-                    if u_horiz > 1.0 {
-                        let wake = (u_horiz * pt.area_m2 * 0.012).min(0.12);
+                // Emit ripple impulse on first substep only, using fluid-relative vertical velocity.
+                if s == 0 {
+                    let v_rel_y = v_pt.y - sample.velocity.y;
+                    if (!pt.was_submerged && v_rel_y < -0.65)
+                        || (pt.was_submerged && sub_ratio > 0.08 && sub_ratio < 0.88 && v_rel_y.abs() > 0.85)
+                    {
+                        let scale = if !pt.was_submerged { 0.045 } else { 0.015 };
+                        let impact = v_rel_y.abs().min(6.0) * pt.area_m2 * scale;
                         impulses.push(WaterImpulse {
                             world_xz: [p_world.x, p_world.z],
                             radius_m: pt.point_height_m.clamp(0.25, 1.6),
-                            delta_h: -wake,
+                            delta_h: -impact.min(0.18),
                         });
+                    } else if pt.was_submerged && sub_ratio > 0.08 && sub_ratio < 0.88 {
+                        let u_horiz = Vec3::new(v_pt.x - sample.velocity.x, 0.0, v_pt.z - sample.velocity.z).length();
+                        if u_horiz > 1.4 {
+                            let wake = (u_horiz * pt.area_m2 * 0.010).min(0.10);
+                            impulses.push(WaterImpulse {
+                                world_xz: [p_world.x, p_world.z],
+                                radius_m: pt.point_height_m.clamp(0.25, 1.6),
+                                delta_h: -wake,
+                            });
+                        }
                     }
                 }
                 pt.was_submerged = true;
@@ -627,6 +636,21 @@ where
                 total_force += f_n + f_fric;
                 total_torque += r.cross(f_n + f_fric);
             }
+        }
+
+        // Metacentric righting torque keeps light box presets upright on steep waves.
+        if submerged_pts > 0 && body.righting_stiffness > 0.0 {
+            let sub_frac = submerged_pts as f32 / point_count;
+            let local_up = body.orientation * Vec3::Y;
+            let righting_axis = local_up.cross(Vec3::Y);
+            let scale = body.mass_kg
+                * GRAVITY_M_S2
+                * body.half_extents.y
+                * body.righting_stiffness
+                * sub_frac;
+            total_torque += righting_axis * scale;
+            let tilt_damp = body.mass_kg * body.half_extents.y * 0.45 * sub_frac;
+            total_torque -= Vec3::new(body.angular_velocity.x, 0.0, body.angular_velocity.z) * tilt_damp;
         }
 
         // Force / torque clamping and NaN guard.
@@ -656,7 +680,7 @@ where
         } else if any_contact {
             body.linear_velocity *= (1.0 - body.linear_damping * dt).clamp(0.0, 1.0);
         }
-        body.angular_velocity *= damp;
+        body.angular_velocity = (body.angular_velocity * damp).clamp_length_max(3.5);
 
         body.position += body.linear_velocity * dt;
         let w = body.angular_velocity;
@@ -684,6 +708,16 @@ where
         }
     } else {
         body.sleep_timer = 0.0;
+    }
+
+    if impulses.len() > 2 {
+        impulses.sort_by(|a, b| {
+            b.delta_h
+                .abs()
+                .partial_cmp(&a.delta_h.abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        impulses.truncate(2);
     }
 
     impulses

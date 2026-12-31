@@ -742,7 +742,7 @@ impl SceneState {
         self.fft_water_grid.water_level_m = self.terrain.water_level_m;
         let defs = [
             ("wood_log", 600.0_f32, 0.85_f32, 0.25_f32, 0.22_f32),
-            ("hollow_crate", 320.0_f32, 1.05_f32, 0.15_f32, 0.20_f32),
+            ("hollow_crate", 320.0_f32, 1.05_f32, 0.15_f32, 0.65_f32),
             ("granite_rock", 2400.0_f32, 0.80_f32, 0.05_f32, 0.45_f32),
         ];
         for (id_str, density, cd, cl, ang_damp) in defs {
@@ -752,9 +752,13 @@ impl SceneState {
             {
                 let pos = glam::Vec3::from_array(t.position);
                 let he = glam::Vec3::from_array(t.scale) * 0.5;
-                let body = crate::scene::buoyancy::FloatingBody::from_box_preset(
+                let mut body = crate::scene::buoyancy::FloatingBody::from_box_preset(
                     pos, he, density, cd, cl, ang_damp,
                 );
+                if id_str == "hollow_crate" {
+                    body.righting_stiffness = 1.8;
+                    body.slope_gain = body.slope_gain.min(0.50);
+                }
                 self.floating_bodies.push((h, id_str.to_string(), body));
             }
         }
@@ -1077,15 +1081,17 @@ impl SceneState {
                     dt_f,
                     crate::scene::buoyancy::DEFAULT_SUBSTEPS,
                 );
+                let mut splash_bursts = 0usize;
                 for imp in &mut imps {
                     imp.delta_h = (imp.delta_h * self.workbench.swe_impulse_gain).clamp(-0.18, 0.18);
-                    if imp.delta_h.abs() >= 0.045 {
+                    if imp.delta_h.abs() >= 0.06 && splash_bursts < 2 {
                         self.splash_pool.spawn_burst(
                             glam::Vec3::new(imp.world_xz[0], wl, imp.world_xz[1]),
                             (imp.delta_h.abs() * 25.0).clamp(1.2, 5.5),
-                            4,
+                            3,
                             self.total_water_impulses as u32,
                         );
+                        splash_bursts += 1;
                     }
                 }
                 self.total_water_impulses += imps.len();
