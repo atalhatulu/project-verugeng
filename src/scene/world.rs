@@ -471,10 +471,10 @@ pub struct SceneState {
     pub rain_intensity: f32,
     pub snow_intensity: f32,
     pub ground_wetness: f32,
-    pub point_lights: Vec<PointLight>,
+    pub runtime: crate::scene::runtime::RuntimeScene,
     pub point_lights_enabled: bool,
-    pub hovered_light: Option<usize>,
-    pub held_light: Option<usize>,
+    pub hovered_light: Option<crate::scene::runtime::EntityHandle>,
+    pub held_light: Option<crate::scene::runtime::EntityHandle>,
     pub held_light_dist: f32,
     pub environment_mode: crate::scene::asset::EnvironmentMode,
     pub time_of_day_hours: f64,
@@ -518,7 +518,7 @@ impl SceneState {
             rain_intensity: 0.0,
             snow_intensity: 0.0,
             ground_wetness: 0.0,
-            point_lights: Vec::new(),
+            runtime: crate::scene::runtime::RuntimeScene::default(),
             point_lights_enabled: true,
             hovered_light: None,
             held_light: None,
@@ -539,45 +539,49 @@ impl SceneState {
         self.time_speed_index = (self.time_speed_index + 1) % TIME_SPEED_PRESETS.len();
     }
 
-    pub fn spawn_camera_light(&mut self) {
+    pub fn spawn_camera_light(&mut self) -> crate::scene::runtime::EntityHandle {
         let pos = self.camera.position + self.camera.forward() * 3.5;
         let palette = [
-            (glam::Vec3::new(1.0, 0.94, 0.82), 24.0, 18.0),
-            (glam::Vec3::new(1.0, 0.45, 0.12), 22.0, 16.0),
-            (glam::Vec3::new(0.48, 0.86, 1.0), 28.0, 22.0),
+            ([1.0, 0.94, 0.82], 24.0, 18.0),
+            ([1.0, 0.45, 0.12], 22.0, 16.0),
+            ([0.48, 0.86, 1.0], 28.0, 22.0),
         ];
-        let (color, radius, intensity) = palette[self.point_lights.len() % palette.len()];
-        if self.point_lights.len() >= MAX_POINT_LIGHTS {
-            self.point_lights.remove(0);
-            self.hovered_light = match self.hovered_light {
-                Some(0) | None => None,
-                Some(i) => Some(i - 1),
-            };
-            self.held_light = match self.held_light {
-                Some(0) | None => None,
-                Some(i) => Some(i - 1),
-            };
-        }
-        self.point_lights.push(PointLight {
-            position: pos,
-            radius,
-            color,
-            intensity,
-            ground_offset_y: None,
-        });
+        let count = self.runtime.iter_point_lights().count();
+        let (color, radius, intensity) = palette[count % palette.len()];
+        let h = self.runtime.create_entity(
+            "Point Light",
+            None,
+            crate::scene::asset::TransformData {
+                position: pos.to_array(),
+                ..Default::default()
+            },
+        );
+        self.runtime.set_point_light(
+            h,
+            Some(crate::scene::runtime::PointLightState {
+                color,
+                intensity,
+                radius,
+                ground_offset_y: None,
+            }),
+        );
         self.point_lights_enabled = true;
+        h
     }
 
-    pub fn raycast_point_light(&self, max_dist: f32) -> Option<(usize, f32)> {
+    pub fn raycast_point_light(
+        &self,
+        max_dist: f32,
+    ) -> Option<(crate::scene::runtime::EntityHandle, f32)> {
         if !self.point_lights_enabled {
             return None;
         }
         let ro = self.camera.position;
         let rd = self.camera.forward().normalize_or_zero();
         let r_sq = ORB_HIT_RADIUS_M * ORB_HIT_RADIUS_M;
-        let mut best: Option<(usize, f32)> = None;
-        for (i, light) in self.point_lights.iter().enumerate() {
-            let oc = light.position - ro;
+        let mut best: Option<(crate::scene::runtime::EntityHandle, f32)> = None;
+        for (h, pos, _) in self.runtime.iter_point_lights() {
+            let oc = pos - ro;
             let proj = oc.dot(rd);
             if proj < 0.0 || proj > max_dist + ORB_HIT_RADIUS_M {
                 continue;
@@ -588,7 +592,7 @@ impl SceneState {
             }
             let hit_dist = (proj - (r_sq - perp_sq).sqrt()).max(0.0);
             if hit_dist <= max_dist && best.is_none_or(|(_, d)| hit_dist < d) {
-                best = Some((i, hit_dist));
+                best = Some((h, hit_dist));
             }
         }
         best
@@ -600,35 +604,35 @@ impl SceneState {
             self.held_light = None;
             return;
         }
-        if self
-            .held_light
-            .is_some_and(|i| i >= self.point_lights.len())
-        {
+        if self.held_light.is_some_and(|h| !self.runtime.is_alive(h)) {
             self.held_light = None;
         }
         if grab_held {
             if self.held_light.is_none()
-                && let Some((idx, hit_dist)) = self.raycast_point_light(INTERACT_RANGE_M)
+                && let Some((h, hit_dist)) = self.raycast_point_light(INTERACT_RANGE_M)
             {
-                self.held_light = Some(idx);
+                self.held_light = Some(h);
                 self.held_light_dist = hit_dist.clamp(HOLD_DIST_MIN_M, HOLD_DIST_MAX_M);
             }
-            if let Some(idx) = self.held_light {
+            if let Some(h) = self.held_light {
                 let mut target =
                     self.camera.position + self.camera.forward() * self.held_light_dist;
                 target.y = target
                     .y
                     .max(self.terrain_heights.sample_height_m(target.x, target.z) + 0.35);
                 let alpha = (1.0 - (-18.0 * dt_sec.max(0.0)).exp()).clamp(0.0, 1.0);
-                self.point_lights[idx].position =
-                    self.point_lights[idx].position.lerp(target, alpha);
-                self.hovered_light = Some(idx);
+                if let Some(mut tr) = self.runtime.local_transform(h) {
+                    let cur = glam::Vec3::from_array(tr.position);
+                    tr.position = cur.lerp(target, alpha).to_array();
+                    self.runtime.set_local_transform(h, tr);
+                }
+                self.hovered_light = Some(h);
             } else {
-                self.hovered_light = self.raycast_point_light(INTERACT_RANGE_M).map(|(i, _)| i);
+                self.hovered_light = self.raycast_point_light(INTERACT_RANGE_M).map(|(h, _)| h);
             }
         } else {
             self.held_light = None;
-            self.hovered_light = self.raycast_point_light(INTERACT_RANGE_M).map(|(i, _)| i);
+            self.hovered_light = self.raycast_point_light(INTERACT_RANGE_M).map(|(h, _)| h);
         }
     }
 
@@ -689,10 +693,8 @@ impl SceneState {
         }
     }
 
-    /// Applies terrain config, world seed, and `PointLight` entities from a parsed `SceneAsset`.
+    /// Applies terrain config, world seed, and all scene entities from a parsed `SceneAsset`.
     pub fn apply_terrain_scene_asset(&mut self, asset: &crate::scene::asset::SceneAsset) {
-        use crate::scene::asset::ComponentData;
-
         if let Some(t) = asset.terrain.as_ref() {
             self.terrain.seed = t.seed;
             self.terrain.clipmap_rings = t.clipmap_rings;
@@ -702,49 +704,18 @@ impl SceneState {
             self.terrain.water_level_m = t.water_level_m;
             self.terrain.static_erosion_iterations = t.static_erosion_iterations;
         }
-        let mut lights = Vec::new();
-        for ent in &asset.entities {
-            let mut pos = glam::Vec3::ZERO;
-            let mut light_opt = None;
-            for comp in &ent.components {
-                match comp {
-                    ComponentData::Transform(tr) => pos = glam::Vec3::from_array(tr.position),
-                    ComponentData::PointLight {
-                        color,
-                        intensity,
-                        radius,
-                        ground_relative_y,
-                    } => {
-                        light_opt = Some((*color, *intensity, *radius, *ground_relative_y));
-                    }
-                    _ => {}
-                }
-            }
-            if let Some((color, intensity, radius, ground_relative_y)) = light_opt {
-                lights.push(PointLight {
-                    position: pos,
-                    radius,
-                    color: glam::Vec3::from_array(color),
-                    intensity,
-                    ground_offset_y: if ground_relative_y { Some(pos.y) } else { None },
-                });
-            }
-        }
-        if !lights.is_empty() {
-            self.point_lights = lights;
+        if let Ok(rt) = crate::scene::runtime::RuntimeScene::from_asset(asset) {
+            self.runtime = rt;
+            self.hovered_light = None;
+            self.held_light = None;
         }
     }
 
     pub fn set_terrain_heights(&mut self, heights: TerrainHeightField) {
         self.terrain_heights = heights;
-        for light in &mut self.point_lights {
-            if let Some(offset_y) = light.ground_offset_y {
-                light.position.y = self
-                    .terrain_heights
-                    .sample_height_m(light.position.x, light.position.z)
-                    + offset_y;
-            }
-        }
+        let hf = &self.terrain_heights;
+        self.runtime
+            .resolve_ground_relative_lights(|x, z| hf.sample_height_m(x, z));
         if self.tree_lab_mode
             || matches!(
                 self.environment_mode,
@@ -846,22 +817,44 @@ mod tests {
         s.camera.yaw_rad = 0.0;
         s.camera.pitch_rad = 0.0;
         let fwd = s.camera.forward();
-        s.point_lights.push(PointLight {
-            position: s.camera.position + fwd * 3.5,
-            radius: 20.0,
-            color: glam::Vec3::ONE,
-            intensity: 15.0,
-            ground_offset_y: None,
-        });
+        let h = s.runtime.create_entity(
+            "Light",
+            None,
+            crate::scene::asset::TransformData {
+                position: (s.camera.position + fwd * 3.5).to_array(),
+                ..Default::default()
+            },
+        );
+        s.runtime.set_point_light(
+            h,
+            Some(crate::scene::runtime::PointLightState {
+                color: [1.0, 1.0, 1.0],
+                intensity: 15.0,
+                radius: 20.0,
+                ground_offset_y: None,
+            }),
+        );
 
         let hit = s.raycast_point_light(INTERACT_RANGE_M);
         assert!(hit.is_some());
-        assert_eq!(hit.unwrap().0, 0);
+        assert_eq!(hit.unwrap().0, h);
 
-        s.point_lights[0].position = s.camera.position + fwd * 7.0;
+        s.runtime.set_local_transform(
+            h,
+            crate::scene::asset::TransformData {
+                position: (s.camera.position + fwd * 7.0).to_array(),
+                ..Default::default()
+            },
+        );
         assert!(s.raycast_point_light(INTERACT_RANGE_M).is_none());
 
-        s.point_lights[0].position = s.camera.position + fwd * 3.5;
+        s.runtime.set_local_transform(
+            h,
+            crate::scene::asset::TransformData {
+                position: (s.camera.position + fwd * 3.5).to_array(),
+                ..Default::default()
+            },
+        );
         s.camera.yaw_rad = std::f32::consts::FRAC_PI_2;
         assert!(s.raycast_point_light(INTERACT_RANGE_M).is_none());
 
@@ -877,20 +870,30 @@ mod tests {
         s.camera.yaw_rad = 0.0;
         s.camera.pitch_rad = 0.0;
         let start_pos = s.camera.position + s.camera.forward() * 3.0;
-        s.point_lights.push(PointLight {
-            position: start_pos,
-            radius: 20.0,
-            color: glam::Vec3::ONE,
-            intensity: 15.0,
-            ground_offset_y: None,
-        });
+        let h = s.runtime.create_entity(
+            "Orb",
+            None,
+            crate::scene::asset::TransformData {
+                position: start_pos.to_array(),
+                ..Default::default()
+            },
+        );
+        s.runtime.set_point_light(
+            h,
+            Some(crate::scene::runtime::PointLightState {
+                color: [1.0, 1.0, 1.0],
+                intensity: 15.0,
+                radius: 20.0,
+                ground_offset_y: None,
+            }),
+        );
 
         s.update_interaction(true, 0.1);
-        assert_eq!(s.held_light, Some(0));
+        assert_eq!(s.held_light, Some(h));
 
         s.camera.yaw_rad = 0.6;
         s.update_interaction(true, 0.5);
-        let carried_pos = s.point_lights[0].position;
+        let carried_pos = s.runtime.world_position(h).unwrap();
         assert!((carried_pos - start_pos).length() > 0.5);
 
         s.update_interaction(false, 0.1);
@@ -899,7 +902,7 @@ mod tests {
         s.camera.position += glam::Vec3::new(4.0, 0.0, -3.0);
         s.camera.yaw_rad = -0.8;
         s.update_interaction(false, 0.5);
-        assert!((s.point_lights[0].position - carried_pos).length() < 1e-5);
+        assert!((s.runtime.world_position(h).unwrap() - carried_pos).length() < 1e-5);
     }
 
     #[test]

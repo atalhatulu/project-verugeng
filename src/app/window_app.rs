@@ -114,6 +114,57 @@ pub fn run_windowed(
             editor.chrome.add_empty_tab(bg, &mut scene);
         } else if arg == "--wireframe" {
             scene.wireframe_mode = true;
+        } else if arg == "--demo-objects" {
+            use crate::scene::asset::{PrimitiveKind, TransformData};
+            use crate::scene::runtime::PointLightState;
+            let parent = scene.runtime.create_entity(
+                "Parent Cube",
+                None,
+                TransformData {
+                    position: [-1.2, 0.5, 0.0],
+                    rotation_deg: [0.0, 25.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                },
+            );
+            scene.runtime.set_mesh(parent, Some(PrimitiveKind::Cube));
+            let child = scene.runtime.create_entity(
+                "Child Sphere",
+                Some(parent),
+                TransformData {
+                    position: [1.6, 0.9, 0.0],
+                    rotation_deg: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                },
+            );
+            scene.runtime.set_mesh(child, Some(PrimitiveKind::Sphere));
+            let plane = scene.runtime.create_entity(
+                "Ground Plane",
+                None,
+                TransformData {
+                    position: [2.2, 0.02, -1.5],
+                    rotation_deg: [0.0, -15.0, 0.0],
+                    scale: [1.1, 1.0, 1.1],
+                },
+            );
+            scene.runtime.set_mesh(plane, Some(PrimitiveKind::Plane));
+            let light = scene.runtime.create_entity(
+                "Warm Light",
+                None,
+                TransformData {
+                    position: [0.8, 2.2, 1.6],
+                    ..Default::default()
+                },
+            );
+            scene.runtime.set_point_light(
+                light,
+                Some(PointLightState {
+                    color: [1.0, 0.72, 0.35],
+                    intensity: 20.0,
+                    radius: 18.0,
+                    ground_offset_y: None,
+                }),
+            );
+            editor.chrome.selected_entity = Some(child);
         }
     }
     let egui_ctx = egui::Context::default();
@@ -1075,16 +1126,13 @@ fn build_menu_items(
         scene.point_lights_enabled,
         MenuAction::TogglePointLights,
     );
+    let light_count = scene.runtime.iter_point_lights().count();
     push_btn(
         &mut items,
         &mut y,
         "SPAWN LIGHT [L]",
-        format!(
-            "{}/{}",
-            scene.point_lights.len(),
-            crate::scene::world::MAX_POINT_LIGHTS
-        ),
-        !scene.point_lights.is_empty(),
+        format!("{}/{}", light_count, crate::scene::world::MAX_POINT_LIGHTS),
+        light_count > 0,
         MenuAction::SpawnLight,
     );
     push_btn(

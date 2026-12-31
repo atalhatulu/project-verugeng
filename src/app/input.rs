@@ -104,7 +104,10 @@ impl InputState {
                         }
                         KeyCode::KeyL => {
                             scene.spawn_camera_light();
-                            log::info!("Spawned point light ({} active)", scene.point_lights.len());
+                            log::info!(
+                                "Spawned point light ({} active)",
+                                scene.runtime.iter_point_lights().count()
+                            );
                         }
                         KeyCode::Space => {
                             let now = Instant::now();

@@ -80,6 +80,24 @@ impl Default for TransformData {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PrimitiveKind {
+    #[default]
+    Cube,
+    Sphere,
+    Plane,
+}
+
+impl PrimitiveKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cube => "Cube",
+            Self::Sphere => "Sphere",
+            Self::Plane => "Plane",
+        }
+    }
+}
+
 fn default_light_radius() -> f32 {
     24.0
 }
@@ -87,6 +105,7 @@ fn default_light_radius() -> f32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ComponentData {
     Transform(TransformData),
+    Mesh(PrimitiveKind),
     Button {
         pressed: bool,
     },

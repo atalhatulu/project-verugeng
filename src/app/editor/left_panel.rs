@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use crate::scene::asset::EnvironmentMode;
+use crate::scene::asset::{EnvironmentMode, PrimitiveKind, TransformData};
+use crate::scene::runtime::{EntityHandle, PointLightState};
 use crate::scene::world::SceneState;
 
 use super::theme::{
@@ -126,37 +127,84 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
                                 .size(12.0)
                                 .color(TEXT_PRIMARY),
                         );
-                        if !is_empty {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if action_button(
-                                        ui,
-                                        "+",
-                                        editor.chrome.add_node_menu_open,
-                                        24.0,
-                                    )
-                                    .clicked()
-                                    {
-                                        editor.chrome.add_node_menu_open =
-                                            !editor.chrome.add_node_menu_open;
-                                    }
-                                },
-                            );
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if action_button(ui, "+", editor.chrome.add_node_menu_open, 24.0)
+                                .clicked()
+                            {
+                                editor.chrome.add_node_menu_open =
+                                    !editor.chrome.add_node_menu_open;
+                            }
+                        });
                     });
-                    if !is_empty && editor.chrome.add_node_menu_open {
+                    if editor.chrome.add_node_menu_open {
                         egui::Frame::NONE
                             .fill(BG_CARD)
                             .corner_radius(egui::CornerRadius::same(RADIUS_PANEL))
                             .inner_margin(egui::Margin::same(SPACE_XS as i8))
                             .show(ui, |ui| {
-                                if action_button(ui, "Point Light", false, ui.available_width())
-                                    .clicked()
-                                {
-                                    scene.spawn_camera_light();
-                                    editor.chrome.selected = HierarchyNode::PointLights;
-                                    editor.push_log("Added Point Light at camera.");
+                                let w = ui.available_width();
+                                let spawn_pos = if is_empty {
+                                    [0.0, 0.5, 0.0]
+                                } else {
+                                    (scene.camera.position + scene.camera.forward() * 4.0)
+                                        .to_array()
+                                };
+                                let tr = TransformData {
+                                    position: spawn_pos,
+                                    ..Default::default()
+                                };
+                                if action_button(ui, "Empty", false, w).clicked() {
+                                    let h = scene.runtime.create_entity("Empty", None, tr);
+                                    editor.chrome.selected_entity = Some(h);
+                                    editor.push_log("Added Empty node.");
+                                    editor.chrome.add_node_menu_open = false;
+                                }
+                                if action_button(ui, "Cube", false, w).clicked() {
+                                    let h = scene.runtime.create_entity("Cube", None, tr);
+                                    scene.runtime.set_mesh(h, Some(PrimitiveKind::Cube));
+                                    editor.chrome.selected_entity = Some(h);
+                                    editor.push_log("Added Cube node.");
+                                    editor.chrome.add_node_menu_open = false;
+                                }
+                                if action_button(ui, "Sphere", false, w).clicked() {
+                                    let h = scene.runtime.create_entity("Sphere", None, tr);
+                                    scene.runtime.set_mesh(h, Some(PrimitiveKind::Sphere));
+                                    editor.chrome.selected_entity = Some(h);
+                                    editor.push_log("Added Sphere node.");
+                                    editor.chrome.add_node_menu_open = false;
+                                }
+                                if action_button(ui, "Plane", false, w).clicked() {
+                                    let h = scene.runtime.create_entity(
+                                        "Plane",
+                                        None,
+                                        TransformData {
+                                            position: [
+                                                spawn_pos[0],
+                                                spawn_pos[1] - 0.5,
+                                                spawn_pos[2],
+                                            ],
+                                            ..Default::default()
+                                        },
+                                    );
+                                    scene.runtime.set_mesh(h, Some(PrimitiveKind::Plane));
+                                    editor.chrome.selected_entity = Some(h);
+                                    editor.push_log("Added Plane node.");
+                                    editor.chrome.add_node_menu_open = false;
+                                }
+                                if action_button(ui, "Point Light", false, w).clicked() {
+                                    let h = scene.runtime.create_entity("Point Light", None, tr);
+                                    scene.runtime.set_point_light(
+                                        h,
+                                        Some(PointLightState {
+                                            color: [1.0, 0.94, 0.82],
+                                            intensity: 18.0,
+                                            radius: 24.0,
+                                            ground_offset_y: None,
+                                        }),
+                                    );
+                                    scene.point_lights_enabled = true;
+                                    editor.chrome.selected_entity = Some(h);
+                                    editor.push_log("Added Point Light node.");
                                     editor.chrome.add_node_menu_open = false;
                                 }
                             });
@@ -169,11 +217,7 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             if is_empty {
-                                let nodes = [
-                                    HierarchyNode::Environment,
-                                    HierarchyNode::Camera,
-                                    HierarchyNode::TestCube,
-                                ];
+                                let nodes = [HierarchyNode::Environment, HierarchyNode::Camera];
                                 for node in nodes {
                                     let lbl = node.label();
                                     if !q.is_empty() && !lbl.to_ascii_lowercase().contains(&q) {
@@ -185,7 +229,7 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
                                 egui::CollapsingHeader::new("World")
                                     .default_open(true)
                                     .show(ui, |ui| {
-                                        let groups: [(&str, &[HierarchyNode]); 3] = [
+                                        let groups: [(&str, &[HierarchyNode]); 2] = [
                                             (
                                                 "Environment",
                                                 &[
@@ -197,7 +241,6 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
                                                     HierarchyNode::Forest,
                                                 ],
                                             ),
-                                            ("Lights", &[HierarchyNode::PointLights]),
                                             ("Cameras", &[HierarchyNode::Camera]),
                                         ];
                                         for (gname, nodes) in groups {
@@ -225,6 +268,19 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
                                             );
                                         }
                                     });
+                            }
+                            let roots = scene.runtime.children_of(None);
+                            if !roots.is_empty() {
+                                ui.add_space(SPACE_XS);
+                                egui::CollapsingHeader::new(
+                                    egui::RichText::new("Nodes").size(11.5).color(TEXT_MUTED),
+                                )
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    for root in roots {
+                                        draw_runtime_node_tree(ui, editor, scene, root, &q, 0);
+                                    }
+                                });
                             }
                         });
                 });
@@ -278,8 +334,62 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
         });
 }
 
+fn draw_runtime_node_tree(
+    ui: &mut egui::Ui,
+    editor: &mut EditorState,
+    scene: &SceneState,
+    handle: EntityHandle,
+    filter: &str,
+    depth: usize,
+) {
+    let idx = handle.index as usize;
+    let name = &scene.runtime.names[idx];
+    let matches = filter.is_empty() || name.to_ascii_lowercase().contains(filter);
+    let children = scene.runtime.children_of(Some(handle));
+    let is_sel = editor.chrome.selected_entity == Some(handle);
+    let icon_kind = if scene.runtime.lights[idx].is_some() {
+        HierarchyNode::PointLights
+    } else if scene.runtime.meshes[idx].is_some() {
+        HierarchyNode::TestCube
+    } else {
+        HierarchyNode::Environment
+    };
+    if matches {
+        let clicked = ui
+            .horizontal(|ui| {
+                if depth > 0 {
+                    ui.add_space(depth as f32 * 14.0);
+                }
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let (ir, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                draw_node_icon(
+                    ui.painter(),
+                    ir.center(),
+                    icon_kind,
+                    if is_sel { ACCENT } else { TEXT_MUTED },
+                );
+                ui.selectable_label(
+                    is_sel,
+                    egui::RichText::new(name).color(if is_sel {
+                        TEXT_ON_ACCENT
+                    } else {
+                        TEXT_SECONDARY
+                    }),
+                )
+                .clicked()
+            })
+            .inner;
+        if clicked {
+            editor.chrome.selected_entity = Some(handle);
+        }
+    }
+    for child in children {
+        draw_runtime_node_tree(ui, editor, scene, child, filter, depth + 1);
+    }
+}
+
 fn draw_node_row(ui: &mut egui::Ui, editor: &mut EditorState, node: HierarchyNode, lbl: &str) {
-    let active = editor.chrome.selected == node;
+    let active = editor.chrome.selected_entity.is_none() && editor.chrome.selected == node;
     let clicked = ui
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -303,5 +413,6 @@ fn draw_node_row(ui: &mut egui::Ui, editor: &mut EditorState, node: HierarchyNod
         .inner;
     if clicked {
         editor.chrome.selected = node;
+        editor.chrome.selected_entity = None;
     }
 }

@@ -254,14 +254,14 @@ impl ShadowUniforms {
         let mut point_lights_pos_rad = [[0.0_f32; 4]; crate::scene::world::MAX_POINT_LIGHTS];
         let mut point_lights_col_int = [[0.0_f32; 4]; crate::scene::world::MAX_POINT_LIGHTS];
         if scene.point_lights_enabled {
-            for (i, pl) in scene
-                .point_lights
-                .iter()
+            for (i, (_h, pos, pl)) in scene
+                .runtime
+                .iter_point_lights()
                 .take(crate::scene::world::MAX_POINT_LIGHTS)
                 .enumerate()
             {
-                point_lights_pos_rad[i] = [pl.position.x, pl.position.y, pl.position.z, pl.radius];
-                point_lights_col_int[i] = [pl.color.x, pl.color.y, pl.color.z, pl.intensity];
+                point_lights_pos_rad[i] = [pos.x, pos.y, pos.z, pl.radius];
+                point_lights_col_int[i] = [pl.color[0], pl.color[1], pl.color[2], pl.intensity];
             }
         }
         Self {

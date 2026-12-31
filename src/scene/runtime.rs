@@ -7,7 +7,10 @@ use std::path::{Component, Path, PathBuf};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use thiserror::Error;
 
-use super::asset::{ComponentData, EnvironmentSection, OverrideValue, SceneAsset, TransformData};
+use super::asset::{
+    ComponentData, EntityDef, EnvironmentSection, OverrideValue, PrimitiveKind, SceneAsset,
+    TerrainSection, TransformData,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EntityHandle {
@@ -141,6 +144,8 @@ pub struct DoorState {
 pub struct PointLightState {
     pub color: [f32; 3],
     pub intensity: f32,
+    pub radius: f32,
+    pub ground_offset_y: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -185,7 +190,7 @@ impl EventQueue {
 }
 
 /// Flat `Vec` runtime tables loaded from one or more nested `SceneAsset` recipes.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct RuntimeScene {
     pub environment: Option<EnvironmentSection>,
     pub ids: Vec<PersistentId>,
@@ -198,8 +203,10 @@ pub struct RuntimeScene {
     pub buttons: Vec<Option<ButtonState>>,
     pub doors: Vec<Option<DoorState>>,
     pub lights: Vec<Option<PointLightState>>,
+    pub meshes: Vec<Option<PrimitiveKind>>,
     pub connections: Vec<RuntimeConnection>,
     pub id_map: HashMap<PersistentId, EntityHandle>,
+    next_id_counter: u64,
 }
 
 fn transform_to_mat4(t: &TransformData) -> Mat4 {
@@ -288,6 +295,335 @@ impl RuntimeScene {
 
         scene.compute_world_transforms()?;
         Ok(scene)
+    }
+
+    /// Loads a single `SceneAsset` directly into flat `RuntimeScene` tables without an external source.
+    pub fn from_asset(asset: &SceneAsset) -> Result<Self, SceneError> {
+        let mut scene = Self {
+            environment: asset.environment.clone(),
+            ..Default::default()
+        };
+        let mut pending_parents: Vec<(EntityHandle, PersistentId)> = Vec::new();
+        for edef in &asset.entities {
+            let pid = PersistentId::new(Vec::new(), &edef.id);
+            let mut local_t = TransformData::default();
+            let mut button = None;
+            let mut door = None;
+            let mut light = None;
+            let mut mesh = None;
+            for comp in &edef.components {
+                match comp {
+                    ComponentData::Transform(t) => local_t = *t,
+                    ComponentData::Mesh(kind) => mesh = Some(*kind),
+                    ComponentData::Button { pressed } => {
+                        button = Some(ButtonState { pressed: *pressed })
+                    }
+                    ComponentData::Door { open } => door = Some(DoorState { open: *open }),
+                    ComponentData::PointLight {
+                        color,
+                        intensity,
+                        radius,
+                        ground_relative_y,
+                    } => {
+                        light = Some(PointLightState {
+                            color: *color,
+                            intensity: *intensity,
+                            radius: *radius,
+                            ground_offset_y: if *ground_relative_y {
+                                Some(local_t.position[1])
+                            } else {
+                                None
+                            },
+                        });
+                    }
+                }
+            }
+            let h = scene.alloc_entity(pid, edef.name.clone(), local_t)?;
+            let idx = h.index as usize;
+            scene.buttons[idx] = button;
+            scene.doors[idx] = door;
+            scene.lights[idx] = light;
+            scene.meshes[idx] = mesh;
+            if let Some(parent_local) = &edef.parent {
+                pending_parents.push((h, PersistentId::parse_relative(&[], parent_local)));
+            }
+        }
+        for (child, parent_pid) in pending_parents {
+            let parent_h = scene.id_map.get(&parent_pid).copied().ok_or_else(|| {
+                SceneError::MissingReference {
+                    id: format_pid(&parent_pid),
+                    context: "parent",
+                }
+            })?;
+            scene.parents[child.index as usize] = Some(parent_h);
+        }
+        scene.compute_world_transforms()?;
+        Ok(scene)
+    }
+
+    /// Exports all alive nodes, their parent IDs, local transforms, and components to a `SceneAsset`.
+    pub fn to_scene_asset(
+        &self,
+        name: String,
+        terrain: Option<TerrainSection>,
+        camera: Option<TransformData>,
+    ) -> SceneAsset {
+        let mut entities = Vec::new();
+        for i in 0..self.ids.len() {
+            if !self.alive[i] {
+                continue;
+            }
+            let id = format_pid(&self.ids[i]);
+            let parent = self.parents[i]
+                .filter(|&ph| self.is_alive(ph))
+                .map(|ph| format_pid(&self.ids[ph.index as usize]));
+            let mut components = vec![ComponentData::Transform(self.local_transforms[i])];
+            if let Some(kind) = self.meshes[i] {
+                components.push(ComponentData::Mesh(kind));
+            }
+            if let Some(b) = self.buttons[i] {
+                components.push(ComponentData::Button { pressed: b.pressed });
+            }
+            if let Some(d) = self.doors[i] {
+                components.push(ComponentData::Door { open: d.open });
+            }
+            if let Some(l) = self.lights[i] {
+                components.push(ComponentData::PointLight {
+                    color: l.color,
+                    intensity: l.intensity,
+                    radius: l.radius,
+                    ground_relative_y: l.ground_offset_y.is_some(),
+                });
+            }
+            entities.push(EntityDef {
+                id,
+                name: self.names[i].clone(),
+                parent,
+                components,
+            });
+        }
+        SceneAsset {
+            version: 1,
+            name,
+            environment: self.environment.clone(),
+            terrain,
+            camera,
+            exposed: Vec::new(),
+            exposed_signals: Vec::new(),
+            exposed_slots: Vec::new(),
+            entities,
+            sub_scenes: Vec::new(),
+            connections: Vec::new(),
+        }
+    }
+
+    fn next_unique_pid(&mut self, prefix: &str) -> PersistentId {
+        let slug: String = prefix
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('_');
+        let base = if slug.is_empty() { "node" } else { slug };
+        loop {
+            self.next_id_counter = self.next_id_counter.wrapping_add(1);
+            let pid = PersistentId::new(Vec::new(), format!("{base}_{}", self.next_id_counter));
+            if !self.id_map.contains_key(&pid) {
+                return pid;
+            }
+        }
+    }
+
+    pub fn create_entity(
+        &mut self,
+        name: impl Into<String>,
+        parent: Option<EntityHandle>,
+        local_transform: TransformData,
+    ) -> EntityHandle {
+        let name = name.into();
+        let pid = self.next_unique_pid(&name);
+        let h = self
+            .alloc_entity(pid, name, local_transform)
+            .expect("unique generated persistent id");
+        if let Some(p) = parent
+            && self.is_alive(p)
+        {
+            self.parents[h.index as usize] = Some(p);
+        }
+        let _ = self.compute_world_transforms();
+        h
+    }
+
+    pub fn set_mesh(&mut self, h: EntityHandle, kind: Option<PrimitiveKind>) {
+        if self.is_alive(h) {
+            self.meshes[h.index as usize] = kind;
+        }
+    }
+
+    pub fn set_point_light(&mut self, h: EntityHandle, light: Option<PointLightState>) {
+        if self.is_alive(h) {
+            self.lights[h.index as usize] = light;
+        }
+    }
+
+    pub fn set_local_transform(&mut self, h: EntityHandle, t: TransformData) {
+        if self.is_alive(h) {
+            self.local_transforms[h.index as usize] = t;
+            let _ = self.compute_world_transforms();
+        }
+    }
+
+    pub fn set_name(&mut self, h: EntityHandle, name: String) {
+        if self.is_alive(h) {
+            self.names[h.index as usize] = name;
+        }
+    }
+
+    pub fn local_transform(&self, h: EntityHandle) -> Option<TransformData> {
+        if self.is_alive(h) {
+            Some(self.local_transforms[h.index as usize])
+        } else {
+            None
+        }
+    }
+
+    pub fn world_transform(&self, h: EntityHandle) -> Option<Mat4> {
+        if self.is_alive(h) {
+            Some(self.world_transforms[h.index as usize])
+        } else {
+            None
+        }
+    }
+
+    pub fn children_of(&self, parent: Option<EntityHandle>) -> Vec<EntityHandle> {
+        let mut out = Vec::new();
+        for i in 0..self.ids.len() {
+            if self.alive[i] && self.parents[i] == parent {
+                out.push(EntityHandle {
+                    index: i as u32,
+                    generation: self.generations[i],
+                });
+            }
+        }
+        out
+    }
+
+    pub fn delete_entity(&mut self, h: EntityHandle) -> bool {
+        if !self.is_alive(h) {
+            return false;
+        }
+        let children = self.children_of(Some(h));
+        for child in children {
+            self.delete_entity(child);
+        }
+        let idx = h.index as usize;
+        self.alive[idx] = false;
+        self.generations[idx] = self.generations[idx].wrapping_add(1);
+        self.parents[idx] = None;
+        self.id_map.remove(&self.ids[idx]);
+        self.connections.retain(|c| c.source != h && c.target != h);
+        true
+    }
+
+    pub fn duplicate_entity(&mut self, h: EntityHandle) -> Option<EntityHandle> {
+        if !self.is_alive(h) {
+            return None;
+        }
+        let parent = self.parents[h.index as usize];
+        let copy = self.duplicate_recursive(h, parent, true);
+        let _ = self.compute_world_transforms();
+        Some(copy)
+    }
+
+    fn duplicate_recursive(
+        &mut self,
+        src: EntityHandle,
+        new_parent: Option<EntityHandle>,
+        is_root: bool,
+    ) -> EntityHandle {
+        let sidx = src.index as usize;
+        let base_name = self.names[sidx].clone();
+        let copy_name = if is_root {
+            format!("{base_name} Copy")
+        } else {
+            base_name
+        };
+        let t = self.local_transforms[sidx];
+        let btn = self.buttons[sidx];
+        let door = self.doors[sidx];
+        let light = self.lights[sidx];
+        let mesh = self.meshes[sidx];
+        let pid = self.next_unique_pid(&copy_name);
+        let dst = self
+            .alloc_entity(pid, copy_name, t)
+            .expect("unique duplicate persistent id");
+        let didx = dst.index as usize;
+        self.parents[didx] = new_parent;
+        self.buttons[didx] = btn;
+        self.doors[didx] = door;
+        self.lights[didx] = light;
+        self.meshes[didx] = mesh;
+
+        let children = self.children_of(Some(src));
+        for child in children {
+            self.duplicate_recursive(child, Some(dst), false);
+        }
+        dst
+    }
+
+    pub fn iter_point_lights(
+        &self,
+    ) -> impl Iterator<Item = (EntityHandle, Vec3, PointLightState)> + '_ {
+        (0..self.ids.len()).filter_map(move |i| {
+            if !self.alive[i] {
+                return None;
+            }
+            let light = self.lights[i]?;
+            let h = EntityHandle {
+                index: i as u32,
+                generation: self.generations[i],
+            };
+            let world_pos = self.world_transforms[i].w_axis.truncate();
+            Some((h, world_pos, light))
+        })
+    }
+
+    pub fn iter_meshes(&self) -> impl Iterator<Item = (EntityHandle, PrimitiveKind, Mat4)> + '_ {
+        (0..self.ids.len()).filter_map(move |i| {
+            if !self.alive[i] {
+                return None;
+            }
+            let kind = self.meshes[i]?;
+            let h = EntityHandle {
+                index: i as u32,
+                generation: self.generations[i],
+            };
+            Some((h, kind, self.world_transforms[i]))
+        })
+    }
+
+    pub fn resolve_ground_relative_lights(&mut self, sample_height: impl Fn(f32, f32) -> f32) {
+        let mut changed = false;
+        for i in 0..self.ids.len() {
+            if !self.alive[i] {
+                continue;
+            }
+            if let Some(light) = self.lights[i]
+                && let Some(offset_y) = light.ground_offset_y
+            {
+                let pos = self.local_transforms[i].position;
+                self.local_transforms[i].position[1] = sample_height(pos[0], pos[2]) + offset_y;
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.compute_world_transforms();
+        }
     }
 
     pub fn handle_by_id(&self, id: &PersistentId) -> Option<EntityHandle> {
@@ -416,6 +752,7 @@ impl RuntimeScene {
         self.buttons.push(None);
         self.doors.push(None);
         self.lights.push(None);
+        self.meshes.push(None);
         self.id_map.insert(pid, handle);
         Ok(handle)
     }
@@ -473,19 +810,30 @@ impl RuntimeScene {
             let mut button = None;
             let mut door = None;
             let mut light = None;
+            let mut mesh = None;
             for comp in &edef.components {
                 match comp {
                     ComponentData::Transform(t) => local_t = *t,
+                    ComponentData::Mesh(kind) => mesh = Some(*kind),
                     ComponentData::Button { pressed } => {
                         button = Some(ButtonState { pressed: *pressed })
                     }
                     ComponentData::Door { open } => door = Some(DoorState { open: *open }),
                     ComponentData::PointLight {
-                        color, intensity, ..
+                        color,
+                        intensity,
+                        radius,
+                        ground_relative_y,
                     } => {
                         light = Some(PointLightState {
                             color: *color,
                             intensity: *intensity,
+                            radius: *radius,
+                            ground_offset_y: if *ground_relative_y {
+                                Some(local_t.position[1])
+                            } else {
+                                None
+                            },
                         });
                     }
                 }
@@ -494,6 +842,7 @@ impl RuntimeScene {
             self.buttons[h.index as usize] = button;
             self.doors[h.index as usize] = door;
             self.lights[h.index as usize] = light;
+            self.meshes[h.index as usize] = mesh;
             if let Some(parent_local) = &edef.parent {
                 pending_parents.push((h, PersistentId::parse_relative(chain, parent_local)));
             } else if let Some(ref root_pid) = inst_root_pid {
@@ -843,5 +1192,116 @@ mod tests {
             .unwrap();
         let pos = scene.world_position(child).unwrap();
         assert!((pos - Vec3::new(11.0, 22.0, 33.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn parent_transform_propagates_translation_rotation_and_scale_to_children() {
+        let mut scene = RuntimeScene::default();
+        let parent = scene.create_entity(
+            "Parent",
+            None,
+            TransformData {
+                position: [10.0, 0.0, 0.0],
+                rotation_deg: [0.0, 90.0, 0.0],
+                scale: [2.0, 2.0, 2.0],
+            },
+        );
+        let child = scene.create_entity(
+            "Child",
+            Some(parent),
+            TransformData {
+                position: [1.0, 0.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+        );
+        let wpos = scene.world_position(child).unwrap();
+        // Rotate +90° around Y: local +X -> world -Z, scaled by 2, shifted by (10, 0, 0).
+        assert!((wpos - Vec3::new(10.0, 0.0, -2.0)).length() < 1e-3);
+    }
+
+    #[test]
+    fn save_and_load_preserves_hierarchy_and_components() {
+        let mut scene = RuntimeScene::default();
+        let parent = scene.create_entity(
+            "Parent Cube",
+            None,
+            TransformData {
+                position: [1.0, 2.0, 3.0],
+                rotation_deg: [0.0, 45.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+        );
+        scene.set_mesh(parent, Some(PrimitiveKind::Cube));
+        let child = scene.create_entity(
+            "Child Light",
+            Some(parent),
+            TransformData {
+                position: [0.0, 1.5, 0.0],
+                ..Default::default()
+            },
+        );
+        scene.set_point_light(
+            child,
+            Some(PointLightState {
+                color: [1.0, 0.5, 0.25],
+                intensity: 12.0,
+                radius: 16.0,
+                ground_offset_y: None,
+            }),
+        );
+
+        let asset = scene.to_scene_asset("test".into(), None, None);
+        let ron_text = asset.to_ron_string().expect("serialize");
+        let reparsed = SceneAsset::from_ron_str(&ron_text).expect("parse");
+        let loaded = RuntimeScene::from_asset(&reparsed).expect("load");
+
+        let roots = loaded.children_of(None);
+        assert_eq!(roots.len(), 1);
+        let lp = roots[0];
+        assert_eq!(loaded.meshes[lp.index as usize], Some(PrimitiveKind::Cube));
+        let lchildren = loaded.children_of(Some(lp));
+        assert_eq!(lchildren.len(), 1);
+        let lc = lchildren[0];
+        assert_eq!(loaded.light_intensity(lc), Some(12.0));
+        let pos = loaded.world_position(lc).unwrap();
+        assert!((pos - Vec3::new(1.0, 3.5, 3.0)).length() < 1e-3);
+    }
+
+    #[test]
+    fn delete_and_duplicate_handle_children_and_invalidate_deleted_handles() {
+        let mut scene = RuntimeScene::default();
+        let parent = scene.create_entity("Parent", None, TransformData::default());
+        let child = scene.create_entity(
+            "Child",
+            Some(parent),
+            TransformData {
+                position: [2.0, 0.0, 0.0],
+                ..Default::default()
+            },
+        );
+        scene.set_mesh(child, Some(PrimitiveKind::Sphere));
+
+        let dup_parent = scene.duplicate_entity(parent).expect("duplicate");
+        assert_ne!(dup_parent, parent);
+        let dup_children = scene.children_of(Some(dup_parent));
+        assert_eq!(dup_children.len(), 1);
+        assert_ne!(dup_children[0], child);
+        assert_ne!(
+            scene.ids[dup_parent.index as usize],
+            scene.ids[parent.index as usize]
+        );
+        assert_ne!(
+            scene.ids[dup_children[0].index as usize],
+            scene.ids[child.index as usize]
+        );
+
+        assert!(scene.delete_entity(parent));
+        assert!(!scene.is_alive(parent));
+        assert!(!scene.is_alive(child));
+        assert_eq!(scene.world_position(parent), None);
+        assert_eq!(scene.world_position(child), None);
+        assert!(scene.is_alive(dup_parent));
+        assert!(scene.is_alive(dup_children[0]));
     }
 }

@@ -12,8 +12,10 @@ use std::path::Path;
 
 use crate::gfx::vulkan::hud::GpuPassTimings;
 use crate::scene::asset::{
-    ComponentData, EmptyBackground, EnvironmentMode, EnvironmentSection, SceneAsset, TransformData,
+    EmptyBackground, EnvironmentMode, EnvironmentSection, PrimitiveKind, SceneAsset,
+    TerrainSection, TransformData,
 };
+use crate::scene::runtime::{EntityHandle, RuntimeScene};
 use crate::scene::world::SceneState;
 
 pub use self::theme::apply_editor_theme;
@@ -86,6 +88,7 @@ pub enum PlayState {
 #[derive(Debug, Clone)]
 pub struct EngineChromeState {
     pub selected: HierarchyNode,
+    pub selected_entity: Option<EntityHandle>,
     pub search_query: String,
     pub inspector_filter: String,
     pub fs_filter: String,
@@ -105,6 +108,7 @@ impl Default for EngineChromeState {
     fn default() -> Self {
         let mut c = Self {
             selected: HierarchyNode::SunAndSky,
+            selected_entity: None,
             search_query: String::new(),
             inspector_filter: String::new(),
             fs_filter: String::new(),
@@ -183,54 +187,38 @@ impl EngineChromeState {
         let target_path = path_override
             .or_else(|| tab.path.clone())
             .unwrap_or_else(|| format!("assets/scenes/{}.scene.ron", tab.name));
-        let asset = SceneAsset {
-            version: 1,
-            name: tab.name.clone(),
-            environment: Some(EnvironmentSection {
-                mode: scene.environment_mode,
-                time_hours: scene.time_of_day_hours,
-                exposure_ev: scene.tuning.exposure_offset,
-                fog_density: scene.tuning.fog_density_scale,
-                wind_speed: scene.tuning.cloud_speed_scale,
-            }),
-            terrain: if matches!(scene.environment_mode, EnvironmentMode::Procedural) {
-                Some(crate::scene::asset::TerrainSection {
-                    seed: scene.terrain.seed,
-                    clipmap_rings: scene.terrain.clipmap_rings,
-                    ring_grid_size: scene.terrain.ring_grid_size,
-                    base_cell_size_m: scene.terrain.base_cell_size_m,
-                    max_elevation_m: scene.terrain.max_elevation_m,
-                    water_level_m: scene.terrain.water_level_m,
-                    static_erosion_iterations: scene.terrain.static_erosion_iterations,
-                })
-            } else {
-                None
-            },
-            camera: Some(TransformData {
-                position: scene.camera.position.to_array(),
-                rotation_deg: [
-                    scene.camera.pitch_rad.to_degrees(),
-                    scene.camera.yaw_rad.to_degrees(),
-                    0.0,
-                ],
-                scale: [1.0, 1.0, 1.0],
-            }),
-            exposed: Vec::new(),
-            exposed_signals: Vec::new(),
-            exposed_slots: Vec::new(),
-            entities: if matches!(scene.environment_mode, EnvironmentMode::Empty { .. }) {
-                vec![crate::scene::asset::EntityDef {
-                    id: "test_cube".into(),
-                    name: "Test Cube".into(),
-                    parent: None,
-                    components: vec![ComponentData::Transform(TransformData::default())],
-                }]
-            } else {
-                Vec::new()
-            },
-            sub_scenes: Vec::new(),
-            connections: Vec::new(),
+        let terrain_sec = if matches!(scene.environment_mode, EnvironmentMode::Procedural) {
+            Some(TerrainSection {
+                seed: scene.terrain.seed,
+                clipmap_rings: scene.terrain.clipmap_rings,
+                ring_grid_size: scene.terrain.ring_grid_size,
+                base_cell_size_m: scene.terrain.base_cell_size_m,
+                max_elevation_m: scene.terrain.max_elevation_m,
+                water_level_m: scene.terrain.water_level_m,
+                static_erosion_iterations: scene.terrain.static_erosion_iterations,
+            })
+        } else {
+            None
         };
+        let cam_tr = Some(TransformData {
+            position: scene.camera.position.to_array(),
+            rotation_deg: [
+                scene.camera.pitch_rad.to_degrees(),
+                scene.camera.yaw_rad.to_degrees(),
+                0.0,
+            ],
+            scale: [1.0, 1.0, 1.0],
+        });
+        let mut asset = scene
+            .runtime
+            .to_scene_asset(tab.name.clone(), terrain_sec, cam_tr);
+        asset.environment = Some(EnvironmentSection {
+            mode: scene.environment_mode,
+            time_hours: scene.time_of_day_hours,
+            exposure_ev: scene.tuning.exposure_offset,
+            fog_density: scene.tuning.fog_density_scale,
+            wind_speed: scene.tuning.cloud_speed_scale,
+        });
         if let Some(parent) = Path::new(&target_path).parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -277,7 +265,10 @@ impl EngineChromeState {
         }
         if matches!(mode, EnvironmentMode::Procedural) {
             scene.apply_terrain_scene_asset(&asset);
+        } else if let Ok(rt) = RuntimeScene::from_asset(&asset) {
+            scene.runtime = rt;
         }
+        chrome_select_none(self);
         if let Some(cam) = asset.camera {
             scene.camera.position = glam::Vec3::from(cam.position);
             scene.camera.pitch_rad = cam.rotation_deg[0].to_radians();
@@ -316,14 +307,29 @@ fn apply_tab_mode(chrome: &mut EngineChromeState, scene: &mut SceneState, mode: 
             scene.camera.position = pos;
             scene.camera.yaw_rad = to_target.x.atan2(-to_target.z);
             scene.camera.pitch_rad = to_target.y.clamp(-1.0, 1.0).asin();
+            scene.runtime = RuntimeScene::default();
+            let cube = scene.runtime.create_entity(
+                "Test Cube",
+                None,
+                TransformData {
+                    position: [0.0, 0.5, 0.0],
+                    ..Default::default()
+                },
+            );
+            scene.runtime.set_mesh(cube, Some(PrimitiveKind::Cube));
+            chrome.selected_entity = None;
             if !matches!(
                 chrome.selected,
-                HierarchyNode::Environment | HierarchyNode::Camera | HierarchyNode::TestCube
+                HierarchyNode::Environment | HierarchyNode::Camera
             ) {
                 chrome.selected = HierarchyNode::Environment;
             }
         }
     }
+}
+
+fn chrome_select_none(chrome: &mut EngineChromeState) {
+    chrome.selected_entity = None;
 }
 
 /// Layer 3: Runtime & viewport overlay state (Play/Pause/Stop + cursor lock + view menu).
