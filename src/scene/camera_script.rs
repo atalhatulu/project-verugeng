@@ -800,4 +800,75 @@ mod tests {
         assert_eq!(cam.yaw_rad, yaw_before);
         assert_eq!(cam.pitch_rad, pitch_before);
     }
+
+    #[test]
+    fn follow_target_fov_and_command_buffer_camera_switch() {
+        let mut rig = CameraRig::default();
+        let cam_a = rig.add_camera(
+            "FollowCam",
+            Vec3::new(0.0, 2.0, 6.0),
+            0.0,
+            0.0,
+            55.0,
+            CameraScript::Static,
+        );
+        let cam_b = rig.add_camera(
+            "OrbitCam",
+            Vec3::new(0.0, 3.0, 7.0),
+            0.0,
+            0.0,
+            72.0,
+            CameraScript::Orbit {
+                target: Vec3::ZERO,
+                radius: 7.0,
+                height: 3.0,
+                speed_rad_s: 0.6,
+                angle_rad: 0.0,
+            },
+        );
+        rig.set_active(Some(cam_a));
+
+        let ents = vec![("center_marker".to_string(), Vec3::new(3.0, 0.5, -2.0))];
+        let ctx = CameraScriptCtx { entities: &ents };
+        assert!(rig.attach_script(
+            cam_a,
+            CameraScript::FollowBody {
+                entity_name: "center_marker".into(),
+                offset: Vec3::new(0.0, 2.0, 4.0),
+                smoothing: 12.0,
+            },
+            &ctx,
+        ));
+        let attach_before = rig.attach_count;
+        assert!(attach_before >= 1);
+
+        rig.script_playing = true;
+        let mut last_fov_rad = 0.0;
+        for _ in 0..45 {
+            let (p, yaw, pitch, fov_rad) = rig.step(&ctx, 1.0 / 60.0).unwrap();
+            assert!(p.is_finite() && yaw.is_finite() && pitch.is_finite() && fov_rad.is_finite());
+            last_fov_rad = fov_rad;
+        }
+        let follow_pos = rig.active_node().unwrap().position;
+        assert!((follow_pos - Vec3::new(3.0, 2.5, 2.0)).length() < 0.25);
+        assert!((last_fov_rad.to_degrees() - 55.0).abs() < 1e-3);
+
+        // Queue FOV transition, camera switch, and LogEvent via ScriptCommandBuffer.
+        let mut buf = ScriptCommandBuffer::new();
+        buf.push(ScriptCommand::SetCameraTransform {
+            camera_id: cam_a,
+            position: follow_pos,
+            yaw_rad: 0.1,
+            pitch_rad: -0.1,
+            fov_y_deg: 82.0,
+        });
+        buf.push(ScriptCommand::SetActiveCamera(Some(cam_b)));
+        buf.push(ScriptCommand::LogEvent("attach:switch".into()));
+        rig.apply_command_buffer(&mut buf);
+
+        assert_eq!(rig.nodes.iter().find(|n| n.id == cam_a).unwrap().fov_y_deg, 82.0);
+        assert_eq!(rig.active_camera_id, Some(cam_b));
+        assert_eq!(rig.nodes.iter().filter(|n| n.active).count(), 1);
+        assert_eq!(rig.attach_count, attach_before + 1);
+    }
 }
