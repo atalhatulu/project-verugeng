@@ -724,6 +724,15 @@ impl TerrainSystem {
             vk::BufferUsageFlags::TRANSFER_DST,
             VramCategory::Misc,
         )?;
+        let mut pre_readback = GpuBuffer::new_host_visible(
+            device,
+            allocator,
+            budget,
+            "terrain_height_pre_erosion_staging",
+            byte_count,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            VramCategory::Misc,
+        )?;
         // Temporary 16 MiB fixed-point height + delta buffers for deterministic atomic hydraulic
         // droplet erosion (destroyed after bake).
         let mut droplet_buf = GpuBuffer::new_host_visible(
@@ -988,16 +997,50 @@ impl TerrainSystem {
             device.cmd_dispatch(cmd, groups, groups, 1);
         }
 
-        // Hybrid GPU Hydraulic Droplet Erosion (Beyer 2015): 16 batches x 25,000 = 400,000 droplets.
+        // Capture pre-erosion heightmap snapshot for stats logging.
         cmd_image_barrier(
             device,
             cmd,
             self.heightmap_a.image,
             vk::ImageAspectFlags::COLOR,
             vk::ImageLayout::GENERAL,
-            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_READ,
+        );
+        let pre_region = [vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: HEIGHTMAP_RES,
+                height: HEIGHTMAP_RES,
+                depth: 1,
+            })];
+        unsafe {
+            device.cmd_copy_image_to_buffer(
+                cmd,
+                self.heightmap_a.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                pre_readback.buffer,
+                &pre_region,
+            );
+        }
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.heightmap_a.image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::ImageLayout::GENERAL,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_READ,
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_STORAGE_READ,
         );
@@ -1051,8 +1094,8 @@ impl TerrainSystem {
                 &[],
             );
         }
-        const DROPLET_BATCHES: u32 = 16;
-        const DROPLETS_PER_BATCH: u32 = 25_000;
+        const DROPLET_BATCHES: u32 = 100;
+        const DROPLETS_PER_BATCH: u32 = 4_000;
         let base_seed = (world_seed as u32) ^ ((world_seed >> 32) as u32).wrapping_mul(0x9E37_79B9);
         let dir_apply_delta: u32 = 2;
         for batch in 0..DROPLET_BATCHES {
@@ -1294,8 +1337,16 @@ impl TerrainSystem {
             device.free_command_buffers(command_pool, &[cmd]);
         }
 
+        let pre_samples: Vec<f32> =
+            pre_readback.read_slice_f32((HEIGHTMAP_RES * HEIGHTMAP_RES) as usize)?;
         let samples: Vec<f32> =
             readback.read_slice_f32((HEIGHTMAP_RES * HEIGHTMAP_RES) as usize)?;
+        let (pre_max_h, pre_max_diff) =
+            compute_heightmap_stats(&pre_samples, HEIGHTMAP_RES as usize);
+        let (post_max_h, post_max_diff) = compute_heightmap_stats(&samples, HEIGHTMAP_RES as usize);
+        log::info!(
+            "Terrain heightmap stats — pre-erosion: max_h={pre_max_h:.2} m, max_neighbor_diff={pre_max_diff:.2} m | post-erosion: max_h={post_max_h:.2} m, max_neighbor_diff={post_max_diff:.2} m"
+        );
         unsafe {
             device.destroy_pipeline(drop_pipe, None);
             device.destroy_pipeline_layout(drop_pipe_layout, None);
@@ -1308,6 +1359,7 @@ impl TerrainSystem {
         droplet_delta_buf.destroy(device, allocator, budget);
         droplet_buf.destroy(device, allocator, budget);
         noise_staging.destroy(device, allocator, budget);
+        pre_readback.destroy(device, allocator, budget);
         readback.destroy(device, allocator, budget);
 
         Ok(TerrainHeightField::from_samples(
@@ -2085,4 +2137,31 @@ fn alloc_set(
     }
     .map(|v| v[0])
     .map_err(|e| EngineError::Vulkan(format!("alloc terrain desc set failed: {e}")))
+}
+
+fn compute_heightmap_stats(samples: &[f32], res: usize) -> (f32, f32) {
+    let mut max_h = f32::NEG_INFINITY;
+    let mut max_diff = 0.0_f32;
+    for y in 0..res {
+        let row = y * res;
+        for x in 0..res {
+            let h = samples[row + x];
+            if h > max_h {
+                max_h = h;
+            }
+            if x + 1 < res {
+                let d = (samples[row + x + 1] - h).abs();
+                if d > max_diff {
+                    max_diff = d;
+                }
+            }
+            if y + 1 < res {
+                let d = (samples[row + res + x] - h).abs();
+                if d > max_diff {
+                    max_diff = d;
+                }
+            }
+        }
+    }
+    (max_h, max_diff)
 }

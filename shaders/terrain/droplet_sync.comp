@@ -29,7 +29,9 @@ void main() {
         float hf = float(u_h_fixed.h[idx]) / 4096.0;
         imageStore(u_height, coord, vec4(hf, 0.0, 0.0, 0.0));
     } else {
-        u_h_fixed.h[idx] += u_h_delta.d[idx];
+        const int MAX_BATCH_DELTA = 1434; // +/- 0.35 m per batch (SCALE = 4096.0)
+        int clamped = clamp(u_h_delta.d[idx], -MAX_BATCH_DELTA, MAX_BATCH_DELTA);
+        u_h_fixed.h[idx] += clamped;
         u_h_delta.d[idx] = 0;
     }
 }
