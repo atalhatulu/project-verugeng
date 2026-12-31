@@ -162,7 +162,12 @@ impl InputState {
         self.cursor_pos = (x as f32, y as f32);
     }
 
-    pub fn apply_to_scene(&mut self, scene: &mut SceneState, dt_sec: f32) {
+    pub fn apply_to_scene(
+        &mut self,
+        scene: &mut SceneState,
+        dt_sec: f32,
+        enable_mesh_collision: bool,
+    ) {
         let (dx, dy) = self.mouse_delta;
         self.mouse_delta = (0.0, 0.0);
         let wheel = self.wheel_delta;
@@ -221,6 +226,11 @@ impl InputState {
                 0.0
             };
 
+            let old_feet = glam::Vec3::new(
+                scene.camera.position.x,
+                scene.camera.position.y - scene.camera.current_eye_height,
+                scene.camera.position.z,
+            );
             scene.camera.step_movement(
                 MovementInput {
                     forward,
@@ -234,6 +244,32 @@ impl InputState {
                 ground_y,
                 dt_sec,
             );
+            if enable_mesh_collision
+                && scene.camera.mode == crate::scene::camera::MovementMode::Walking
+            {
+                let colliders = crate::scene::collision::collect_box_colliders(&scene.runtime);
+                if !colliders.is_empty() {
+                    let desired_feet = glam::Vec3::new(
+                        scene.camera.position.x,
+                        scene.camera.position.y - scene.camera.current_eye_height,
+                        scene.camera.position.z,
+                    );
+                    let (resolved, landed) = crate::scene::collision::resolve_character_motion(
+                        old_feet,
+                        desired_feet,
+                        crate::scene::collision::PLAYER_RADIUS_M,
+                        crate::scene::collision::STEP_HEIGHT_M,
+                        &colliders,
+                    );
+                    scene.camera.position.x = resolved.x;
+                    scene.camera.position.z = resolved.z;
+                    scene.camera.position.y = resolved.y + scene.camera.current_eye_height;
+                    if landed {
+                        scene.camera.is_grounded = true;
+                        scene.camera.vertical_velocity = 0.0;
+                    }
+                }
+            }
         }
 
         let mut d_az = 0.0;

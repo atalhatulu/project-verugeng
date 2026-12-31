@@ -194,13 +194,114 @@ fn draw_empty_scene_canvas(ctx: &egui::Context, scene: &SceneState) {
         });
 }
 
+fn draw_translation_gizmo(
+    ctx: &egui::Context,
+    runtime: &mut RuntimeOverlayState,
+    scene: &mut SceneState,
+    selected: Option<crate::scene::runtime::EntityHandle>,
+) {
+    let Some(handle) = selected.filter(|&h| scene.runtime.is_alive(h)) else {
+        runtime.gizmo_dragging_axis = None;
+        return;
+    };
+    let Some(origin) = scene.runtime.world_position(handle) else {
+        runtime.gizmo_dragging_axis = None;
+        return;
+    };
+    let screen = ctx.content_rect();
+    let vp_rect = egui::Rect::from_min_max(
+        egui::pos2(screen.left() + 240.0, screen.top() + 36.0),
+        egui::pos2(screen.right() - 290.0, screen.bottom() - 44.0),
+    );
+    if vp_rect.width() < 20.0 || vp_rect.height() < 20.0 {
+        return;
+    }
+    let center = vp_rect.center();
+    let cam_pos = scene.camera.position;
+    let fwd = scene.camera.forward();
+    let right = scene.camera.right();
+    let up = right.cross(fwd).normalize_or_zero();
+    let focal = (vp_rect.height() * 0.5) / (scene.camera.fov_y_rad * 0.5).tan().max(0.01);
+    let Some(p0) = project_world(origin, cam_pos, fwd, right, up, focal, center) else {
+        return;
+    };
+    let cam_dist = (origin - cam_pos).length().max(1.0);
+    let axis_len = (cam_dist * 0.16).clamp(0.6, 12.0);
+    let axes = [
+        (0usize, glam::Vec3::X, AXIS_X),
+        (1usize, glam::Vec3::Y, AXIS_Y),
+        (2usize, glam::Vec3::Z, AXIS_Z),
+    ];
+
+    egui::Area::new(egui::Id::new("viewport_translation_gizmo"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(vp_rect.min)
+        .fade_in(false)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let p = ui.painter().with_clip_rect(vp_rect);
+            let mut active_any = false;
+            for (axis_idx, dir, col) in axes {
+                let tip_world = origin + dir * axis_len;
+                let Some(p1) = project_world(tip_world, cam_pos, fwd, right, up, focal, center)
+                else {
+                    continue;
+                };
+                let is_dragging = runtime.gizmo_dragging_axis == Some(axis_idx);
+                let stroke_col = if is_dragging { ACCENT } else { col };
+                let screen_vec = p1 - p0;
+                let screen_len = screen_vec.length().max(1.0);
+                let sdir = screen_vec / screen_len;
+                let perp = egui::vec2(-sdir.y, sdir.x);
+                let head_base = p1 - sdir * 10.0;
+                p.line_segment([p0, p1], egui::Stroke::new(2.8, stroke_col));
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        p1 + sdir * 3.0,
+                        head_base + perp * 5.0,
+                        head_base - perp * 5.0,
+                    ],
+                    stroke_col,
+                    egui::Stroke::NONE,
+                ));
+
+                let handle_rect = egui::Rect::from_center_size(p1, egui::vec2(22.0, 22.0));
+                let resp = ui.interact(
+                    handle_rect,
+                    egui::Id::new(("gizmo_axis_handle", axis_idx)),
+                    egui::Sense::drag(),
+                );
+                if resp.drag_started() {
+                    runtime.gizmo_dragging_axis = Some(axis_idx);
+                }
+                if resp.dragged() && runtime.gizmo_dragging_axis == Some(axis_idx) {
+                    active_any = true;
+                    let drag_px = resp.drag_delta().dot(sdir);
+                    let world_dist = drag_px * (axis_len / screen_len);
+                    scene
+                        .runtime
+                        .translate_world_delta(handle, dir * world_dist);
+                }
+                if resp.drag_stopped() && runtime.gizmo_dragging_axis == Some(axis_idx) {
+                    runtime.gizmo_dragging_axis = None;
+                }
+            }
+            if !active_any && !ctx.input(|i| i.pointer.primary_down()) {
+                runtime.gizmo_dragging_axis = None;
+            }
+            p.circle_filled(p0, 3.5, TEXT_PRIMARY);
+        });
+}
+
 pub fn draw_runtime_viewport_overlay(
     ctx: &egui::Context,
     runtime: &mut RuntimeOverlayState,
     scene: &mut SceneState,
+    selected: Option<crate::scene::runtime::EntityHandle>,
     actions: &mut EditorActions,
 ) {
     draw_empty_scene_canvas(ctx, scene);
+    draw_translation_gizmo(ctx, runtime, scene, selected);
     let left_offset = 240.0 + SPACE_SM;
     let right_offset = 290.0 + SPACE_SM;
     let top_offset = 36.0 + SPACE_SM;

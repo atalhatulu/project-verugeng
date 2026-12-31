@@ -3,6 +3,7 @@
 pub mod asset;
 pub mod atmosphere;
 pub mod camera;
+pub mod collision;
 pub mod runtime;
 pub mod terrain;
 pub mod world;

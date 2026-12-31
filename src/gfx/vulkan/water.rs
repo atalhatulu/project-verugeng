@@ -201,7 +201,7 @@ impl WaterSystem {
         let cs = vk::ShaderStageFlags::COMPUTE;
         let bindings = [
             b_desc(0, vk::DescriptorType::UNIFORM_BUFFER, vf),
-            b_desc(1, vk::DescriptorType::UNIFORM_BUFFER, f),
+            b_desc(1, vk::DescriptorType::UNIFORM_BUFFER, vf),
             b_desc(2, vk::DescriptorType::UNIFORM_BUFFER, vf),
             b_desc(3, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
             b_desc(4, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),

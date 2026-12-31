@@ -326,6 +326,7 @@ pub struct RuntimeOverlayState {
     pub play_state: PlayState,
     pub mouse_locked: bool,
     pub perspective_menu_open: bool,
+    pub gizmo_dragging_axis: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -404,7 +405,13 @@ pub fn draw_editor_ui(
     bottom_panel::draw_bottom_panel(ui, editor, scene, metrics);
     left_panel::draw_left_panel(ui, editor, scene);
     inspector::draw_inspector_panel(ui, editor, scene, metrics);
-    viewport::draw_runtime_viewport_overlay(&ctx, &mut editor.runtime, scene, &mut actions);
+    viewport::draw_runtime_viewport_overlay(
+        &ctx,
+        &mut editor.runtime,
+        scene,
+        editor.chrome.selected_entity,
+        &mut actions,
+    );
     actions
 }
 

@@ -399,6 +399,12 @@ impl ApplicationHandler for VerugengApp {
                             .runtime
                             .set_mesh(cube, Some(crate::scene::asset::PrimitiveKind::Cube));
                         self.editor.chrome.selected_entity = Some(cube);
+                        let target = glam::Vec3::new(cx, cy + 0.5, cz);
+                        let pos = target + glam::Vec3::new(11.0, 6.5, 11.0);
+                        let to_target = (target - pos).normalize();
+                        self.scene.camera.position = pos;
+                        self.scene.camera.yaw_rad = to_target.x.atan2(-to_target.z);
+                        self.scene.camera.pitch_rad = to_target.y.clamp(-1.0, 1.0).asin();
                     }
                 }
                 if let Some((pos, yaw_deg, pitch_deg)) = self.camera_override {
@@ -439,7 +445,9 @@ impl ApplicationHandler for VerugengApp {
         _device_id: DeviceId,
         event: DeviceEvent,
     ) {
-        if let DeviceEvent::MouseMotion { delta } = event {
+        if let DeviceEvent::MouseMotion { delta } = event
+            && self.editor.runtime.gizmo_dragging_axis.is_none()
+        {
             self.input.on_mouse_motion(delta.0, delta.1);
         }
     }
@@ -667,7 +675,10 @@ impl ApplicationHandler for VerugengApp {
                     };
                 }
 
-                self.input.apply_to_scene(&mut self.scene, dt as f32);
+                let enable_mesh_collision = !self.editor.editor_mode
+                    && self.editor.runtime.play_state == crate::app::editor::PlayState::Playing;
+                self.input
+                    .apply_to_scene(&mut self.scene, dt as f32, enable_mesh_collision);
                 if !self.editor.is_paused() {
                     let step = self.clock.advance(dt);
                     for _ in 0..step.steps {

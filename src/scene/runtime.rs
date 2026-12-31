@@ -586,6 +586,31 @@ impl RuntimeScene {
         }
     }
 
+    /// Moves a node by `world_delta` in world space, converting into its parent's local frame
+    /// so rotated or scaled parents produce the exact requested world displacement.
+    pub fn translate_world_delta(&mut self, h: EntityHandle, world_delta: Vec3) {
+        if !self.is_alive(h) {
+            return;
+        }
+        let idx = h.index as usize;
+        let old_world = self.world_transforms[idx].w_axis.truncate();
+        let new_world = old_world + world_delta;
+        let new_local = if let Some(p) = self.parents[idx]
+            && self.is_alive(p)
+        {
+            let p_world = self.world_transforms[p.index as usize];
+            if p_world.determinant().abs() > 1e-8 {
+                p_world.inverse().transform_point3(new_world)
+            } else {
+                new_world
+            }
+        } else {
+            new_world
+        };
+        self.local_transforms[idx].position = new_local.to_array();
+        let _ = self.compute_world_transforms();
+    }
+
     pub fn set_name(&mut self, h: EntityHandle, name: String) {
         if self.is_alive(h) {
             self.names[h.index as usize] = name;
@@ -1457,5 +1482,31 @@ mod tests {
         let (_, pos, yaw) = loaded.find_player_start().expect("player start loaded");
         assert!((pos - Vec3::new(4.0, 2.5, -3.0)).length() < 1e-4);
         assert!((yaw - 90.0_f32.to_radians()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn translate_world_delta_under_rotated_and_scaled_parent() {
+        let mut scene = RuntimeScene::default();
+        let parent = scene.create_entity(
+            "Parent",
+            None,
+            TransformData {
+                position: [5.0, 0.0, 0.0],
+                rotation_deg: [0.0, 90.0, 0.0],
+                scale: [2.0, 2.0, 2.0],
+            },
+        );
+        let child = scene.create_entity(
+            "Child",
+            Some(parent),
+            TransformData {
+                position: [1.0, 0.0, 0.0],
+                ..Default::default()
+            },
+        );
+        let before = scene.world_position(child).unwrap();
+        scene.translate_world_delta(child, Vec3::new(0.0, 0.0, 2.0));
+        let after = scene.world_position(child).unwrap();
+        assert!((after - (before + Vec3::new(0.0, 0.0, 2.0))).length() < 1e-3);
     }
 }

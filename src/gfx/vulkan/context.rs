@@ -169,7 +169,8 @@ impl VulkanContext {
         let anisotropy_supported = supported_features.sampler_anisotropy == vk::TRUE;
         let features = vk::PhysicalDeviceFeatures::default()
             .fill_mode_non_solid(wireframe_supported)
-            .sampler_anisotropy(anisotropy_supported);
+            .sampler_anisotropy(anisotropy_supported)
+            .multi_draw_indirect(supported_features.multi_draw_indirect == vk::TRUE);
 
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_info)

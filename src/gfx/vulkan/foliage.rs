@@ -796,7 +796,7 @@ impl FoliageSystem {
             device,
             &[
                 b_desc(0, vk::DescriptorType::UNIFORM_BUFFER, vf),
-                b_desc(1, vk::DescriptorType::UNIFORM_BUFFER, f),
+                b_desc(1, vk::DescriptorType::UNIFORM_BUFFER, vf),
                 b_desc(5, vk::DescriptorType::STORAGE_BUFFER, v),
                 b_desc(7, vk::DescriptorType::UNIFORM_BUFFER, vf),
                 b_desc(8, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),

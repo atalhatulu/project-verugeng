@@ -763,20 +763,12 @@ fn create_shadow_mesh_pipeline(
         stride: std::mem::size_of::<MeshVertex>() as u32,
         input_rate: vk::VertexInputRate::VERTEX,
     }];
-    let attr_desc = [
-        vk::VertexInputAttributeDescription {
-            location: 0,
-            binding: 0,
-            format: vk::Format::R32G32B32_SFLOAT,
-            offset: 0,
-        },
-        vk::VertexInputAttributeDescription {
-            location: 1,
-            binding: 0,
-            format: vk::Format::R32G32B32_SFLOAT,
-            offset: 12,
-        },
-    ];
+    let attr_desc = [vk::VertexInputAttributeDescription {
+        location: 0,
+        binding: 0,
+        format: vk::Format::R32G32B32_SFLOAT,
+        offset: 0,
+    }];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&binding_desc)
         .vertex_attribute_descriptions(&attr_desc);

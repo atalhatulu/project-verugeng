@@ -1343,6 +1343,8 @@ impl VulkanRenderer {
                 self.pending_egui_free[frame_idx]
                     .extend(egui_frame.textures_delta.free.iter().copied());
             }
+            let mut td = egui_frame.textures_delta;
+            td.clear();
         }
         write_ts(23);
         self.query_written[frame_idx] = true;
