@@ -139,6 +139,7 @@ pub enum SceneFeature {
     Terrain,
     Foliage,
     Camera,
+    PlayerStart,
 }
 
 impl SceneFeature {
@@ -151,6 +152,7 @@ impl SceneFeature {
             Self::Terrain => ComponentData::Terrain,
             Self::Foliage => ComponentData::Foliage,
             Self::Camera => ComponentData::Camera,
+            Self::PlayerStart => ComponentData::PlayerStart,
         }
     }
 
@@ -163,6 +165,7 @@ impl SceneFeature {
             ComponentData::Terrain => Some(Self::Terrain),
             ComponentData::Foliage => Some(Self::Foliage),
             ComponentData::Camera => Some(Self::Camera),
+            ComponentData::PlayerStart => Some(Self::PlayerStart),
             _ => None,
         }
     }
@@ -539,6 +542,35 @@ impl RuntimeScene {
     pub fn has_any_procedural_feature(&self) -> bool {
         (0..self.ids.len())
             .any(|i| self.alive[i] && self.features[i].is_some_and(SceneFeature::is_procedural))
+    }
+
+    pub fn find_player_start(&self) -> Option<(EntityHandle, Vec3, f32)> {
+        for i in 0..self.ids.len() {
+            if self.alive[i] && self.features[i] == Some(SceneFeature::PlayerStart) {
+                let h = EntityHandle {
+                    index: i as u32,
+                    generation: self.generations[i],
+                };
+                let pos = self.world_transforms[i].w_axis.truncate();
+                let yaw = self.local_transforms[i].rotation_deg[1].to_radians();
+                return Some((h, pos, yaw));
+            }
+        }
+        None
+    }
+
+    /// Ensures only one `PlayerStart` exists in the scene. Returns `(handle, created)`.
+    pub fn ensure_single_player_start(
+        &mut self,
+        name: impl Into<String>,
+        local_transform: TransformData,
+    ) -> (EntityHandle, bool) {
+        if let Some((existing, _, _)) = self.find_player_start() {
+            return (existing, false);
+        }
+        let h = self.create_entity(name, None, local_transform);
+        self.set_feature(h, Some(SceneFeature::PlayerStart));
+        (h, true)
     }
 
     pub fn set_point_light(&mut self, h: EntityHandle, light: Option<PointLightState>) {
@@ -1389,5 +1421,41 @@ mod tests {
         assert_eq!(scene.world_position(child), None);
         assert!(scene.is_alive(dup_parent));
         assert!(scene.is_alive(dup_children[0]));
+    }
+
+    #[test]
+    fn empty_scene_stays_empty_after_save_and_load() {
+        let scene = RuntimeScene::default();
+        let asset = scene.to_scene_asset("empty".into(), None, None);
+        let ron_text = asset.to_ron_string().expect("serialize empty");
+        let reparsed = SceneAsset::from_ron_str(&ron_text).expect("parse empty");
+        let loaded = RuntimeScene::from_asset(&reparsed).expect("load empty");
+        assert!(loaded.children_of(None).is_empty());
+        assert!(!loaded.has_any_procedural_feature());
+    }
+
+    #[test]
+    fn player_start_position_and_rotation_preserved_on_save_and_load() {
+        let mut scene = RuntimeScene::default();
+        let (ps, created) = scene.ensure_single_player_start(
+            "PlayerStart",
+            TransformData {
+                position: [4.0, 2.5, -3.0],
+                rotation_deg: [0.0, 90.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+        );
+        assert!(created);
+        let (ps2, created2) = scene.ensure_single_player_start("Second", TransformData::default());
+        assert!(!created2);
+        assert_eq!(ps, ps2);
+
+        let asset = scene.to_scene_asset("ps_test".into(), None, None);
+        let ron_text = asset.to_ron_string().expect("serialize");
+        let reparsed = SceneAsset::from_ron_str(&ron_text).expect("parse");
+        let loaded = RuntimeScene::from_asset(&reparsed).expect("load");
+        let (_, pos, yaw) = loaded.find_player_start().expect("player start loaded");
+        assert!((pos - Vec3::new(4.0, 2.5, -3.0)).length() < 1e-4);
+        assert!((yaw - 90.0_f32.to_radians()).abs() < 1e-4);
     }
 }

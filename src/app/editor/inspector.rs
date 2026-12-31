@@ -629,6 +629,19 @@ fn draw_entity_inspector(
                             });
                         });
                     }
+                    SceneFeature::PlayerStart => {
+                        card_frame().show(ui, |ui| {
+                            section_block(ui, "ent_player_start", "PlayerStart", |ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Play spawns the player at this position and Y rotation.",
+                                    )
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                                );
+                            });
+                        });
+                    }
                 }
             }
         });

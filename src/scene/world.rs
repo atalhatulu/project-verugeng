@@ -733,6 +733,31 @@ impl SceneState {
         }
     }
 
+    pub fn enter_play_mode(&mut self) -> (SceneState, Option<String>) {
+        let snapshot = self.clone();
+        let warning = if let Some((_h, pos, yaw)) = self.runtime.find_player_start() {
+            self.camera.position = pos;
+            self.camera.yaw_rad = yaw;
+            self.camera.pitch_rad = 0.0;
+            self.camera.mode = crate::scene::camera::MovementMode::Walking;
+            if self
+                .runtime
+                .has_feature(crate::scene::runtime::SceneFeature::Terrain)
+            {
+                let gy = self.terrain_heights.sample_height_m(pos.x, pos.z);
+                self.camera.snap_to_ground(gy);
+            }
+            None
+        } else {
+            Some("Warning: No PlayerStart in scene; starting from editor camera.".to_string())
+        };
+        (snapshot, warning)
+    }
+
+    pub fn exit_play_mode(&mut self, snapshot: SceneState) {
+        *self = snapshot;
+    }
+
     pub fn step_fixed(&mut self, dt_sec: f64) {
         let dt = dt_sec.max(0.0);
         self.elapsed_sec += dt;
@@ -902,6 +927,33 @@ mod tests {
         s.camera.yaw_rad = -0.8;
         s.update_interaction(false, 0.5);
         assert!((s.runtime.world_position(h).unwrap() - carried_pos).length() < 1e-5);
+    }
+
+    #[test]
+    fn play_and_stop_do_not_mutate_edited_scene() {
+        let mut s = SceneState::new(42);
+        let orig_pos = glam::Vec3::new(12.0, 34.0, 56.0);
+        s.camera.position = orig_pos;
+        let (ps, _) = s.runtime.ensure_single_player_start(
+            "PlayerStart",
+            crate::scene::asset::TransformData {
+                position: [1.0, 2.0, 3.0],
+                rotation_deg: [0.0, 45.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+        );
+        let (snapshot, warn) = s.enter_play_mode();
+        assert!(warn.is_none());
+        assert!((s.camera.position - glam::Vec3::new(1.0, 2.0, 3.0)).length() < 1e-3);
+
+        // Mutate during Play mode.
+        s.camera.position = glam::Vec3::new(99.0, 99.0, 99.0);
+        s.runtime.delete_entity(ps);
+        assert!(s.runtime.find_player_start().is_none());
+
+        s.exit_play_mode(snapshot);
+        assert!((s.camera.position - orig_pos).length() < 1e-4);
+        assert!(s.runtime.find_player_start().is_some());
     }
 
     #[test]

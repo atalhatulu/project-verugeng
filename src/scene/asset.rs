@@ -113,6 +113,7 @@ pub enum ComponentData {
     Terrain,
     Foliage,
     Camera,
+    PlayerStart,
     Button {
         pressed: bool,
     },

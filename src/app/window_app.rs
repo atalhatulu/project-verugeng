@@ -181,6 +181,7 @@ pub fn run_windowed(
         window: None,
         renderer: None,
         scene,
+        play_snapshot: None,
         editor,
         egui_ctx,
         egui_winit: None,
@@ -238,6 +239,7 @@ struct VerugengApp {
     window: Option<Window>,
     renderer: Option<VulkanRenderer>,
     scene: SceneState,
+    play_snapshot: Option<SceneState>,
     editor: EditorState,
     egui_ctx: egui::Context,
     egui_winit: Option<egui_winit::State>,
@@ -819,10 +821,19 @@ impl ApplicationHandler for VerugengApp {
                             return;
                         }
                         if editor_actions.enter_play {
+                            let (snapshot, warning) = self.scene.enter_play_mode();
+                            self.play_snapshot = Some(snapshot);
+                            if let Some(msg) = warning {
+                                log::warn!("{msg}");
+                                self.editor.push_log(msg);
+                            }
                             self.editor.editor_mode = false;
                             defer_lock_cursor = true;
                         }
                         if editor_actions.stop_play {
+                            if let Some(snapshot) = self.play_snapshot.take() {
+                                self.scene.exit_play_mode(snapshot);
+                            }
                             self.editor.editor_mode = true;
                             self.editor.runtime.play_state = crate::app::editor::PlayState::Editing;
                             defer_unlock_cursor = true;

@@ -207,6 +207,19 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
                                     editor.push_log("Added Point Light node.");
                                     editor.chrome.add_node_menu_open = false;
                                 }
+                                if action_button(ui, "PlayerStart", false, w).clicked() {
+                                    let (h, created) =
+                                        scene.runtime.ensure_single_player_start("PlayerStart", tr);
+                                    editor.chrome.selected_entity = Some(h);
+                                    if created {
+                                        editor.push_log("Added PlayerStart node.");
+                                    } else {
+                                        editor.push_log(
+                                            "Warning: Only one PlayerStart is allowed per scene.",
+                                        );
+                                    }
+                                    editor.chrome.add_node_menu_open = false;
+                                }
                                 ui.separator();
                                 for (label, feat) in [
                                     ("Camera", SceneFeature::Camera),
@@ -324,6 +337,7 @@ fn draw_runtime_node_tree(
             SceneFeature::Terrain => HierarchyNode::Terrain,
             SceneFeature::Foliage => HierarchyNode::Forest,
             SceneFeature::Camera => HierarchyNode::Camera,
+            SceneFeature::PlayerStart => HierarchyNode::Camera,
         }
     } else {
         HierarchyNode::Environment

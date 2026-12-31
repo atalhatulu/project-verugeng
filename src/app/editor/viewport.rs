@@ -403,6 +403,35 @@ fn draw_empty_scene_canvas(ctx: &egui::Context, scene: &SceneState) {
                     }
                 }
             }
+            if let Some((_ps_h, ps_pos, ps_yaw)) = scene.runtime.find_player_start() {
+                let (sy, cy) = ps_yaw.sin_cos();
+                let dir = glam::Vec3::new(sy, 0.0, -cy);
+                let top = ps_pos + glam::Vec3::new(0.0, 1.4, 0.0);
+                let tip = ps_pos + glam::Vec3::new(0.0, 0.85, 0.0) + dir * 1.1;
+                let ps_col = egui::Color32::from_rgb(0x5F, 0xD1, 0x6A);
+                if let (Some(a), Some(b)) = (
+                    project_world(ps_pos, cam_pos, fwd, right, up, focal, center),
+                    project_world(top, cam_pos, fwd, right, up, focal, center),
+                ) {
+                    p.line_segment([a, b], egui::Stroke::new(2.2, ps_col));
+                    p.circle_filled(a, 4.0, ps_col);
+                }
+                if let (Some(a), Some(b)) = (
+                    project_world(
+                        ps_pos + glam::Vec3::new(0.0, 0.85, 0.0),
+                        cam_pos,
+                        fwd,
+                        right,
+                        up,
+                        focal,
+                        center,
+                    ),
+                    project_world(tip, cam_pos, fwd, right, up, focal, center),
+                ) {
+                    p.line_segment([a, b], egui::Stroke::new(2.4, ps_col));
+                    p.circle_filled(b, 3.5, ps_col);
+                }
+            }
         });
 }
 
