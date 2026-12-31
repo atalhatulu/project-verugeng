@@ -155,6 +155,7 @@ impl EngineChromeState {
             mode,
         });
         self.active_tab = self.tabs.len() - 1;
+        self.selected_entity = None;
         apply_tab_mode(self, scene, mode);
     }
 
@@ -162,6 +163,7 @@ impl EngineChromeState {
         if let Some(tab) = self.tabs.get(index) {
             let mode = tab.mode;
             self.active_tab = index;
+            self.selected_entity = None;
             apply_tab_mode(self, scene, mode);
         }
     }
@@ -174,6 +176,7 @@ impl EngineChromeState {
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
+        self.selected_entity = None;
         let mode = self.tabs[self.active_tab].mode;
         apply_tab_mode(self, scene, mode);
     }
