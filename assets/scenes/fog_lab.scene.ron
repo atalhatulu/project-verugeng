@@ -1,0 +1,18 @@
+(
+    version: 1,
+    name: "fog_lab",
+    environment: Some((
+        mode: Empty(background: Dark),
+        time_hours: 12.0,
+        exposure_ev: 0.0,
+        fog_density: 0.0,
+        wind_speed: 1.0,
+    )),
+    terrain: None,
+    camera: Some((
+        position: (4.5, 3.6, 8.8),
+        rotation_deg: (-14.0, -30.0, 0.0),
+        scale: (1.0, 1.0, 1.0),
+    )),
+    entities: [],
+)

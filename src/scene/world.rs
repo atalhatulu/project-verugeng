@@ -504,6 +504,7 @@ pub struct SceneState {
     pub fft_water_grid: crate::scene::buoyancy::FftDisplacementGrid,
     pub cloth_sim: Option<crate::scene::cloth::ClothSim>,
     pub cloth_projectile_handles: Vec<crate::scene::runtime::EntityHandle>,
+    pub fog_sim: Option<crate::scene::fog::FogSim>,
     pub camera_rig: crate::scene::camera_script::CameraRig,
     pub in_play_mode: bool,
     pub tree_lab_mode: bool,
@@ -574,6 +575,7 @@ impl SceneState {
             ),
             cloth_sim: None,
             cloth_projectile_handles: Vec::new(),
+            fog_sim: None,
             camera_rig: {
                 let mut rig = crate::scene::camera_script::CameraRig::default();
                 rig.ensure_default_camera(
@@ -1262,6 +1264,14 @@ impl SceneState {
                     },
                 );
             }
+        }
+        if let Some(fog) = self.fog_sim.as_mut() {
+            let ext_wind = self
+                .cloth_sim
+                .as_ref()
+                .map(|c| c.wind_base)
+                .unwrap_or(fog.wind_vel * self.tuning.cloud_speed_scale.max(0.2));
+            fog.step(self.elapsed_sec as f32, dt_f, ext_wind);
         }
         if self.camera_rig.script_playing && self.camera_rig.active_camera_id.is_some() {
             let mut entities: Vec<(String, glam::Vec3)> = self

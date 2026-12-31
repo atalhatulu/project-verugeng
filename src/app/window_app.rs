@@ -143,7 +143,8 @@ pub fn run_windowed(
                 scene.water_sim_enabled = water_sim_cli.unwrap_or(true);
             }
             crate::scene::presets::ScenePreset::ClothLab
-            | crate::scene::presets::ScenePreset::EmptyScene => {
+            | crate::scene::presets::ScenePreset::EmptyScene
+            | crate::scene::presets::ScenePreset::FogLab => {
                 scene.water_lab_mode = false;
                 scene.water_sim_enabled = water_sim_cli.unwrap_or(false);
             }
@@ -381,6 +382,16 @@ impl VerugengApp {
                     node.position.x,
                     node.position.y,
                     node.position.z
+                );
+            }
+            if let Some(fog) = self.scene.fog_sim.as_ref() {
+                let (mean, max_d, nans) = fog.stats();
+                log::info!(
+                    "fog_lab telemetry: mean={:.3} max={:.3} fog_ms={:.2}ms nan={}",
+                    mean,
+                    max_d,
+                    fog.last_step_ms,
+                    nans
                 );
             }
             if let Some(cloth) = self.scene.cloth_sim.as_ref() {

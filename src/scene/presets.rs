@@ -14,6 +14,7 @@ pub enum ScenePreset {
     Sea5x5,
     ClothLab,
     WaterfallLab,
+    FogLab,
 }
 
 impl ScenePreset {
@@ -24,6 +25,7 @@ impl ScenePreset {
             "sea_5x5" => Some(Self::Sea5x5),
             "cloth_lab" => Some(Self::ClothLab),
             "waterfall_lab" => Some(Self::WaterfallLab),
+            "fog_lab" => Some(Self::FogLab),
             _ => None,
         }
     }
@@ -35,6 +37,7 @@ impl ScenePreset {
             Self::Sea5x5 => "sea_5x5",
             Self::ClothLab => "cloth_lab",
             Self::WaterfallLab => "waterfall_lab",
+            Self::FogLab => "fog_lab",
         }
     }
 
@@ -71,6 +74,7 @@ fn clear_lab_state(scene: &mut SceneState) {
     scene.splash_pool = crate::scene::buoyancy::SplashPool::new();
     scene.waterfall_emitter = None;
     scene.cloth_sim = None;
+    scene.fog_sim = None;
 }
 
 /// Resets scene into a dark empty studio with zero island terrain, foliage, clouds, or water.
@@ -449,6 +453,67 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
                 plunge_xz[0],
                 plunge_xz[1]
             );
+        }
+        ScenePreset::FogLab => {
+            reset_empty_studio(scene);
+            let floor = scene.runtime.create_entity(
+                "studio_floor",
+                None,
+                TransformData {
+                    position: [0.0, 0.0, 0.0],
+                    rotation_deg: [0.0; 3],
+                    scale: [16.0, 1.0, 16.0],
+                },
+            );
+            scene.runtime.set_mesh(floor, Some(PrimitiveKind::Plane));
+
+            let obs1_center = glam::Vec3::new(0.5, 1.4, 0.0);
+            let obs1_half = glam::Vec3::new(1.0, 1.4, 1.2);
+            let h1 = scene.runtime.create_entity(
+                "fog_obstacle",
+                None,
+                TransformData {
+                    position: obs1_center.to_array(),
+                    rotation_deg: [0.0; 3],
+                    scale: (obs1_half * 2.0).to_array(),
+                },
+            );
+            scene.runtime.set_mesh(h1, Some(PrimitiveKind::Cube));
+
+            let obs2_center = glam::Vec3::new(-2.5, 1.0, 2.2);
+            let obs2_half = glam::Vec3::new(0.5, 1.0, 0.5);
+            let h2 = scene.runtime.create_entity(
+                "fog_pillar",
+                None,
+                TransformData {
+                    position: obs2_center.to_array(),
+                    rotation_deg: [0.0; 3],
+                    scale: (obs2_half * 2.0).to_array(),
+                },
+            );
+            scene.runtime.set_mesh(h2, Some(PrimitiveKind::Cube));
+
+            let mut fog = crate::scene::fog::FogSim::new(
+                glam::Vec3::new(-8.0, 0.0, -8.0),
+                glam::Vec3::new(16.0, 8.0, 16.0),
+            );
+            fog.obstacles.push(crate::scene::fog::FogBoxObstacle {
+                min: obs1_center - obs1_half,
+                max: obs1_center + obs1_half,
+                edge_softness: 0.75,
+            });
+            fog.obstacles.push(crate::scene::fog::FogBoxObstacle {
+                min: obs2_center - obs2_half,
+                max: obs2_center + obs2_half,
+                edge_softness: 0.55,
+            });
+            scene.fog_sim = Some(fog);
+            frame_camera(
+                scene,
+                glam::Vec3::new(4.5, 3.6, 8.8),
+                glam::Vec3::new(-0.5, 1.5, 0.0),
+            );
+            log::info!("fog_lab (empty studio) initialized with 32x16x32 semi-Lagrangian fog");
         }
     }
     if !matches!(preset, ScenePreset::EmptyScene) {

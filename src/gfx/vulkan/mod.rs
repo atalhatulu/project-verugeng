@@ -3,6 +3,7 @@
 pub mod buffer;
 pub mod clouds;
 pub mod context;
+pub mod fog_lab;
 pub mod foliage;
 pub mod gltf_mesh;
 pub mod hot_reload;
@@ -47,6 +48,7 @@ use crate::gfx::vulkan::hot_reload::compile_glsl_to_spv;
 use crate::gfx::vulkan::hud::{GpuPassTimings, HudMetrics, HudSystem};
 use crate::gfx::vulkan::image::GpuImage;
 use crate::gfx::vulkan::materials::MaterialLibrary;
+use crate::gfx::vulkan::fog_lab::FogLabPass;
 use crate::gfx::vulkan::mesh::PrimitiveMeshSystem;
 use crate::gfx::vulkan::physics::PhysicsSystem;
 use crate::gfx::vulkan::post::PostProcessSystem;
@@ -88,6 +90,7 @@ pub struct VulkanRenderer {
     foliage: FoliageSystem,
     gltf_mesh: GltfMeshSystem,
     meshes: PrimitiveMeshSystem,
+    fog_lab: FogLabPass,
     physics: PhysicsSystem,
     post: PostProcessSystem,
     hud: HudSystem,
@@ -364,6 +367,14 @@ impl VulkanRenderer {
             shadows.sampler,
             context.wireframe_supported,
         )?;
+        let fog_lab = FogLabPass::new(
+            &context.device,
+            &mut context.allocator,
+            &mut budget,
+            swapchain.format,
+            &frame_ubos,
+            depth.view,
+        )?;
 
         let physics = PhysicsSystem::new(&context.device, &mut context.allocator, &mut budget)?;
         water.attach_swe_state(&context.device, physics.swe_state[0].view, physics.sampler);
@@ -477,6 +488,7 @@ impl VulkanRenderer {
             foliage,
             gltf_mesh,
             meshes,
+            fog_lab,
             physics,
             post,
             hud,
@@ -736,6 +748,8 @@ impl VulkanRenderer {
             self.post.linear_sampler,
         );
         self.foliage
+            .update_depth_view(&self.context.device, self.depth.view);
+        self.fog_lab
             .update_depth_view(&self.context.device, self.depth.view);
         self.sky.update_hdr_target(
             &self.context.device,
@@ -1021,6 +1035,22 @@ impl VulkanRenderer {
                 white_bg,
                 scene.wireframe_mode,
             );
+            if let Some(fog) = scene.fog_sim.as_ref() {
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    self.depth.image,
+                    vk::ImageAspectFlags::DEPTH,
+                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                );
+                self.fog_lab
+                    .update_and_record(device, cmd, frame_idx, sc_view, extent, fog);
+            }
             for idx in 2..=22 {
                 write_ts(idx);
             }
@@ -1636,6 +1666,11 @@ impl Drop for VulkanRenderer {
             &mut self.budget,
         );
         self.meshes.destroy(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+        );
+        self.fog_lab.destroy(
             &self.context.device,
             &mut self.context.allocator,
             &mut self.budget,
