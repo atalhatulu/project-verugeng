@@ -79,24 +79,37 @@ impl FogSim {
         lerp(lerp(c00, c10, ty), lerp(c01, c11, ty), tz)
     }
 
-    fn obstacle_mask(&self, p: Vec3) -> f32 {
+    fn obstacle_mask_and_deflect(&self, p: Vec3, vel: Vec3) -> (f32, Vec3) {
         let mut mask = 1.0_f32;
+        let mut deflected = vel;
         for obs in &self.obstacles {
             let center = (obs.min + obs.max) * 0.5;
             let half = (obs.max - obs.min) * 0.5;
-            let q = (p - center).abs() - half;
+            let rel = p - center;
+            let q = rel.abs() - half;
             let outside = q.max(Vec3::ZERO);
             let dist = outside.length();
             if dist <= 0.0 {
-                return 0.0;
+                return (0.0, Vec3::ZERO);
             }
             let soft = obs.edge_softness.max(0.05);
             if dist < soft {
                 let t = (dist / soft).clamp(0.0, 1.0);
-                mask = mask.min(t * t * (3.0 - 2.0 * t));
+                let s = t * t * (3.0 - 2.0 * t);
+                mask = mask.min(s);
+
+                // Push velocity tangentially along the box face and add a gentle swirl.
+                let n = (outside * rel.signum()).normalize_or_zero();
+                let into = deflected.dot(n);
+                let influence = 1.0 - s;
+                if into < 0.0 {
+                    deflected -= n * (into * (0.85 * influence));
+                }
+                let tangent = Vec3::new(-n.z, 0.0, n.x).normalize_or_zero();
+                deflected += tangent * (0.65 * influence * deflected.length().min(MAX_WIND_SPEED));
             }
         }
-        mask
+        (mask, deflected.clamp_length_max(MAX_WIND_SPEED))
     }
 
     pub fn step(&mut self, time_sec: f32, dt_sec: f32, external_wind: Vec3) {
@@ -126,29 +139,31 @@ impl FogSim {
                     let px = self.origin.x + ux * self.size.x;
                     let p = Vec3::new(px, py, pz);
 
-                    let obs_mask = self.obstacle_mask(p);
-                    if obs_mask <= 0.0 {
-                        self.density[Self::idx(x, y, z)] = 0.0;
-                        continue;
-                    }
-
                     // Gentle divergence-free-ish curl swirl layered onto wind.
                     let sx = (pz * 0.45 + t * 0.85).sin() * 0.55;
                     let sy = (px * 0.52 - t * 0.65).cos() * 0.25;
                     let sz = (px * 0.41 + py * 0.63 + t * 0.72).sin() * 0.55;
-                    let vel = (wind + Vec3::new(sx, sy, sz)).clamp_length_max(MAX_WIND_SPEED);
+                    let base_vel = (wind + Vec3::new(sx, sy, sz)).clamp_length_max(MAX_WIND_SPEED);
+                    let (obs_mask, vel) = self.obstacle_mask_and_deflect(p, base_vel);
+                    if obs_mask <= 0.0 {
+                        self.density[Self::idx(x, y, z)] = 0.0;
+                        continue;
+                    }
                     let src = p - vel * dt;
 
                     let mut d = Self::sample_trilinear(&self.prev_density, self.origin, self.size, src) * diss;
 
-                    // Continuous emitter bank on the -X side with wispy sine modulation.
-                    if (px >= self.origin.x + 0.8 && px <= self.origin.x + 2.6)
-                        && (py >= self.origin.y + 0.25 && py <= self.origin.y + 3.2)
-                        && (pz >= self.origin.z + 4.8 && pz <= self.origin.z + 11.2)
-                    {
-                        let puff = ((py * 1.3 + t * 1.4).sin() * (pz * 0.9 - t * 1.1).cos() * 0.5 + 0.5)
-                            .clamp(0.0, 1.0);
-                        d += (0.045 + 0.095 * puff) * (dt * 60.0).min(1.5);
+                    // Soft Gaussian ellipsoidal plume emitter on the -X side with 2-octave wisps.
+                    let emitter_center = self.origin + Vec3::new(2.0, 1.5, 8.0);
+                    let emitter_radii = Vec3::new(1.4, 1.4, 3.2);
+                    let rel = (p - emitter_center) / emitter_radii;
+                    let r2 = rel.length_squared();
+                    if r2 < 2.25 {
+                        let falloff = (-r2 * 1.45).exp();
+                        let wisp1 = (py * 1.3 + t * 1.4).sin() * (pz * 0.9 - t * 1.1).cos();
+                        let wisp2 = (px * 2.1 - pz * 1.7 + t * 2.3).sin() * 0.5;
+                        let puff = ((wisp1 + wisp2) * 0.35 + 0.5).clamp(0.0, 1.0);
+                        d += falloff * (0.045 + 0.115 * puff) * (dt * 60.0).min(1.5);
                     }
 
                     d *= obs_mask;
