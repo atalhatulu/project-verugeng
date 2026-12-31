@@ -1,5 +1,7 @@
 //! Application orchestration layer wiring `core`, `scene`, and `gfx`.
 
+pub mod editor;
+pub mod editor_ui;
 pub mod input;
 pub mod window_app;
 

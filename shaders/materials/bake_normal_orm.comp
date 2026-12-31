@@ -53,34 +53,39 @@ void main() {
     float gy = gy1 * 0.58 + gy3 * 0.42;
     float strength;
     if (layer == 0) {
-        strength = 8.2;
+        strength = 11.1;
     } else if (layer == 1) {
-        strength = 6.2;
+        strength = 8.4;
     } else if (layer == 2) {
-        strength = 7.4;
+        strength = 10.0;
     } else if (layer == 3) {
-        strength = 6.4;
+        strength = 8.6;
     } else if (layer == 4) {
-        strength = 6.8;
+        strength = 9.2;
     } else if (layer == 5) {
-        strength = 3.4;
+        strength = 4.6;
     } else if (layer == 6) {
-        strength = 6.8;
+        strength = 9.2;
     } else {
-        strength = 5.2;
+        strength = 7.0;
     }
     vec3 n = normalize(vec3(-gx * strength, -gy * strength, 1.0));
 
-    // Multi-radius cavity AO (radius 3 & 8 texels).
-    float avg_near = (ml3 + mr3 + bc3 + tc3) * 0.25;
-    float avg_far = (
-        sample_h(c + ivec2( 8,  0), layer, sz.xy) +
-        sample_h(c + ivec2(-8,  0), layer, sz.xy) +
-        sample_h(c + ivec2( 0,  8), layer, sz.xy) +
-        sample_h(c + ivec2( 0, -8), layer, sz.xy)
-    ) * 0.25;
-    float cavity = clamp((h - avg_near) * 1.4 + (h - avg_far) * 0.9, -0.65, 0.25);
-    float ao = clamp(0.72 + cavity * 1.25, 0.20, 1.0);
+    // 16-sample radial directional heightmap AO (8 compass directions x 2 radii: r=5, r=15 for 2K).
+    const ivec2 DIRS[8] = ivec2[8](
+        ivec2( 1,  0), ivec2( 1,  1), ivec2( 0,  1), ivec2(-1,  1),
+        ivec2(-1,  0), ivec2(-1, -1), ivec2( 0, -1), ivec2( 1, -1)
+    );
+    const float R_MAX = 18.0;
+    const float W5 = 1.0 - (5.0 / R_MAX) * (5.0 / R_MAX);
+    const float W15 = 1.0 - (15.0 / R_MAX) * (15.0 / R_MAX);
+    float occ = 0.0;
+    for (int i = 0; i < 8; i++) {
+        occ += max(0.0, sample_h(c + DIRS[i] * 5, layer, sz.xy) - h) * W5;
+        occ += max(0.0, sample_h(c + DIRS[i] * 15, layer, sz.xy) - h) * W15;
+    }
+    float gamma = (layer == 0 || layer == 2 || layer == 3 || layer == 6) ? 3.8 : 2.8;
+    float ao = clamp(1.0 - (gamma / 16.0) * occ, 0.18, 1.0);
 
     float rough;
     if (layer == 0) {

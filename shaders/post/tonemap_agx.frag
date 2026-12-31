@@ -222,7 +222,7 @@ vec3 eval_underwater_shafts(vec2 uv, vec3 ro, float raw_depth, vec3 sun_dir, flo
 }
 
 void main() {
-    bool cam_underwater = u_frame.camera_pos_and_near.y < 195.0;
+    bool cam_underwater = (u_frame.resolution_and_time.w <= 0.5) && (u_frame.camera_pos_and_near.y < 195.0);
     vec3 hdr;
     if (cam_underwater) {
         float time_s = u_frame.resolution_and_time.z;
@@ -276,7 +276,7 @@ void main() {
             vec3 rd_fog = normalize(wp_fog.xyz / wp_fog.w - ro_fog);
             vec3 world_p = ro_fog + rd_fog * scene_dist;
             float mtn_mask = smoothstep(260.0, 420.0, world_p.y);
-            float fog_blur_eff = fog_blur * mix(1.0, 0.35, mtn_mask);
+            float fog_blur_eff = fog_blur * mix(1.0, 0.35, mtn_mask) * max(u_atmo.tuning_a.z, 0.0);
 
             vec2 texel = 1.0 / max(u_frame.resolution_and_time.xy, vec2(1.0));
             vec2 r = mix(0.4, 2.2, fog_blur_eff) * texel;
@@ -346,10 +346,10 @@ void main() {
                         float t_p = dot(pt - ro_r, rd);
                         if (t_p >= 0.8 && t_p <= max_t) {
                             vec3 d = (ro_r + rd * t_p) - pt;
-                            // Diagonal wind shear + vertical motion blur for fine drizzle streaks.
+                            // Diagonal wind shear + elongated vertical motion blur for fine falling rain streaks.
                             d.x -= d.y * 0.18;
-                            d.y *= 0.10;
-                            float r = 0.0048 + 0.0022 * h3.x;
+                            d.y *= 0.045;
+                            float r = 0.0038 + 0.0018 * h3.x;
                             float drop = smoothstep(r, r * 0.25, length(d));
                             float near_fade = smoothstep(0.8, 2.2, t_p);
                             rain_acc += drop * near_fade / (1.0 + t_p * 0.16);
@@ -377,7 +377,7 @@ void main() {
                         }
                     }
                 }
-                hdr += vec3(0.68, 0.75, 0.83) * rain_acc * rain_f * day_lit * 0.34;
+                hdr += vec3(0.68, 0.75, 0.83) * rain_acc * rain_f * day_lit * 0.24;
             }
 
             if (snow_f > 0.01) {
@@ -447,7 +447,7 @@ void main() {
     }
     vec3 bloom = texture(u_bloom, v_uv).rgb;
     vec3 combined = hdr + bloom * vec3(1.06, 0.98, 0.92) * 0.026;
-    float ev = u_atmo.ground_albedo_and_exposure.w + u_push.exposure_override;
+    float ev = u_atmo.ground_albedo_and_exposure.w + u_push.exposure_override + u_atmo.tuning_b.w;
     float auto_exp = clamp(u_exp.current_exposure, 0.25, 4.0);
     vec3 exposed = combined * auto_exp * exp2(ev);
 

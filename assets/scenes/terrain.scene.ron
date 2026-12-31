@@ -1,0 +1,83 @@
+(
+    version: 1,
+    name: "terrain",
+    environment: Some((
+        mode: Procedural,
+        time_hours: 9.51,
+        exposure_ev: 0.0,
+        fog_density: 1.0,
+        wind_speed: 1.0,
+    )),
+    terrain: Some((
+        seed: 20261229,
+        clipmap_rings: 6,
+        ring_grid_size: 128,
+        base_cell_size_m: 1.0,
+        max_elevation_m: 1200.0,
+        water_level_m: 195.0,
+        static_erosion_iterations: 64,
+    )),
+    camera: Some((
+        position: (0.0, 290.0, 420.0),
+        rotation_deg: (-12.0, 0.0, 0.0),
+        scale: (1.0, 1.0, 1.0),
+    )),
+    entities: [
+        (
+            id: "fg_lantern",
+            name: "Foreground Lantern",
+            parent: None,
+            components: [
+                Transform((
+                    position: (-89.0, 1.15, 307.0),
+                    rotation_deg: (0.0, 0.0, 0.0),
+                    scale: (1.0, 1.0, 1.0),
+                )),
+                PointLight(
+                    color: (1.0, 0.94, 0.82),
+                    intensity: 18.0,
+                    radius: 24.0,
+                    ground_relative_y: true,
+                ),
+            ],
+        ),
+        (
+            id: "shore_campfire",
+            name: "Shore Campfire",
+            parent: None,
+            components: [
+                Transform((
+                    position: (-72.0, 0.75, 280.0),
+                    rotation_deg: (0.0, 0.0, 0.0),
+                    scale: (1.0, 1.0, 1.0),
+                )),
+                PointLight(
+                    color: (1.0, 0.45, 0.12),
+                    intensity: 16.0,
+                    radius: 22.0,
+                    ground_relative_y: true,
+                ),
+            ],
+        ),
+        (
+            id: "headland_beacon",
+            name: "Headland Beacon",
+            parent: None,
+            components: [
+                Transform((
+                    position: (-18.0, 2.0, 165.0),
+                    rotation_deg: (0.0, 0.0, 0.0),
+                    scale: (1.0, 1.0, 1.0),
+                )),
+                PointLight(
+                    color: (0.48, 0.86, 1.0),
+                    intensity: 28.0,
+                    radius: 36.0,
+                    ground_relative_y: true,
+                ),
+            ],
+        ),
+    ],
+    sub_scenes: [],
+    connections: [],
+)

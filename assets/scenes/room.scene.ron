@@ -1,0 +1,47 @@
+(
+    name: "Room",
+    environment: Some((
+        time_hours: 10.5,
+        exposure_ev: 0.0,
+        fog_density: 0.35,
+        wind_speed: 1.0,
+    )),
+    entities: [
+        (
+            id: "room_light",
+            name: "Ceiling Lamp",
+            components: [
+                Transform((position: (0.0, 3.0, 0.0))),
+                PointLight(color: (1.0, 0.92, 0.8), intensity: 2.5),
+            ],
+        ),
+    ],
+    sub_scenes: [
+        (
+            instance_id: "main_door",
+            path: "res://assets/scenes/door.scene.ron",
+            transform: (position: (4.0, 0.0, 0.0)),
+        ),
+        (
+            instance_id: "side_door",
+            path: "res://assets/scenes/door.scene.ron",
+            transform: (position: (-4.0, 0.0, 0.0)),
+            overrides: [
+                (target_id: "door_body", field: "door.open", value: Bool(true)),
+            ],
+        ),
+        (
+            instance_id: "wall_btn",
+            path: "res://assets/scenes/button.scene.ron",
+            transform: (position: (3.2, 0.0, 0.5)),
+        ),
+    ],
+    connections: [
+        (
+            source_id: "wall_btn/btn_switch",
+            signal: "pressed",
+            target_id: "main_door/door_body",
+            slot: "open",
+        ),
+    ],
+)

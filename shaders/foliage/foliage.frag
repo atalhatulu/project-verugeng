@@ -55,6 +55,18 @@ float hash21(vec2 p) {
     return fract(p.x * p.y);
 }
 
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 gtao_multi_bounce(float vis, vec3 albedo) {
+    vec3 a = 2.0404 * albedo - 0.3324;
+    vec3 b = -4.7951 * albedo + 0.6417;
+    vec3 c = 2.7552 * albedo + 0.6903;
+    float x = clamp(vis, 0.0, 1.0);
+    return max(vec3(x), ((x * a + b) * x + c) * x);
+}
+
 float sample_csm_shadow(vec3 world_pos, vec3 n, float dist) {
     int cascade = 2;
     if (dist < u_shadow.cascade_splits_m.x) {
@@ -69,15 +81,30 @@ float sample_csm_shadow(vec3 world_pos, vec3 n, float dist) {
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
         return 1.0;
     }
+    float bias = 0.0018 + float(cascade) * 0.0005;
+    float texel = (1.6 + float(cascade) * 0.6) / max(u_shadow.cascade_splits_m.w, 1.0);
+    if (cascade == 0) {
+        // Rotated 8-tap Vogel Disk for smoother contact shadows on trunks & boulders.
+        float phi0 = ign(gl_FragCoord.xy) * 6.2831853;
+        float lit = 0.0;
+        const int TAPS = 8;
+        for (int i = 0; i < TAPS; i++) {
+            float r = sqrt((float(i) + 0.5) / float(TAPS));
+            float theta = float(i) * 2.3999632 + phi0;
+            vec2 off = vec2(cos(theta), sin(theta)) * (r * texel * 1.35);
+            vec2 suv = clamp(uv + off, vec2(0.0), vec2(1.0));
+            float stored = texture(u_csm_array, vec3(suv, 0.0)).r;
+            lit += (ndc.z - bias <= stored) ? 1.0 : 0.28;
+        }
+        return lit / float(TAPS);
+    }
     const vec2 PCF4[4] = vec2[4](
         vec2(-0.58, -0.35), vec2(0.45, -0.62),
         vec2(-0.32,  0.65), vec2(0.62,  0.42)
     );
-    float ang = hash21(gl_FragCoord.xy) * 6.2831853;
+    float ang = ign(gl_FragCoord.xy) * 6.2831853;
     float cs = cos(ang); float sn = sin(ang);
     mat2 rot = mat2(cs, -sn, sn, cs);
-    float texel = (1.6 + float(cascade) * 0.6) / max(u_shadow.cascade_splits_m.w, 1.0);
-    float bias = 0.0018 + float(cascade) * 0.0005;
     float lit = 0.0;
     for (int i = 0; i < 4; i++) {
         vec2 suv = clamp(uv + (rot * PCF4[i]) * texel, vec2(0.0), vec2(1.0));
@@ -99,6 +126,66 @@ float noise2d(vec2 p) {
 }
 
 void main() {
+    // 2K PBR Material Preview Sphere for Inspector Studio (v_archetype == 10.0).
+    if (v_archetype > 9.5) {
+        vec3 n = normalize(v_normal);
+        vec3 ro = u_frame.camera_pos_and_near.xyz;
+        vec3 v = normalize(ro - v_world_pos);
+        vec3 l = normalize(u_frame.sun_dir_and_intensity.xyz);
+        float layer = clamp(floor(v_biome_var + 0.5), 0.0, 7.0);
+        vec2 suv = vec2(v_uv.x * 2.0, v_uv.y);
+
+        vec3 t_up = (abs(n.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 tangent = normalize(cross(t_up, n));
+        vec3 bitangent = cross(n, tangent);
+
+        vec3 albedo = texture(u_pbr_albedo, vec3(suv, layer)).rgb;
+        vec4 norm_orm = texture(u_pbr_norm_orm, vec3(suv, layer));
+        vec2 n_xy = norm_orm.rg * 2.0 - 1.0;
+        float pbr_ao = norm_orm.b;
+        float rough = clamp(norm_orm.a, 0.08, 0.98);
+        n = normalize(n + tangent * n_xy.x * 1.1 + bitangent * n_xy.y * 1.1);
+
+        float wet_f = u_atmo.weather_and_season.w;
+        albedo *= mix(1.0, 0.62, wet_f);
+        rough = mix(rough, max(rough * 0.45, 0.14), wet_f);
+
+        float ndl = max(dot(n, l), 0.0);
+        float ndv = max(dot(n, v), 1e-4);
+        vec3 h = normalize(l + v);
+        float ndh = max(dot(n, h), 0.0);
+        float hdv = max(dot(h, v), 0.0);
+
+        // Cook-Torrance GGX specular
+        float a = rough * rough;
+        float a2 = a * a;
+        float denom = (ndh * ndh * (a2 - 1.0) + 1.0);
+        float D = a2 / max(PI * denom * denom, 1e-5);
+        float k = ((rough + 1.0) * (rough + 1.0)) * 0.125;
+        float G = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+        vec3 F0 = vec3(0.04);
+        vec3 F = F0 + (1.0 - F0) * pow(1.0 - hdv, 5.0);
+        vec3 spec = (D * G * F) / max(4.0 * ndv * ndl, 1e-4);
+
+        float r_cam = u_atmo.radii_km.x + 0.005;
+        vec3 sun_t = texture(u_transmittance, transmittance_uv(r_cam, l.y)).rgb;
+        float sun_above = smoothstep(-0.02, 0.03, l.y);
+        vec3 sun_rad = sun_t * 6.0 * sun_above;
+        vec3 direct = (albedo * INV_PI * (1.0 - F) + spec) * sun_rad * ndl;
+
+        vec3 sky_up = sample_sky(vec3(0.0, 0.96, 0.0));
+        vec3 sky_horiz = sample_sky(normalize(vec3(n.x, max(n.y * 0.35 + 0.12, 0.04), n.z)));
+        vec3 sky_irrad = mix(sky_horiz, sky_up, clamp(n.y * 0.65 + 0.25, 0.0, 1.0));
+        vec3 ambient = albedo * sky_irrad * 1.35 * INV_PI * gtao_multi_bounce(pbr_ao, albedo);
+
+        // Subtle Fresnel grazing rim for studio clarity
+        float rim = pow(1.0 - ndv, 4.0) * 0.22;
+        vec3 rim_col = sky_up * rim * (1.0 - rough * 0.5);
+
+        o_hdr_color = vec4(max(direct + ambient + rim_col, vec3(0.0)), 1.0);
+        return;
+    }
+
     // Emissive 3D sphere body for dynamic point lights (v_archetype == 9.0).
     if (v_archetype > 8.5) {
         vec3 v_orb = normalize(u_frame.camera_pos_and_near.xyz - v_world_pos);
@@ -116,8 +203,20 @@ void main() {
     vec4 branch_sample = vec4(1.0);
     bool is_impostor = (v_archetype > 4.5 && v_archetype < 5.5) && (v_uv.x >= 3.5);
     bool is_bark_uv = v_uv.x >= 1.5 && !is_impostor;
+    bool is_broadleaf = v_uv.x <= -1.5 && v_uv.x >= -3.5;
     bool is_frond = v_uv.x >= 0.0 && !is_bark_uv && !is_impostor;
-    if (is_impostor) {
+    float broadleaf_vein = 0.0;
+    bool is_birch_leaf = v_color.g > 0.22;
+    vec4 bl_sample = vec4(0.0);
+    if (is_broadleaf) {
+        vec2 luv = vec2(v_uv.x + 3.0, v_uv.y);
+        bl_sample = texture(u_rock_tex, luv);
+        float bl_cut = mix(0.42, 0.22, smoothstep(20.0, 140.0, dist));
+        if (bl_sample.a < bl_cut) {
+            discard;
+        }
+        broadleaf_vein = dot(bl_sample.rgb, vec3(0.299, 0.587, 0.114));
+    } else if (is_impostor) {
         branch_sample = texture(u_impostor_tex, vec2(v_uv.x - 4.0, v_uv.y));
         float imp_cut = mix(0.32, 0.16, smoothstep(180.0, 520.0, dist));
         if (branch_sample.a < imp_cut) {
@@ -138,7 +237,13 @@ void main() {
     bool is_bark = !is_frond && !is_impostor && (v_archetype < 5.5) && (v_color.r > v_color.g * 1.05);
     float rock_wet = 0.0;
     float pom_self_shadow = 1.0;
-    if (is_impostor) {
+    if (is_broadleaf) {
+        float season_bl = u_atmo.weather_and_season.x;
+        float aut_w = clamp(1.0 - abs(season_bl - 2.0), 0.0, 1.0);
+        vec3 summer_col = is_birch_leaf ? vec3(0.115, 0.215, 0.058) : vec3(0.072, 0.148, 0.042);
+        vec3 autumn_tint = is_birch_leaf ? vec3(0.62, 0.44, 0.05) : vec3(0.46, 0.19, 0.04);
+        base_color = mix(summer_col * mix(0.75, 1.25, broadleaf_vein), autumn_tint * mix(0.65, 1.25, broadleaf_vein), aut_w);
+    } else if (is_impostor) {
         vec3 imp_lin = (branch_sample.rgb * branch_sample.rgb) * v_color * 1.24;
         float luma = dot(imp_lin, vec3(0.299, 0.587, 0.114));
         float tree_h = hash21(floor(v_world_pos.xz * 0.22));
@@ -318,11 +423,12 @@ void main() {
         }
 
         // Wet dark glossy shoreline skirt
+        bool rock_tree_lab = u_frame.resolution_and_time.w > 0.5;
         if (v_biome_var < 0.33) {
             rock_wet = smoothstep(0.5, -0.1, v_local_pos.y);
         }
-        float shore_wet = 1.0 - smoothstep(WATER_LEVEL - 0.2, WATER_LEVEL + 2.4, v_world_pos.y);
-        float above_water_rock = smoothstep(WATER_LEVEL - 0.35, WATER_LEVEL + 0.25, v_world_pos.y);
+        float shore_wet = rock_tree_lab ? 0.0 : (1.0 - smoothstep(WATER_LEVEL - 0.2, WATER_LEVEL + 2.4, v_world_pos.y));
+        float above_water_rock = rock_tree_lab ? 1.0 : smoothstep(WATER_LEVEL - 0.35, WATER_LEVEL + 0.25, v_world_pos.y);
         rock_wet = max(rock_wet, shore_wet);
         rock_col *= mix(1.0, 0.42, rock_wet) * mix(0.32, 1.0, above_water_rock);
         base_color = rock_col;
@@ -381,9 +487,17 @@ void main() {
         vec2 b_xy = bno.rg * 2.0 - 1.0;
         float bark_ao = bno.b;
         n = normalize(n + t_u * (b_xy.x * 1.15) + t_v * (b_xy.y * 0.85));
-        base_color = bt * mix(0.32, 1.0, bark_ao) * mix(0.65, 1.05, v_crown_ao);
-        float moss = smoothstep(2.4, 0.25, v_local_pos.y) * smoothstep(0.22, 0.58, bark_ao);
-        base_color = mix(base_color, vec3(0.028, 0.056, 0.018), moss * 0.60);
+        if (v_color.r > 0.55 && v_color.g > 0.55 && v_color.b > 0.50) {
+            // Bright papery white birch bark with dark horizontal lenticel bands and rough dark base.
+            float band = smoothstep(0.68, 0.86, noise2d(vec2(buv.x * 3.0, buv.y * 14.0)));
+            float base_rough = smoothstep(1.8, 0.4, v_local_pos.y);
+            vec3 papery = mix(vec3(0.88, 0.86, 0.82), vec3(0.14, 0.12, 0.11), band * 0.78);
+            base_color = mix(papery, vec3(0.16, 0.14, 0.12), base_rough * 0.86) * mix(0.72, 1.05, bark_ao);
+        } else {
+            base_color = bt * mix(0.32, 1.0, bark_ao) * mix(0.65, 1.05, v_crown_ao);
+            float moss = smoothstep(2.4, 0.25, v_local_pos.y) * smoothstep(0.22, 0.58, bark_ao);
+            base_color = mix(base_color, vec3(0.028, 0.056, 0.018), moss * 0.60);
+        }
     } else if (is_bark) {
         float ang = atan(v_local_pos.z, v_local_pos.x);
         float fissure = noise2d(vec2(ang * 7.5, v_local_pos.y * 2.4)) * 0.65
@@ -436,15 +550,41 @@ void main() {
         back_lit *= 1.25;
     }
 
+    float season_f = u_atmo.weather_and_season.x;
+    float snow_p = u_atmo.weather_and_season.z;
+    bool is_tree_lab = u_frame.resolution_and_time.w > 0.5;
+    float above_water = is_tree_lab ? 1.0 : smoothstep(WATER_LEVEL - 0.35, WATER_LEVEL + 0.25, v_world_pos.y);
+    float uw_sun_atten = is_tree_lab ? 1.0 : exp(-max(WATER_LEVEL - v_world_pos.y, 0.0) * 0.25);
+    float wet_f = u_atmo.weather_and_season.w * above_water;
+    float is_spring = clamp(1.0 - abs(season_f - 0.0), 0.0, 1.0);
+    float is_autumn = clamp(1.0 - abs(season_f - 2.0), 0.0, 1.0);
+    float is_winter = clamp(1.0 - abs(season_f - 3.0), 0.0, 1.0);
+    if (is_leaf > 0.5 && !is_broadleaf) {
+        base_color = mix(base_color, base_color * vec3(0.92, 1.16, 0.88), is_spring * 0.55);
+        vec3 autumn_leaf = (v_archetype > 4.5)
+            ? vec3(0.24, 0.11, 0.025)
+            : base_color * vec3(1.18, 0.92, 0.62);
+        base_color = mix(base_color, autumn_leaf, is_autumn * 0.72);
+    }
+    float snow_cap = smoothstep(0.30, 0.78, n.y) * max(is_winter, snow_p * 0.75) * above_water;
+    base_color = mix(base_color, vec3(0.76, 0.82, 0.90), snow_cap * 0.88);
+    if (wet_f > 0.005) {
+        base_color *= mix(1.0, 0.68, wet_f * (1.0 - snow_cap));
+    }
+
     vec3 h = normalize(l + v);
     float ndh = max(dot(n, h), 0.0);
     float spec_pow = mix(mix(36.0, 18.0, is_rock), 72.0, rock_wet);
     float spec_str = mix(mix(0.018, 0.024, is_rock), 0.24, rock_wet);
-    float above_water = smoothstep(WATER_LEVEL - 0.35, WATER_LEVEL + 0.25, v_world_pos.y);
-    float uw_sun_atten = exp(-max(WATER_LEVEL - v_world_pos.y, 0.0) * 0.25);
     float spec_term = pow(ndh, spec_pow) * spec_str * above_water;
-    float leaf_ndl = (v_archetype > 7.5) ? (ndl * 0.68 + 0.32) : mix(ndl, ndl * 0.78 + 0.22, is_leaf * 0.45);
+    float leaf_ndl = (v_archetype > 7.5) ? (ndl * 0.68 + 0.32) : (is_broadleaf ? (ndl * 0.55 + 0.45) : mix(ndl, ndl * 0.78 + 0.22, is_leaf * 0.45));
     vec3 sss_tint = mix(vec3(1.0), vec3(0.88, 1.18, 0.65), is_leaf * 0.55);
+    float precip_lit = clamp(max(u_atmo.weather_and_season.y, u_atmo.weather_and_season.z), 0.0, 1.0);
+    if (is_leaf > 0.5 && precip_lit > 0.01) {
+        float dist_desat = smoothstep(75.0, 290.0, dist) * precip_lit * 0.48;
+        float leaf_luma = dot(base_color, vec3(0.2126, 0.7152, 0.0722));
+        base_color = mix(base_color, vec3(leaf_luma * 0.92, leaf_luma * 0.98, leaf_luma * 1.02), dist_desat);
+    }
     vec3 direct = (base_color * INV_PI * (leaf_ndl + back_lit * sss_tint) + vec3(spec_term) * ndl) * sun_rad * uw_sun_atten;
 
     // 5-point upper-hemisphere sky irradiance + cool twilight shadow fill matched to terrain.
@@ -458,7 +598,6 @@ void main() {
     vec3 sky_hemi = sky_up * 0.34 + sky_mid_sun * 0.22 + sky_mid_opp * 0.18 + (sky_left + sky_right) * 0.13;
     vec3 sky_horiz = mix(sky_mid_opp, sky_mid_sun, sun_facing);
     vec3 sky_irrad = mix(sky_horiz, sky_up, clamp(n.y * 0.65 + 0.22, 0.0, 1.0)) * 0.55 + sky_hemi * 0.45;
-    float precip_lit = clamp(max(u_atmo.weather_and_season.y, u_atmo.weather_and_season.z), 0.0, 1.0);
     direct *= mix(1.0, 0.20, precip_lit);
     sky_irrad += (sky_up * 0.55 + vec3(0.018, 0.032, 0.068)) * (low_sun * clamp(n.y * 0.5 + 0.5, 0.25, 1.0));
     if (precip_lit > 0.001) {
@@ -472,7 +611,7 @@ void main() {
         float overcast_ao = pow(clamp(v_crown_ao, 0.0, 1.0), mix(1.0, 1.48, precip_lit));
         ao_term = mix(v_crown_ao, overcast_ao, smoothstep(0.01, 0.25, precip_lit));
     }
-    vec3 ambient = base_color * (sky_irrad * 1.42 + ground_bounce) * INV_PI * ao_term;
+    vec3 ambient = base_color * (sky_irrad * 1.42 + ground_bounce) * INV_PI * gtao_multi_bounce(ao_term, base_color);
     if (v_archetype > 7.5) {
         ambient *= 1.65;
     }
@@ -485,25 +624,6 @@ void main() {
         float m_back = pow(clamp(dot(-v, moon_dir), 0.0, 1.0), 3.0) * 0.35 * is_leaf * tip_mask * (0.45 + 0.55 * v_crown_ao);
         direct += base_color * INV_PI * vec3(0.15, 0.21, 0.36) * moon_weight * shadow * (m_ndl + m_back);
         ambient += base_color * vec3(0.016, 0.025, 0.046) * moon_weight * INV_PI * v_crown_ao;
-    }
-
-    float season_f = u_atmo.weather_and_season.x;
-    float snow_p = u_atmo.weather_and_season.z;
-    float wet_f = u_atmo.weather_and_season.w * above_water;
-    float is_spring = clamp(1.0 - abs(season_f - 0.0), 0.0, 1.0);
-    float is_autumn = clamp(1.0 - abs(season_f - 2.0), 0.0, 1.0);
-    float is_winter = clamp(1.0 - abs(season_f - 3.0), 0.0, 1.0);
-    if (is_leaf > 0.5) {
-        base_color = mix(base_color, base_color * vec3(0.92, 1.16, 0.88), is_spring * 0.55);
-        vec3 autumn_leaf = (v_archetype > 4.5)
-            ? vec3(0.24, 0.11, 0.025)
-            : base_color * vec3(1.18, 0.92, 0.62);
-        base_color = mix(base_color, autumn_leaf, is_autumn * 0.72);
-    }
-    float snow_cap = smoothstep(0.30, 0.78, n.y) * max(is_winter, snow_p * 0.75) * above_water;
-    base_color = mix(base_color, vec3(0.76, 0.82, 0.90), snow_cap * 0.88);
-    if (wet_f > 0.005) {
-        base_color *= mix(1.0, 0.68, wet_f * (1.0 - snow_cap));
     }
 
     vec3 color = direct + ambient;
@@ -529,7 +649,7 @@ void main() {
         color += (base_color * INV_PI * (p_diff + p_back) + vec3(p_spec)) * (col_int.rgb * col_int.w * att);
     }
 
-    if (v_world_pos.y < WATER_LEVEL && is_rock > 0.5) {
+    if (!is_tree_lab && v_world_pos.y < WATER_LEVEL && is_rock > 0.5) {
         float time_s = u_frame.resolution_and_time.z;
         vec2 c_uv = v_world_pos.xz * 0.35;
         float caust = noise2d(c_uv + vec2(time_s * 0.35, time_s * 0.22))
@@ -539,7 +659,7 @@ void main() {
         color += vec3(0.035, 0.068, 0.075) * smoothstep(0.18, 0.55, caust) * caust_mask;
     }
 
-    if (ro.y < WATER_LEVEL) {
+    if (!is_tree_lab && ro.y < WATER_LEVEL) {
         vec3 uw_trans = exp(-dist * vec3(0.055, 0.022, 0.015));
         vec3 uw_fog = vec3(0.010, 0.044, 0.068) * (clamp(max(l.y, 0.0) * 2.0, 0.0, 1.0) * sun_above + 0.04);
         color = color * uw_trans + uw_fog * (vec3(1.0) - uw_trans);

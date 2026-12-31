@@ -35,8 +35,8 @@ const FOLIAGE_SHADOW_FRAG_SPV: &[u8] = include_bytes!(concat!(
 ));
 
 pub const MAX_INSTANCES_PER_TYPE: u32 = 16384;
-const ARCHETYPE_COUNT: usize = 9;
-const INDIRECT_CMD_COUNT: usize = 14;
+const ARCHETYPE_COUNT: usize = 11;
+const INDIRECT_CMD_COUNT: usize = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -76,6 +76,14 @@ pub struct FoliageSystem {
     base_cmds: [DrawIndexedIndirectCommand; INDIRECT_CMD_COUNT],
     orb_first_index: u32,
     orb_index_count: u32,
+    mat_sphere_first_index: u32,
+    mat_sphere_index_count: u32,
+    #[allow(dead_code)]
+    birch_first_index: u32,
+    birch_index_count: u32,
+    #[allow(dead_code)]
+    oak_first_index: u32,
+    oak_index_count: u32,
     branch_tex: GpuImage,
     branch_sampler: vk::Sampler,
     bark_tex: GpuImage,
@@ -134,8 +142,19 @@ impl FoliageSystem {
         pbr_sampler: vk::Sampler,
         wireframe_supported: bool,
     ) -> Result<Self, EngineError> {
-        let (verts, indices, base_cmds, orb_first_index, orb_index_count) =
-            build_procedural_meshes();
+        let ProceduralMeshes {
+            verts,
+            indices,
+            base_cmds,
+            orb_first_index,
+            orb_index_count,
+            mat_sphere_first_index,
+            mat_sphere_index_count,
+            birch_first_index,
+            birch_index_count,
+            oak_first_index,
+            oak_index_count,
+        } = build_procedural_meshes();
 
         let mut vertex_buffer = GpuBuffer::new_host_visible(
             device,
@@ -461,16 +480,16 @@ impl FoliageSystem {
         }
         .map_err(|e| EngineError::Vulkan(format!("create bark sampler failed: {e}")))?;
 
-        let rock_pixels = build_granite_rock_texture();
+        let rock_pixels = build_broadleaf_atlas_rgba();
         let rock_extent = vk::Extent2D {
             width: 512,
-            height: 512,
+            height: 1024,
         };
         let rock_tex = GpuImage::new(
             device,
             allocator,
             budget,
-            "granite_rock_tex",
+            "broadleaf_atlas_tex",
             rock_extent,
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
@@ -481,7 +500,7 @@ impl FoliageSystem {
             device,
             allocator,
             budget,
-            "granite_rock_staging",
+            "broadleaf_atlas_staging",
             rock_pixels.len() as u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
             VramCategory::Geometry,
@@ -853,7 +872,7 @@ impl FoliageSystem {
         let weather_info = [img_info(weather_sampler, weather_view)];
         let branch_info = [img_info(branch_sampler, branch_tex.view)];
         let bark_info = [img_info(bark_sampler, bark_tex.view)];
-        let rock_info = [img_info(bark_sampler, rock_tex.view)];
+        let rock_info = [img_info(branch_sampler, rock_tex.view)];
         let impostor_info = [img_info(branch_sampler, impostor_tex.view)];
         let pbr_albedo_info = [img_info(pbr_sampler, pbr_albedo_view)];
         let pbr_norm_orm_info = [img_info(pbr_sampler, pbr_norm_orm_view)];
@@ -906,6 +925,12 @@ impl FoliageSystem {
             base_cmds,
             orb_first_index,
             orb_index_count,
+            mat_sphere_first_index,
+            mat_sphere_index_count,
+            birch_first_index,
+            birch_index_count,
+            oak_first_index,
+            oak_index_count,
             branch_tex,
             branch_sampler,
             bark_tex,
@@ -938,13 +963,15 @@ impl FoliageSystem {
         ]
     }
 
-    pub fn asset_triangle_counts(&self) -> [u32; 5] {
+    pub fn asset_triangle_counts(&self) -> [u32; 7] {
         [
             self.base_cmds[0].index_count / 3,
             self.base_cmds[4].index_count / 3,
             self.base_cmds[5].index_count / 3,
             self.base_cmds[6].index_count / 3,
             self.base_cmds[7].index_count / 3,
+            self.oak_index_count / 3,
+            self.birch_index_count / 3,
         ]
     }
 
@@ -1054,29 +1081,61 @@ impl FoliageSystem {
         }
     }
 
-    pub fn record_tree_lab(&self, device: &ash::Device, cmd: vk::CommandBuffer) {
+    pub fn record_tree_lab(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        lab_item: crate::scene::world::LabItem,
+    ) {
+        use crate::scene::world::LabItem;
         let mut cmds = self.base_cmds;
         for c in cmds.iter_mut() {
             c.instance_count = 0;
         }
-        cmds[0].instance_count = 1;
-        cmds[4].instance_count = 1;
-        cmds[5].instance_count = 1;
-        cmds[6].instance_count = 2;
-        cmds[7].instance_count = 3;
+        let (slot_idx, inst): (usize, [f32; 8]) = if let Some(layer) = lab_item.pbr_layer() {
+            cmds[0].first_index = self.mat_sphere_first_index;
+            cmds[0].index_count = self.mat_sphere_index_count;
+            cmds[0].instance_count = 1;
+            (0, [0.0, 2.0, 0.0, 1.0, 0.0, 10.0, 0.0, layer as f32])
+        } else {
+            match lab_item {
+                LabItem::SpruceLod0 => {
+                    cmds[0].instance_count = 1;
+                    (0, [0.0, 0.0, 0.0, 1.0, 0.4, 0.0, 0.18, 0.0])
+                }
+                LabItem::SpruceLod1 => {
+                    cmds[4].instance_count = 1;
+                    (4, [0.0, 0.0, 0.0, 1.0, 0.4, 4.0, 0.42, 0.0])
+                }
+                LabItem::SpruceLod2 => {
+                    cmds[5].instance_count = 1;
+                    (5, [0.0, 0.0, 0.0, 1.0, 0.4, 5.0, 0.67, 0.0])
+                }
+                LabItem::AncientOak => {
+                    cmds[9].instance_count = 1;
+                    (9, [0.0, 0.0, 0.0, 1.0, 0.4, 1.0, 0.31, 0.0])
+                }
+                LabItem::SilverBirch => {
+                    cmds[10].instance_count = 1;
+                    (10, [0.0, 0.0, 0.0, 1.0, 0.4, 2.0, 0.73, 1.0])
+                }
+                LabItem::GraniteRock => {
+                    cmds[6].instance_count = 1;
+                    (6, [0.0, 0.35, 0.0, 1.25, 0.3, 6.0, 0.21, 0.50])
+                }
+                LabItem::NordicShrub => {
+                    cmds[7].instance_count = 1;
+                    (7, [0.0, 0.0, 0.0, 1.35, 0.2, 7.0, 0.19, 0.15])
+                }
+                LabItem::MeadowGrass => {
+                    cmds[8].instance_count = 1;
+                    (8, [0.0, 0.0, 0.0, 1.65, 0.2, 8.0, 0.45, 0.35])
+                }
+                _ => unreachable!("handled by pbr_layer()"),
+            }
+        };
 
         let draw_count: [u32; 1] = [ARCHETYPE_COUNT as u32];
-        let showcase: [(usize, usize, [f32; 8]); 8] = [
-            (0, 0, [-8.0, 0.0, 0.0, 1.0, 0.4, 0.0, 0.18, 0.0]),
-            (4, 0, [0.0, 0.0, 0.0, 1.0, 0.4, 4.0, 0.42, 0.0]),
-            (5, 0, [8.0, 0.0, 0.0, 1.0, 0.4, 5.0, 0.67, 0.0]),
-            (6, 0, [-6.5, 0.35, 9.5, 1.15, 0.3, 6.0, 0.21, 0.50]),
-            (6, 1, [-2.8, 0.35, 9.5, 1.15, 1.7, 6.0, 0.77, 0.84]),
-            (7, 0, [0.8, 0.0, 9.5, 1.15, 0.2, 7.0, 0.19, 0.15]),
-            (7, 1, [4.2, 0.0, 9.5, 1.15, 1.4, 7.0, 0.51, 0.55]),
-            (7, 2, [7.6, 0.0, 9.5, 1.15, 2.6, 7.0, 0.83, 0.88]),
-        ];
-
         unsafe {
             device.cmd_update_buffer(
                 cmd,
@@ -1090,15 +1149,13 @@ impl FoliageSystem {
                 0,
                 bytemuck::cast_slice(&draw_count),
             );
-            for (arch_idx, slot, inst) in showcase {
-                let offset = ((arch_idx * MAX_INSTANCES_PER_TYPE as usize + slot) * 32) as u64;
-                device.cmd_update_buffer(
-                    cmd,
-                    self.instance_buffer.buffer,
-                    offset,
-                    bytemuck::cast_slice(&inst),
-                );
-            }
+            let offset = (slot_idx * MAX_INSTANCES_PER_TYPE as usize * 32) as u64;
+            device.cmd_update_buffer(
+                cmd,
+                self.instance_buffer.buffer,
+                offset,
+                bytemuck::cast_slice(&inst),
+            );
         }
 
         let barriers = [
@@ -1309,7 +1366,7 @@ impl FoliageSystem {
                     (0u64, 4u32)
                 } else {
                     (
-                        (9 * std::mem::size_of::<DrawIndexedIndirectCommand>()) as u64,
+                        (11 * std::mem::size_of::<DrawIndexedIndirectCommand>()) as u64,
                         5u32,
                     )
                 };
@@ -1326,6 +1383,14 @@ impl FoliageSystem {
                     self.indirect_buffer.buffer,
                     (6 * std::mem::size_of::<DrawIndexedIndirectCommand>()) as u64,
                     1,
+                    std::mem::size_of::<DrawIndexedIndirectCommand>() as u32,
+                );
+                // Ancient Oak (9) & Silver Birch (10) cast CSM shadows in all cascades.
+                device.cmd_draw_indexed_indirect(
+                    cmd,
+                    self.indirect_buffer.buffer,
+                    (9 * std::mem::size_of::<DrawIndexedIndirectCommand>()) as u64,
+                    2,
                     std::mem::size_of::<DrawIndexedIndirectCommand>() as u32,
                 );
                 device.cmd_end_rendering(cmd);
@@ -1440,13 +1505,23 @@ struct SpruceVariant {
     seed_off: f32,
 }
 
-fn build_procedural_meshes() -> (
-    Vec<FoliageVertex>,
-    Vec<u32>,
-    [DrawIndexedIndirectCommand; INDIRECT_CMD_COUNT],
-    u32,
-    u32,
-) {
+struct ProceduralMeshes {
+    verts: Vec<FoliageVertex>,
+    indices: Vec<u32>,
+    base_cmds: [DrawIndexedIndirectCommand; INDIRECT_CMD_COUNT],
+    orb_first_index: u32,
+    orb_index_count: u32,
+    mat_sphere_first_index: u32,
+    mat_sphere_index_count: u32,
+    #[allow(dead_code)]
+    birch_first_index: u32,
+    birch_index_count: u32,
+    #[allow(dead_code)]
+    oak_first_index: u32,
+    oak_index_count: u32,
+}
+
+fn build_procedural_meshes() -> ProceduralMeshes {
     let mut verts = Vec::new();
     let mut indices = Vec::new();
 
@@ -1574,8 +1649,41 @@ fn build_procedural_meshes() -> (
         first_instance: 8 * MAX_INSTANCES_PER_TYPE,
     };
 
+    let orb_first_index = indices.len() as u32;
+    push_light_orb_sphere(&mut verts, &mut indices);
+    let orb_index_count = indices.len() as u32 - orb_first_index;
+
+    let mat_sphere_first_index = indices.len() as u32;
+    push_material_sphere(&mut verts, &mut indices);
+    let mat_sphere_index_count = indices.len() as u32 - mat_sphere_first_index;
+
+    let birch_first_index = indices.len() as u32;
+    push_silver_birch(&mut verts, &mut indices);
+    let birch_index_count = indices.len() as u32 - birch_first_index;
+
+    let oak_first_index = indices.len() as u32;
+    push_ancient_oak(&mut verts, &mut indices);
+    let oak_index_count = indices.len() as u32 - oak_first_index;
+
+    // 9: Ancient Oak, 10: Silver Birch (main island mixed forest scatter)
+    cmds[9] = DrawIndexedIndirectCommand {
+        index_count: oak_index_count,
+        instance_count: 0,
+        first_index: oak_first_index,
+        vertex_offset: 0,
+        first_instance: 9 * MAX_INSTANCES_PER_TYPE,
+    };
+    cmds[10] = DrawIndexedIndirectCommand {
+        index_count: birch_index_count,
+        instance_count: 0,
+        first_index: birch_first_index,
+        vertex_offset: 0,
+        first_instance: 10 * MAX_INSTANCES_PER_TYPE,
+    };
+
+    // 11..15: Shadow impostors for arch in 0..5
     for arch in 0..5usize {
-        cmds[9 + arch] = DrawIndexedIndirectCommand {
+        cmds[11 + arch] = DrawIndexedIndirectCommand {
             index_count: cmds[5].index_count,
             instance_count: 0,
             first_index: cmds[5].first_index,
@@ -1584,11 +1692,543 @@ fn build_procedural_meshes() -> (
         };
     }
 
-    let orb_first_index = indices.len() as u32;
-    push_light_orb_sphere(&mut verts, &mut indices);
-    let orb_index_count = indices.len() as u32 - orb_first_index;
+    ProceduralMeshes {
+        verts,
+        indices,
+        base_cmds: cmds,
+        orb_first_index,
+        orb_index_count,
+        mat_sphere_first_index,
+        mat_sphere_index_count,
+        birch_first_index,
+        birch_index_count,
+        oak_first_index,
+        oak_index_count,
+    }
+}
 
-    (verts, indices, cmds, orb_first_index, orb_index_count)
+#[allow(clippy::too_many_arguments)]
+fn push_tapered_limb(
+    verts: &mut Vec<FoliageVertex>,
+    indices: &mut Vec<u32>,
+    pts: &[Vec3],
+    radii: &[f32],
+    sides: u32,
+    base_color: [f32; 3],
+    dark_base_y: f32,
+    dark_color: [f32; 3],
+    buttress_amp: f32,
+    buttress_lobes: f32,
+    sway_base: f32,
+    sway_tip: f32,
+    uv_v_scale: f32,
+) {
+    let base = verts.len() as u32;
+    let n_pts = pts.len();
+    for (pi, &p) in pts.iter().enumerate() {
+        let t = pi as f32 / (n_pts.saturating_sub(1)).max(1) as f32;
+        let dir = if pi + 1 < n_pts {
+            (pts[pi + 1] - p).normalize_or_zero()
+        } else {
+            (p - pts[pi - 1]).normalize_or_zero()
+        };
+        let ref_up = if dir.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
+        let tangent = dir.cross(ref_up).normalize_or_zero();
+        let bitangent = dir.cross(tangent).normalize_or_zero();
+        let r0 = radii[pi];
+        let flare_t = if dark_base_y > 0.0 {
+            ((0.9 - p.y) / 1.4).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bark_blend = if dark_base_y > 0.0 {
+            (p.y / dark_base_y).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let col = [
+            dark_color[0] + (base_color[0] - dark_color[0]) * bark_blend,
+            dark_color[1] + (base_color[1] - dark_color[1]) * bark_blend,
+            dark_color[2] + (base_color[2] - dark_color[2]) * bark_blend,
+        ];
+        let sway = sway_base + (sway_tip - sway_base) * t;
+        for si in 0..=sides {
+            let u = si as f32 / sides as f32;
+            let a = u * std::f32::consts::TAU;
+            let (s, c) = a.sin_cos();
+            let lobe =
+                1.0 + buttress_amp * flare_t * flare_t * (0.6 + 0.4 * (buttress_lobes * a).cos());
+            let radial_dir = tangent * c + bitangent * s;
+            let pos = p + radial_dir * (r0 * lobe);
+            verts.push(FoliageVertex {
+                pos: pos.to_array(),
+                normal: radial_dir.normalize_or_zero().to_array(),
+                color_sway: [col[0], col[1], col[2], sway],
+                uv: [2.0 + u, t * uv_v_scale],
+            });
+        }
+    }
+    let stride = sides + 1;
+    for pi in 0..(n_pts - 1) as u32 {
+        for si in 0..sides {
+            let b0 = base + pi * stride + si;
+            let b1 = b0 + 1;
+            let t0 = base + (pi + 1) * stride + si;
+            let t1 = t0 + 1;
+            indices.extend_from_slice(&[b0, b1, t0, t0, b1, t1]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_broadleaf_cross(
+    verts: &mut Vec<FoliageVertex>,
+    indices: &mut Vec<u32>,
+    center: Vec3,
+    yaw: f32,
+    width: f32,
+    height: f32,
+    droop: f32,
+    color: [f32; 3],
+    ao: f32,
+    sway_top: f32,
+    sway_bot: f32,
+    v_min: f32,
+    v_max: f32,
+    crown_center: Vec3,
+) {
+    let hw = width * 0.5;
+    let hh = height * 0.5;
+    let canopy_out = (center - crown_center).normalize_or_zero();
+    for ci in 0..2u32 {
+        let az = yaw + (ci as f32) * std::f32::consts::FRAC_PI_2;
+        let (sa, ca) = az.sin_cos();
+        let right = Vec3::new(ca * hw, 0.0, sa * hw);
+        let fwd = Vec3::new(-sa, 0.0, ca);
+        let card_n = (fwd + Vec3::Y * 0.25).normalize_or_zero();
+        let n = (canopy_out * 0.75 + card_n * 0.25)
+            .normalize_or_zero()
+            .to_array();
+        let p_bl = center - right - Vec3::Y * hh + fwd * (droop * 0.35);
+        let p_br = center + right - Vec3::Y * hh + fwd * (droop * 0.35);
+        let p_tl = center - right + Vec3::Y * hh;
+        let p_tr = center + right + Vec3::Y * hh;
+        let base = verts.len() as u32;
+        let c = [color[0] * ao, color[1] * ao, color[2] * ao];
+        verts.push(FoliageVertex {
+            pos: p_bl.to_array(),
+            normal: n,
+            color_sway: [c[0], c[1], c[2], sway_bot],
+            uv: [-3.0, v_min],
+        });
+        verts.push(FoliageVertex {
+            pos: p_br.to_array(),
+            normal: n,
+            color_sway: [c[0], c[1], c[2], sway_bot],
+            uv: [-2.0, v_min],
+        });
+        verts.push(FoliageVertex {
+            pos: p_tl.to_array(),
+            normal: n,
+            color_sway: [c[0], c[1], c[2], sway_top],
+            uv: [-3.0, v_max],
+        });
+        verts.push(FoliageVertex {
+            pos: p_tr.to_array(),
+            normal: n,
+            color_sway: [c[0], c[1], c[2], sway_top],
+            uv: [-2.0, v_max],
+        });
+        indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
+    }
+}
+
+fn push_silver_birch(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
+    let white_bark = [0.78_f32, 0.76, 0.72];
+    let dark_base = [0.16_f32, 0.14, 0.12];
+    let leaf_col = [0.18_f32, 0.30, 0.09];
+    let height = 11.2_f32;
+    let segs = 10usize;
+    let crown_center = Vec3::new(0.0, 7.2, 0.0);
+    let mut trunk_pts = Vec::with_capacity(segs + 1);
+    let mut trunk_r = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let t = i as f32 / segs as f32;
+        let y = -0.35 + (height + 0.35) * t;
+        let x = 0.20 * (t * 2.1).sin() * t + 0.14 * t * t;
+        let z = -0.14 * (t * 1.9).cos() * t;
+        let r = 0.24 * (1.0 - t * 0.90).powf(0.95) + 0.015;
+        trunk_pts.push(Vec3::new(x, y, z));
+        trunk_r.push(r);
+    }
+    push_tapered_limb(
+        verts, indices, &trunk_pts, &trunk_r, 8, white_bark, 1.5, dark_base, 0.28, 4.0, 0.0, 0.28,
+        5.5,
+    );
+
+    // 14 smooth, ascending 5-point curved limbs (no /\ coat-hanger bends, no naked vertical sticks).
+    let limb_count = 14u32;
+    for li in 0..limb_count {
+        let h0 = variant_hash(2027, li, 0);
+        let h1 = variant_hash(2027, li, 1);
+        let h2 = variant_hash(2027, li, 2);
+        let h_frac = 0.28 + (li as f32 / (limb_count - 1) as f32) * 0.62;
+        let ti = (h_frac * segs as f32).clamp(0.0, (segs - 1) as f32);
+        let idx = ti as usize;
+        let frac = ti - idx as f32;
+        let root = trunk_pts[idx].lerp(trunk_pts[idx + 1], frac);
+        let az = (li as f32) * 2.39996 + (h0 - 0.5) * 0.40;
+        let dir_xz = Vec3::new(az.cos(), 0.0, az.sin());
+        let spread = (1.9 + 1.15 * h1) * (1.0 - 0.55 * (h_frac - 0.28) / 0.62);
+        let rise = spread * (0.65 + 0.35 * h2) + 0.45;
+        let mut pts = [Vec3::ZERO; 5];
+        let mut rads = [0.0_f32; 5];
+        let r0 = 0.058 * (1.0 - 0.48 * h_frac);
+        for k in 0..5usize {
+            let s = k as f32 / 4.0;
+            // Smooth parabolic upward-and-outward arc: y rises steadily.
+            pts[k] = root + dir_xz * (spread * s) + Vec3::Y * (rise * s.powf(0.82));
+            rads[k] = r0 * (1.0 - 0.78 * s);
+        }
+        push_tapered_limb(
+            verts,
+            indices,
+            &pts,
+            &rads,
+            5,
+            white_bark,
+            0.0,
+            white_bark,
+            0.0,
+            1.0,
+            0.10 + 0.14 * h_frac,
+            0.44 + 0.22 * h_frac,
+            2.0,
+        );
+
+        // Wrap overlapping crossed leaf-spray cards around, along & covering each limb (30%..105%).
+        let card_steps = 4u32;
+        for wi in 0..card_steps {
+            let wh = variant_hash(2111, li, wi);
+            let wt = 0.30 + (wi as f32 / (card_steps - 1) as f32) * 0.75;
+            let seg_f = (wt.clamp(0.0, 1.0)) * 4.0;
+            let si = (seg_f as usize).min(3);
+            let sf = seg_f - si as f32;
+            let anchor = pts[si].lerp(pts[si + 1], sf);
+            let off = Vec3::new((wh - 0.5) * 0.48, (h2 - 0.5) * 0.32, (h1 - 0.5) * 0.48);
+            let ao = 0.48 + 0.52 * (0.45 * h_frac + 0.55 * (wi as f32 / 3.0));
+            let w_card = 0.95 + 0.65 * wh;
+            let h_card = 1.20 + 0.60 * h2;
+            push_broadleaf_cross(
+                verts,
+                indices,
+                anchor + off,
+                az + (wi as f32) * 1.05 + (wh - 0.5) * 0.45,
+                w_card,
+                h_card,
+                (wh - 0.5) * 0.35,
+                leaf_col,
+                ao,
+                0.42,
+                0.86,
+                0.51,
+                0.99,
+                crown_center,
+            );
+        }
+    }
+
+    // Tapered conical-oval upper crown (y = 7.8..11.5 m)
+    for ci in 0..10u32 {
+        let ch = variant_hash(2237, ci, 0);
+        let t = ci as f32 / 9.0;
+        let y = 7.8 + t * 3.7;
+        let r = (1.0 - t * 0.85) * 1.15;
+        let az = (ci as f32) * 2.39996;
+        let p = Vec3::new(az.cos() * r, y, az.sin() * r);
+        push_broadleaf_cross(
+            verts,
+            indices,
+            p,
+            az,
+            1.15 - 0.25 * t + 0.25 * ch,
+            1.35 + 0.25 * ch,
+            (ch - 0.5) * 0.30,
+            leaf_col,
+            0.78 + 0.22 * t,
+            0.85,
+            0.48,
+            0.51,
+            0.99,
+            crown_center,
+        );
+    }
+}
+
+fn push_ancient_oak(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
+    let dark_bark = [0.14_f32, 0.10, 0.075];
+    let leaf_col = [0.075_f32, 0.155, 0.045];
+    let height = 9.8_f32;
+    let segs = 8usize;
+    let crown_center = Vec3::new(0.0, 6.8, 0.0);
+    let mut trunk_pts = Vec::with_capacity(segs + 1);
+    let mut trunk_r = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let t = i as f32 / segs as f32;
+        let y = -0.45 + (height * 0.56 + 0.45) * t;
+        let x = 0.28 * (t * 2.8).sin() * t;
+        let z = 0.22 * (t * 2.3).cos() * t;
+        // Smooth taper to a narrow neck so no flat-cut thick stump is visible at the top.
+        let r = 0.62 * (1.0 - t * 0.80).powf(0.85);
+        trunk_pts.push(Vec3::new(x, y, z));
+        trunk_r.push(r);
+    }
+    push_tapered_limb(
+        verts,
+        indices,
+        &trunk_pts,
+        &trunk_r,
+        10,
+        dark_bark,
+        1.8,
+        [0.09, 0.07, 0.05],
+        0.48,
+        5.0,
+        0.0,
+        0.08,
+        4.5,
+    );
+
+    // 3 ascending central crown leader boughs climbing from trunk split (y ~ 4.8 m) to 8.2..9.6 m.
+    let split_root = trunk_pts[segs - 1];
+    for li in 0..3u32 {
+        let lh = variant_hash(3001, li, 0);
+        let az = (li as f32 / 3.0) * std::f32::consts::TAU + 0.35;
+        let dir_xz = Vec3::new(az.cos(), 0.0, az.sin());
+        let h_top = 8.2 + lh * 1.4;
+        let p1 = split_root + dir_xz * 0.55 + Vec3::Y * 1.1;
+        let p2 = split_root + dir_xz * 1.25 + Vec3::Y * 2.5;
+        let p3 = Vec3::new(dir_xz.x * 1.85, h_top, dir_xz.z * 1.85);
+        push_tapered_limb(
+            verts,
+            indices,
+            &[split_root, p1, p2, p3],
+            &[0.18, 0.13, 0.08, 0.035],
+            5,
+            dark_bark,
+            0.0,
+            dark_bark,
+            0.0,
+            1.0,
+            0.08,
+            0.30,
+            2.6,
+        );
+        for ci in 0..4u32 {
+            let ch = variant_hash(3011, li, ci);
+            let off = Vec3::new((ch - 0.5) * 1.2, (ci as f32 - 1.5) * 0.42, (lh - 0.5) * 1.2);
+            push_broadleaf_cross(
+                verts,
+                indices,
+                p2.lerp(p3, ci as f32 / 3.0) + off,
+                az + (ci as f32) * 1.1,
+                1.35 + 0.45 * ch,
+                1.25 + 0.40 * ch,
+                0.22,
+                leaf_col,
+                0.68 + 0.32 * (ci as f32 / 3.0),
+                0.42,
+                0.18,
+                0.01,
+                0.49,
+                crown_center,
+            );
+        }
+    }
+
+    let bough_count = 7u32;
+    for bi in 0..bough_count {
+        let h0 = variant_hash(3019, bi, 0);
+        let h1 = variant_hash(3019, bi, 1);
+        let h2 = variant_hash(3019, bi, 2);
+        let az = (bi as f32 / bough_count as f32) * std::f32::consts::TAU + (h0 - 0.5) * 0.35;
+        let root_t = 0.62 + 0.36 * h1;
+        let idx = (root_t * (segs - 1) as f32) as usize;
+        let root = trunk_pts[idx];
+        let dir_xz = Vec3::new(az.cos(), 0.0, az.sin());
+        let spread = 4.6 + 1.8 * h2;
+        let rise = 2.6 + 1.6 * h1;
+        let p1 = root + dir_xz * (spread * 0.36) + Vec3::Y * (rise * 0.55);
+        let p2 = root + dir_xz * (spread * 0.72) + Vec3::Y * (rise * 0.88 - 0.35 * h0);
+        let p3 = root + dir_xz * spread + Vec3::Y * (rise * 0.72 + 0.45 * h2);
+        let r0 = 0.24 + 0.06 * h1;
+        push_tapered_limb(
+            verts,
+            indices,
+            &[root, p1, p2, p3],
+            &[r0, r0 * 0.68, r0 * 0.42, r0 * 0.18],
+            6,
+            dark_bark,
+            0.0,
+            dark_bark,
+            0.0,
+            1.0,
+            0.06,
+            0.26,
+            3.0,
+        );
+
+        // Secondary & tertiary forks + domed multi-lobed broadleaf clusters
+        for si in 0..4u32 {
+            let sign = if si % 2 == 0 { -1.0_f32 } else { 1.0_f32 };
+            let sh = variant_hash(3121, bi, si);
+            let sub_az = az + sign * (0.42 + 0.32 * sh);
+            let sub_dir = Vec3::new(sub_az.cos(), 0.0, sub_az.sin());
+            let sub_root = p1.lerp(p2, 0.22 + 0.24 * (si as f32));
+            let sub_mid = sub_root + sub_dir * (0.95 + 0.55 * sh) + Vec3::Y * (0.45 + 0.35 * h1);
+            let sub_tip = sub_root + sub_dir * (1.85 + 1.05 * sh) + Vec3::Y * (0.85 + 0.75 * h1);
+            push_tapered_limb(
+                verts,
+                indices,
+                &[sub_root, sub_mid, sub_tip],
+                &[r0 * 0.42, r0 * 0.26, r0 * 0.12],
+                5,
+                dark_bark,
+                0.0,
+                dark_bark,
+                0.0,
+                1.0,
+                0.14,
+                0.38,
+                1.8,
+            );
+            let inner_ao = 0.72 + 0.24 * sh;
+            push_broadleaf_cross(
+                verts,
+                indices,
+                sub_tip + Vec3::Y * 0.22,
+                sub_az,
+                1.25 + 0.35 * sh,
+                1.15 + 0.30 * h0,
+                0.18,
+                leaf_col,
+                inner_ao,
+                0.42,
+                0.18,
+                0.01,
+                0.49,
+                Vec3::new(0.0, 7.0, 0.0),
+            );
+            push_broadleaf_cross(
+                verts,
+                indices,
+                sub_mid + Vec3::Y * 0.35,
+                sub_az + 0.7,
+                1.15 + 0.25 * sh,
+                1.05 + 0.25 * h2,
+                0.16,
+                leaf_col,
+                inner_ao * 0.92,
+                0.38,
+                0.16,
+                0.01,
+                0.49,
+                Vec3::new(0.0, 7.0, 0.0),
+            );
+        }
+        // Outer dome lobe cards
+        push_broadleaf_cross(
+            verts,
+            indices,
+            p2 + Vec3::Y * 0.45,
+            az + 0.5,
+            1.65,
+            1.45,
+            0.18,
+            leaf_col,
+            0.78,
+            0.35,
+            0.16,
+            0.01,
+            0.49,
+            Vec3::new(0.0, 7.0, 0.0),
+        );
+        push_broadleaf_cross(
+            verts,
+            indices,
+            p3 + Vec3::Y * 0.35,
+            az,
+            1.55 + 0.35 * h1,
+            1.45 + 0.35 * h2,
+            0.20,
+            leaf_col,
+            0.96,
+            0.48,
+            0.20,
+            0.01,
+            0.49,
+            Vec3::new(0.0, 7.0, 0.0),
+        );
+    }
+
+    // Broad central crown dome
+    let crown_top = trunk_pts[segs] + Vec3::Y * 2.5;
+    for ci in 0..4u32 {
+        let az = (ci as f32 / 4.0) * std::f32::consts::TAU;
+        let off = Vec3::new(az.cos() * 1.45, 0.35 * (ci as f32 % 2.0), az.sin() * 1.45);
+        push_broadleaf_cross(
+            verts,
+            indices,
+            crown_top + off,
+            az,
+            1.65,
+            1.55,
+            0.16,
+            leaf_col,
+            0.94,
+            0.44,
+            0.18,
+            0.01,
+            0.49,
+            Vec3::new(0.0, 7.0, 0.0),
+        );
+    }
+}
+
+fn push_material_sphere(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
+    const RINGS: u32 = 32;
+    const SEGS: u32 = 48;
+    const RADIUS: f32 = 1.6;
+    let base = verts.len() as u32;
+    for r in 0..=RINGS {
+        let v = r as f32 / RINGS as f32;
+        let phi = v * std::f32::consts::PI;
+        let (sp, cp) = phi.sin_cos();
+        for s in 0..=SEGS {
+            let u = s as f32 / SEGS as f32;
+            let theta = u * std::f32::consts::TAU;
+            let (st, ct) = theta.sin_cos();
+            let nx = sp * ct;
+            let ny = cp;
+            let nz = sp * st;
+            verts.push(FoliageVertex {
+                pos: [nx * RADIUS, ny * RADIUS, nz * RADIUS],
+                normal: [nx, ny, nz],
+                color_sway: [1.0, 1.0, 1.0, 0.0],
+                uv: [u, v],
+            });
+        }
+    }
+    let stride = SEGS + 1;
+    for r in 0..RINGS {
+        for s in 0..SEGS {
+            let a = base + r * stride + s;
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
 }
 
 fn push_light_orb_sphere(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
@@ -1814,6 +2454,139 @@ fn build_spruce_branch_texture() -> Vec<u8> {
     pixels
 }
 
+fn build_broadleaf_atlas_rgba() -> Vec<u8> {
+    let w = 512usize;
+    let h = 1024usize;
+    let mut px = vec![0u8; w * h * 4];
+
+    let mut set_px = |x: i32, y: i32, r: u8, g: u8, b: u8, a: u8| {
+        if x >= 0 && x < w as i32 && y >= 0 && y < h as i32 {
+            let i = (y as usize * w + x as usize) * 4;
+            if a >= px[i + 3] || a > 200 {
+                px[i] = r;
+                px[i + 1] = g;
+                px[i + 2] = b;
+                px[i + 3] = a;
+            }
+        }
+    };
+
+    // Helper: draw a woody stem segment
+    let draw_stem = |x0: f32,
+                     y0: f32,
+                     x1: f32,
+                     y1: f32,
+                     rad: f32,
+                     col: [u8; 3],
+                     set: &mut dyn FnMut(i32, i32, u8, u8, u8, u8)| {
+        let steps = ((x1 - x0).hypot(y1 - y0) * 1.5).max(8.0) as i32;
+        for s in 0..=steps {
+            let t = s as f32 / steps as f32;
+            let cx = x0 + (x1 - x0) * t;
+            let cy = y0 + (y1 - y0) * t;
+            let r = rad.max(1.0);
+            let ri = r.ceil() as i32;
+            for dy in -ri..=ri {
+                for dx in -ri..=ri {
+                    if (dx * dx + dy * dy) as f32 <= r * r {
+                        set(cx as i32 + dx, cy as i32 + dy, col[0], col[1], col[2], 255);
+                    }
+                }
+            }
+        }
+    };
+
+    // Top half (y in 0..512): dense Oak twig spray (dark woody stems + ~64 lobed oak leaves)
+    draw_stem(256.0, 490.0, 256.0, 50.0, 4.5, [52, 38, 28], &mut set_px);
+    for b in 0..7u32 {
+        let side = if b % 2 == 0 { -1.0_f32 } else { 1.0_f32 };
+        let by = 430.0 - (b as f32) * 56.0;
+        let bx1 = 256.0 + side * (115.0 + 42.0 * variant_hash(4001, b, 0));
+        let by1 = by - 48.0 - 25.0 * variant_hash(4001, b, 1);
+        draw_stem(256.0, by, bx1, by1, 2.8, [56, 40, 30], &mut set_px);
+    }
+    for li in 0..64u32 {
+        let h0 = variant_hash(4109, li, 0);
+        let h1 = variant_hash(4109, li, 1);
+        let h2 = variant_hash(4109, li, 2);
+        let h3 = variant_hash(4109, li, 3);
+        let ang = (li as f32) * 2.39996 + (h0 - 0.5) * 0.4;
+        let dist = 28.0 + 188.0 * h1.powf(0.62);
+        let cx = 256.0 + ang.cos() * dist;
+        let cy = 262.0 + ang.sin() * dist * 0.96;
+        let leaf_len = 28.0 + 20.0 * h2;
+        let leaf_wid = leaf_len * 0.62;
+        let (sa, ca) = (ang + (h3 - 0.5) * 0.6).sin_cos();
+        let shade = 0.72 + 0.28 * (dist / 220.0);
+        let ri = (leaf_len * 1.35) as i32;
+        for dy in -ri..=ri {
+            for dx in -ri..=ri {
+                let lx = dx as f32 * ca + dy as f32 * sa;
+                let ly = -dx as f32 * sa + dy as f32 * ca;
+                let nx = lx / leaf_len;
+                let ny = ly / leaf_wid;
+                let lobe = 1.0 + 0.26 * (nx * 9.5).sin();
+                let d2 = (nx * nx) + (ny * ny) / (lobe * lobe);
+                if d2 <= 1.0 {
+                    let vein = if ny.abs() < 0.08 { 1.18 } else { 1.0 };
+                    let r = ((52.0 + 26.0 * h2) * shade * vein).clamp(0.0, 255.0) as u8;
+                    let g = ((102.0 + 38.0 * h3) * shade * vein).clamp(0.0, 255.0) as u8;
+                    let b = ((30.0 + 14.0 * h0) * shade * vein).clamp(0.0, 255.0) as u8;
+                    set_px(cx as i32 + dx, cy as i32 + dy, r, g, b, 255);
+                }
+            }
+        }
+    }
+
+    // Bottom half (y in 512..1024): airy Silver Birch weeping spray (hanging twigs + ~82 serrated leaves)
+    for b in 0..5u32 {
+        let bx = 100.0 + (b as f32) * 78.0 + (variant_hash(5003, b, 0) - 0.5) * 28.0;
+        let by0 = 528.0 + 24.0 * variant_hash(5003, b, 1);
+        let bx1 = bx + (variant_hash(5003, b, 2) - 0.5) * 44.0;
+        let by1 = 985.0 - 45.0 * variant_hash(5003, b, 3);
+        draw_stem(bx, by0, bx1, by1, 1.8, [68, 58, 48], &mut set_px);
+    }
+    for li in 0..82u32 {
+        let h0 = variant_hash(5113, li, 0);
+        let h1 = variant_hash(5113, li, 1);
+        let h2 = variant_hash(5113, li, 2);
+        let h3 = variant_hash(5113, li, 3);
+        let twig = li % 5;
+        let bx = 100.0 + (twig as f32) * 78.0;
+        let t = (li / 5) as f32 / 16.0;
+        let side = if li % 2 == 0 { -1.0_f32 } else { 1.0_f32 };
+        let cx = bx + side * (16.0 + 36.0 * h0);
+        let cy = 548.0 + t * 410.0 + (h1 - 0.5) * 24.0;
+        let leaf_len = 22.0 + 14.0 * h2;
+        let leaf_wid = leaf_len * 0.66;
+        let ang = std::f32::consts::FRAC_PI_2 + side * (0.48 + 0.35 * h3);
+        let (sa, ca) = ang.sin_cos();
+        let shade = 0.78 + 0.22 * h1;
+        let ri = (leaf_len * 1.3) as i32;
+        for dy in -ri..=ri {
+            for dx in -ri..=ri {
+                let lx = dx as f32 * ca + dy as f32 * sa;
+                let ly = -dx as f32 * sa + dy as f32 * ca;
+                let nx = lx / leaf_len;
+                let ny = ly / leaf_wid;
+                let serrate = 1.0 + 0.12 * (nx * 24.0).sin();
+                let taper = (1.0 - nx.clamp(-1.0, 1.0) * 0.35).max(0.2);
+                let d2 = (nx * nx) + (ny * ny) / (taper * taper * serrate * serrate);
+                if d2 <= 1.0 {
+                    let vein = if ny.abs() < 0.08 { 1.15 } else { 1.0 };
+                    let r = ((88.0 + 34.0 * h2) * shade * vein).clamp(0.0, 255.0) as u8;
+                    let g = ((146.0 + 42.0 * h3) * shade * vein).clamp(0.0, 255.0) as u8;
+                    let b = ((40.0 + 18.0 * h0) * shade * vein).clamp(0.0, 255.0) as u8;
+                    set_px(cx as i32 + dx, cy as i32 + dy, r, g, b, 255);
+                }
+            }
+        }
+    }
+
+    px
+}
+
+#[allow(dead_code)]
 fn build_granite_rock_texture() -> Vec<u8> {
     let size = 512usize;
     let mut px = vec![0u8; size * size * 4];

@@ -145,7 +145,7 @@ void main() {
     }
 
     if (gid == 0u && pc.archetype == 0u) {
-        u_count.draw_count = 9u;
+        u_count.draw_count = 11u;
     }
 
     uint gx = gid % pc.grid_side;
@@ -323,16 +323,32 @@ void main() {
     }
 
     uint target_arch;
+    float arch_type_f;
     if (pc.archetype == 0u) {
-        if (dist < 58.0) {
+        float hs = hash21(cell_id + vec2(37.4, 91.2));
+        float sp_r = hash21(cell_id + vec2(73.1, 19.4));
+        float dec_clump = grove_noise(world_xz * 0.009 + vec2(15.2, 6.8));
+        if (h < 252.0 && slope < 0.28 && dist < 420.0 && sp_r < mix(0.08, 0.20, dec_clump)) {
+            target_arch = 9u;
+            arch_type_f = 1.0;
+            scale = mix(0.85, 1.30, hs);
+        } else if (h < 278.0 && slope < 0.34 && dist < 420.0 && sp_r >= 0.20 && sp_r < mix(0.32, 0.48, dec_clump)) {
+            target_arch = 10u;
+            arch_type_f = 2.0;
+            scale = mix(0.78, 1.25, hs);
+        } else if (dist < 58.0) {
             target_arch = uint(floor(hash21(cell_id + vec2(31.7, 11.9)) * 4.0)) & 3u;
+            arch_type_f = float(target_arch);
         } else if (dist < 210.0) {
             target_arch = 4u;
+            arch_type_f = float(target_arch);
         } else {
             target_arch = 5u;
+            arch_type_f = float(target_arch);
         }
     } else {
         target_arch = pc.archetype;
+        arch_type_f = float(target_arch);
     }
     uint local_idx = atomicAdd(u_indirect.cmds[target_arch].instanceCount, 1u);
     if (local_idx >= pc.max_per_type) {
@@ -341,7 +357,7 @@ void main() {
     }
 
     if (pc.archetype == 0u && target_arch < 5u) {
-        atomicMax(u_indirect.cmds[9u + target_arch].instanceCount, local_idx + 1u);
+        atomicMax(u_indirect.cmds[11u + target_arch].instanceCount, local_idx + 1u);
     }
 
     uint write_idx = target_arch * pc.max_per_type + local_idx;
@@ -354,5 +370,5 @@ void main() {
     }
 
     u_instances.instances[write_idx].pos_scale = vec4(world_xz.x, h + sink, world_xz.y, scale);
-    u_instances.instances[write_idx].rot_type_seed = vec4(yaw, float(target_arch), r, biome_var);
+    u_instances.instances[write_idx].rot_type_seed = vec4(yaw, arch_type_f, r, biome_var);
 }

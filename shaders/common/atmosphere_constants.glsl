@@ -1,5 +1,5 @@
 // Project Verugeng — Shared Hillaire (2020) atmosphere constants & helpers.
-// Must match `crate::gfx::gpu_types::AtmosphereUniforms` byte-for-byte (96 bytes).
+// Must match `crate::gfx::gpu_types::AtmosphereUniforms` byte-for-byte (128 bytes).
 
 #ifndef VERUGENG_ATMOSPHERE_CONSTANTS_GLSL
 #define VERUGENG_ATMOSPHERE_CONSTANTS_GLSL
@@ -14,6 +14,8 @@ layout(std140, set = 0, binding = 1) uniform AtmosphereUniforms {
     vec4 ground_albedo_and_exposure;    // xyz: albedo, w: exposure EV
     vec4 radii_km;                      // x: planet radius, y: atmosphere radius, z: debug, w: cloud boost
     vec4 weather_and_season;            // x: season (0..3), y: rain (0..1), z: snow (0..1), w: wetness (0..1)
+    vec4 tuning_a;                      // x: fog_density_scale, y: fog_height_bias, z: fog_blur_scale, w: cloud_coverage_offset
+    vec4 tuning_b;                      // x: cloud_speed_scale, y: water_ripple_scale, z: water_refl_scale, w: exposure_offset
 } u_atmo;
 
 vec2 ray_sphere_intersect(vec3 ro, vec3 rd, float r) {

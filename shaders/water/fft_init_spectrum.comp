@@ -1,0 +1,109 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2DArray o_h0;
+
+const float PI = 3.14159265359;
+const float TWO_PI = 6.28318530718;
+const float G = 9.81;
+const int N = 128;
+
+const float L_CASCADE[3] = float[3](240.0, 64.0, 12.0);
+const float K_MIN[3] = float[3](0.0001, 0.35, 2.2);
+const float K_MAX[3] = float[3](0.35, 2.2, 24.0);
+const float FETCH[3] = float[3](45000.0, 26700.0, 15000.0);
+const float DEPTH[3] = float[3](35.0, 20.0, 12.0);
+const float WIND_SPEED = 9.5;
+const float GAMMA = 3.3;
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+vec2 box_muller(vec2 seed) {
+    float u1 = max(hash12(seed), 1e-6);
+    float u2 = hash12(seed + vec2(17.31, 43.17));
+    float r = sqrt(-2.0 * log(u1));
+    float theta = TWO_PI * u2;
+    return vec2(r * cos(theta), r * sin(theta));
+}
+
+float tma_factor(float omega, float depth) {
+    float omega_h = omega * sqrt(depth / G);
+    if (omega_h <= 1.0) {
+        return 0.5 * omega_h * omega_h;
+    } else if (omega_h < 2.0) {
+        float t = 2.0 - omega_h;
+        return 1.0 - 0.5 * t * t;
+    }
+    return 1.0;
+}
+
+float jonswap_tma_spectrum(vec2 k_vec, int cascade) {
+    float k = length(k_vec);
+    if (k < K_MIN[cascade] || k > K_MAX[cascade] || k < 1e-5) {
+        return 0.0;
+    }
+
+    float depth = DEPTH[cascade];
+    float fetch = FETCH[cascade];
+    float th = tanh(min(k * depth, 20.0));
+    float omega = sqrt(G * k * th);
+    if (omega < 1e-5) {
+        return 0.0;
+    }
+
+    // JONSWAP peak frequency and Phillips-like alpha.
+    float omega_p = 22.0 * pow((G * G) / (WIND_SPEED * fetch), 1.0 / 3.0);
+    float alpha = 0.076 * pow((WIND_SPEED * WIND_SPEED) / (fetch * G), 0.22);
+    float sigma = (omega <= omega_p) ? 0.07 : 0.09;
+    float r = exp(-((omega - omega_p) * (omega - omega_p)) / max(2.0 * sigma * sigma * omega_p * omega_p, 1e-6));
+    float ratio = omega_p / omega;
+    float ratio4 = pow(ratio, 4.0);
+
+    float s_jonswap = (alpha * G * G) / pow(omega, 5.0) * exp(-1.25 * ratio4) * pow(GAMMA, r);
+    float s_tma = s_jonswap * tma_factor(omega, depth);
+
+    // Directional spreading centered along wind direction.
+    vec2 wind_dir = normalize(vec2(0.85, 0.52));
+    float cos_theta = dot(k_vec / k, wind_dir);
+    float spread = max(cos_theta, 0.0);
+    float dir_weight = (2.0 / PI) * mix(0.20, 1.0, pow(spread, 2.0));
+
+    // Convert frequency spectrum S(omega) to 2D wavenumber density using Jacobian d(omega)/dk / k.
+    float sech = 1.0 / max(cosh(min(k * depth, 20.0)), 1.0);
+    float d_omega_dk = (G * (th + k * depth * sech * sech)) / max(2.0 * omega, 1e-5);
+    float dk = TWO_PI / L_CASCADE[cascade];
+    float density = s_tma * dir_weight * (d_omega_dk / max(k, 1e-5)) * (dk * dk);
+
+    // Gentle high-frequency capillary damping so waves stay crisp and finite in RGBA16F.
+    float damp = exp(-k * k * 0.0004);
+    float amp = sqrt(max(density * damp * 0.5, 0.0));
+    return clamp(amp, 0.0, 4.0);
+}
+
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID.xyz);
+    if (id.x >= N || id.y >= N || id.z >= 3) {
+        return;
+    }
+
+    int cascade = id.z;
+    float L = L_CASCADE[cascade];
+    vec2 n_pos = vec2(float(id.x - N / 2), float(id.y - N / 2));
+    vec2 k_vec = n_pos * (TWO_PI / L);
+
+    float amp_pos = jonswap_tma_spectrum(k_vec, cascade);
+    float amp_neg = jonswap_tma_spectrum(-k_vec, cascade);
+
+    vec2 g_pos = box_muller(vec2(id.xy) + vec2(float(cascade) * 131.7, float(cascade) * 73.1));
+    vec2 g_neg = box_muller(vec2(N - id.x, N - id.y) + vec2(float(cascade) * 131.7, float(cascade) * 73.1));
+
+    vec2 h0_pos = g_pos * amp_pos;
+    vec2 h0_neg = vec2(g_neg.x, -g_neg.y) * amp_neg;
+
+    imageStore(o_h0, id, vec4(h0_pos, h0_neg));
+}

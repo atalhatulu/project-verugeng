@@ -21,6 +21,7 @@ pub enum KeyAction {
     ToggleCursorLock,
     ToggleHud,
     ToggleMenu,
+    ToggleTuningMenu,
     ReloadShaders,
     ScreenshotClipboard,
 }
@@ -30,7 +31,9 @@ pub struct InputState {
     keys: HashSet<KeyCode>,
     pub cursor_locked: bool,
     pub cursor_pos: (f32, f32),
+    left_mouse_down: bool,
     right_mouse_down: bool,
+    wheel_delta: f32,
     mouse_delta: (f32, f32),
     last_space_press: Option<Instant>,
     pending_jump: bool,
@@ -75,6 +78,9 @@ impl InputState {
                         }
                         KeyCode::KeyM => {
                             return KeyAction::ToggleMenu;
+                        }
+                        KeyCode::F7 => {
+                            return KeyAction::ToggleTuningMenu;
                         }
                         KeyCode::KeyC | KeyCode::F6 => {
                             scene.dof_enabled = !scene.dof_enabled;
@@ -126,7 +132,10 @@ impl InputState {
     /// Returns `true` if the left click requests locking the cursor.
     pub fn on_mouse_button(&mut self, button: MouseButton, state: ElementState) -> bool {
         match button {
-            MouseButton::Left => state == ElementState::Pressed && !self.cursor_locked,
+            MouseButton::Left => {
+                self.left_mouse_down = state == ElementState::Pressed;
+                state == ElementState::Pressed && !self.cursor_locked
+            }
             MouseButton::Right => {
                 self.right_mouse_down = state == ElementState::Pressed;
                 false
@@ -135,8 +144,12 @@ impl InputState {
         }
     }
 
+    pub fn on_mouse_wheel(&mut self, delta_lines: f32) {
+        self.wheel_delta += delta_lines;
+    }
+
     pub fn on_mouse_motion(&mut self, dx: f64, dy: f64) {
-        if self.cursor_locked || self.right_mouse_down {
+        if self.cursor_locked || self.right_mouse_down || self.left_mouse_down {
             self.mouse_delta.0 += dx as f32;
             self.mouse_delta.1 += dy as f32;
         }
@@ -149,55 +162,76 @@ impl InputState {
     pub fn apply_to_scene(&mut self, scene: &mut SceneState, dt_sec: f32) {
         let (dx, dy) = self.mouse_delta;
         self.mouse_delta = (0.0, 0.0);
-        if dx != 0.0 || dy != 0.0 {
-            let zoom_sens = 1.0 - 0.65 * scene.camera.zoom_factor.clamp(0.0, 1.0);
-            scene.camera.rotate(
-                dx * MOUSE_SENSITIVITY_RAD_PER_PX * zoom_sens,
-                -dy * MOUSE_SENSITIVITY_RAD_PER_PX * zoom_sens,
+        let wheel = self.wheel_delta;
+        self.wheel_delta = 0.0;
+
+        if scene.tree_lab_mode {
+            if dx != 0.0 || dy != 0.0 {
+                scene.lab.yaw_rad -= dx * 0.008;
+                scene.lab.pitch_rad = (scene.lab.pitch_rad + dy * 0.006).clamp(-1.1, 1.25);
+            }
+            if wheel != 0.0 {
+                scene.lab.distance = (scene.lab.distance - wheel * 0.8).clamp(1.2, 28.0);
+            }
+            scene.lab.sync_camera(&mut scene.camera);
+        } else {
+            if dx != 0.0 || dy != 0.0 {
+                let zoom_sens = 1.0 - 0.65 * scene.camera.zoom_factor.clamp(0.0, 1.0);
+                scene.camera.rotate(
+                    dx * MOUSE_SENSITIVITY_RAD_PER_PX * zoom_sens,
+                    -dy * MOUSE_SENSITIVITY_RAD_PER_PX * zoom_sens,
+                );
+            }
+
+            let mut forward = 0.0;
+            let mut right = 0.0;
+            if self.keys.contains(&KeyCode::KeyW) {
+                forward += 1.0;
+            }
+            if self.keys.contains(&KeyCode::KeyS) {
+                forward -= 1.0;
+            }
+            if self.keys.contains(&KeyCode::KeyD) {
+                right += 1.0;
+            }
+            if self.keys.contains(&KeyCode::KeyA) {
+                right -= 1.0;
+            }
+
+            let jump_held = self.keys.contains(&KeyCode::Space);
+            let jump_just_pressed = self.pending_jump;
+            self.pending_jump = false;
+            let crouch_held = self.keys.contains(&KeyCode::ControlLeft)
+                || self.keys.contains(&KeyCode::ControlRight);
+            let sprint_held =
+                self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
+            let zoom_held = self.keys.contains(&KeyCode::KeyZ);
+
+            let ground_y = if matches!(
+                scene.environment_mode,
+                crate::scene::asset::EnvironmentMode::Empty { .. }
+            ) {
+                0.0
+            } else {
+                scene
+                    .terrain_heights
+                    .sample_height_m(scene.camera.position.x, scene.camera.position.z)
+            };
+
+            scene.camera.step_movement(
+                MovementInput {
+                    forward,
+                    right,
+                    jump_held,
+                    jump_just_pressed,
+                    crouch_held,
+                    sprint_held,
+                    zoom_held,
+                },
+                ground_y,
+                dt_sec,
             );
         }
-
-        let mut forward = 0.0;
-        let mut right = 0.0;
-        if self.keys.contains(&KeyCode::KeyW) {
-            forward += 1.0;
-        }
-        if self.keys.contains(&KeyCode::KeyS) {
-            forward -= 1.0;
-        }
-        if self.keys.contains(&KeyCode::KeyD) {
-            right += 1.0;
-        }
-        if self.keys.contains(&KeyCode::KeyA) {
-            right -= 1.0;
-        }
-
-        let jump_held = self.keys.contains(&KeyCode::Space);
-        let jump_just_pressed = self.pending_jump;
-        self.pending_jump = false;
-        let crouch_held =
-            self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
-        let sprint_held =
-            self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
-        let zoom_held = self.keys.contains(&KeyCode::KeyZ);
-
-        let ground_y = scene
-            .terrain_heights
-            .sample_height_m(scene.camera.position.x, scene.camera.position.z);
-
-        scene.camera.step_movement(
-            MovementInput {
-                forward,
-                right,
-                jump_held,
-                jump_just_pressed,
-                crouch_held,
-                sprint_held,
-                zoom_held,
-            },
-            ground_y,
-            dt_sec,
-        );
 
         let mut d_az = 0.0;
         let mut d_el = 0.0;

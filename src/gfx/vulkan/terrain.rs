@@ -21,6 +21,14 @@ const HEIGHTMAP_COMP_SPV: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/shaders/terrain/heightmap.comp.spv"
 ));
+const DROPLET_SYNC_COMP_SPV: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shaders/terrain/droplet_sync.comp.spv"
+));
+const DROPLET_ERODE_COMP_SPV: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shaders/terrain/droplet_erode.comp.spv"
+));
 const ERODE_COMP_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/terrain/erode.comp.spv"));
 const NORMAL_WEAR_COMP_SPV: &[u8] = include_bytes!(concat!(
@@ -35,6 +43,15 @@ const CLIPMAP_FRAG_SPV: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/shaders/terrain/clipmap.frag.spv"
 ));
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DropletPush {
+    batch_seed: u32,
+    droplet_count: u32,
+    map_size: u32,
+    water_level_m: f32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -683,8 +700,9 @@ impl TerrainSystem {
         }
     }
 
-    /// Runs one-time GPU heightmap generation, static thermal erosion, normal/wear bake,
-    /// and a single startup readback for walking/jumping ground contact.
+    /// Runs one-time GPU heightmap generation, hybrid GPU hydraulic droplet erosion (Beyer 2015),
+    /// thermal talus erosion, normal/wear bake, and a single startup readback.
+    #[allow(clippy::too_many_arguments)]
     pub fn generate_and_readback_heights(
         &mut self,
         device: &ash::Device,
@@ -693,6 +711,8 @@ impl TerrainSystem {
         allocator: &mut Allocator,
         budget: &mut VramBudgetTracker,
         erosion_iterations: u32,
+        world_seed: u64,
+        water_level_m: f32,
     ) -> Result<TerrainHeightField, EngineError> {
         let byte_count = (HEIGHTMAP_RES as u64) * (HEIGHTMAP_RES as u64) * 4;
         let mut readback = GpuBuffer::new_host_visible(
@@ -704,6 +724,144 @@ impl TerrainSystem {
             vk::BufferUsageFlags::TRANSFER_DST,
             VramCategory::Misc,
         )?;
+        // Temporary 16 MiB fixed-point height + delta buffers for deterministic atomic hydraulic
+        // droplet erosion (destroyed after bake).
+        let mut droplet_buf = GpuBuffer::new_host_visible(
+            device,
+            allocator,
+            budget,
+            "terrain_droplet_fixed_tmp",
+            byte_count,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            VramCategory::Misc,
+        )?;
+        let mut droplet_delta_buf = GpuBuffer::new_host_visible(
+            device,
+            allocator,
+            budget,
+            "terrain_droplet_delta_tmp",
+            byte_count,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            VramCategory::Misc,
+        )?;
+
+        let sync_set_layout = create_set_layout(
+            device,
+            &[
+                binding(
+                    0,
+                    vk::DescriptorType::STORAGE_IMAGE,
+                    vk::ShaderStageFlags::COMPUTE,
+                ),
+                binding(
+                    1,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    vk::ShaderStageFlags::COMPUTE,
+                ),
+                binding(
+                    2,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    vk::ShaderStageFlags::COMPUTE,
+                ),
+            ],
+        )?;
+        let sync_pipe_layout = create_pipe_layout(
+            device,
+            sync_set_layout,
+            &[vk::PushConstantRange {
+                stage_flags: vk::ShaderStageFlags::COMPUTE,
+                offset: 0,
+                size: 4,
+            }],
+        )?;
+        let sync_pipe = create_compute_pipeline(device, sync_pipe_layout, DROPLET_SYNC_COMP_SPV)?;
+
+        let drop_set_layout = create_set_layout(
+            device,
+            &[
+                binding(
+                    0,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    vk::ShaderStageFlags::COMPUTE,
+                ),
+                binding(
+                    1,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    vk::ShaderStageFlags::COMPUTE,
+                ),
+            ],
+        )?;
+        let drop_pipe_layout = create_pipe_layout(
+            device,
+            drop_set_layout,
+            &[vk::PushConstantRange {
+                stage_flags: vk::ShaderStageFlags::COMPUTE,
+                offset: 0,
+                size: std::mem::size_of::<DropletPush>() as u32,
+            }],
+        )?;
+        let drop_pipe = create_compute_pipeline(device, drop_pipe_layout, DROPLET_ERODE_COMP_SPV)?;
+
+        let tmp_pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_IMAGE,
+                descriptor_count: 2,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 6,
+            },
+        ];
+        let tmp_pool = unsafe {
+            device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(4)
+                    .pool_sizes(&tmp_pool_sizes),
+                None,
+            )
+        }
+        .map_err(|e| EngineError::Vulkan(format!("create droplet desc pool failed: {e}")))?;
+        let sync_set = alloc_set(device, tmp_pool, sync_set_layout)?;
+        let drop_set = alloc_set(device, tmp_pool, drop_set_layout)?;
+        let sync_img_info = [vk::DescriptorImageInfo::default()
+            .image_view(self.heightmap_a.view)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let drop_buf_info = [vk::DescriptorBufferInfo::default()
+            .buffer(droplet_buf.buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let delta_buf_info = [vk::DescriptorBufferInfo::default()
+            .buffer(droplet_delta_buf.buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let tmp_writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(sync_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&sync_img_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(sync_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&drop_buf_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(sync_set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&delta_buf_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(drop_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&drop_buf_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(drop_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&delta_buf_info),
+        ];
+        unsafe { device.update_descriptor_sets(&tmp_writes, &[]) };
         let noise_bytes = build_terrain_noise_lut();
         let mut noise_staging = GpuBuffer::new_host_visible(
             device,
@@ -830,12 +988,159 @@ impl TerrainSystem {
             device.cmd_dispatch(cmd, groups, groups, 1);
         }
 
+        // Hybrid GPU Hydraulic Droplet Erosion (Beyer 2015): 16 batches x 25,000 = 400,000 droplets.
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.heightmap_a.image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::GENERAL,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_READ,
+        );
+        let dir_to_buf: u32 = 0;
+        unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, sync_pipe);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                sync_pipe_layout,
+                0,
+                &[sync_set],
+                &[],
+            );
+            device.cmd_push_constants(
+                cmd,
+                sync_pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&dir_to_buf),
+            );
+            device.cmd_dispatch(cmd, groups, groups, 1);
+        }
+
+        let buf_barrier = |src_access: vk::AccessFlags2, dst_access: vk::AccessFlags2| {
+            let mem = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(src_access)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(dst_access)];
+            unsafe {
+                device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&mem),
+                );
+            }
+        };
+        buf_barrier(
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+        );
+
+        unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, drop_pipe);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                drop_pipe_layout,
+                0,
+                &[drop_set],
+                &[],
+            );
+        }
+        const DROPLET_BATCHES: u32 = 16;
+        const DROPLETS_PER_BATCH: u32 = 25_000;
+        let base_seed = (world_seed as u32) ^ ((world_seed >> 32) as u32).wrapping_mul(0x9E37_79B9);
+        let dir_apply_delta: u32 = 2;
+        for batch in 0..DROPLET_BATCHES {
+            let batch_seed =
+                base_seed.wrapping_add(batch.wrapping_add(1).wrapping_mul(0x85EB_CA6B));
+            let push = DropletPush {
+                batch_seed,
+                droplet_count: DROPLETS_PER_BATCH,
+                map_size: HEIGHTMAP_RES,
+                water_level_m,
+            };
+            unsafe {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, drop_pipe);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    drop_pipe_layout,
+                    0,
+                    &[drop_set],
+                    &[],
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    drop_pipe_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&push),
+                );
+                device.cmd_dispatch(cmd, DROPLETS_PER_BATCH.div_ceil(64), 1, 1);
+            }
+            buf_barrier(
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            );
+            // Apply accumulated batch deltas deterministically and zero delta buffer.
+            unsafe {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, sync_pipe);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    sync_pipe_layout,
+                    0,
+                    &[sync_set],
+                    &[],
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    sync_pipe_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&dir_apply_delta),
+                );
+                device.cmd_dispatch(cmd, groups, groups, 1);
+            }
+            buf_barrier(
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            );
+        }
+
+        let dir_to_img: u32 = 1;
+        unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, sync_pipe);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                sync_pipe_layout,
+                0,
+                &[sync_set],
+                &[],
+            );
+            device.cmd_push_constants(
+                cmd,
+                sync_pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&dir_to_img),
+            );
+            device.cmd_dispatch(cmd, groups, groups, 1);
+        }
+
         let mut src_is_a = true;
-        // Keep even iteration count so final result always lands in heightmap_a.
-        let iters = if erosion_iterations.is_multiple_of(2) {
-            erosion_iterations
+        // Run 28 thermal talus iterations so hydraulic gullies stay crisp.
+        let thermal_iters = erosion_iterations.min(28);
+        let iters = if thermal_iters.is_multiple_of(2) {
+            thermal_iters
         } else {
-            erosion_iterations + 1
+            thermal_iters + 1
         };
 
         for _ in 0..iters {
@@ -991,6 +1296,17 @@ impl TerrainSystem {
 
         let samples: Vec<f32> =
             readback.read_slice_f32((HEIGHTMAP_RES * HEIGHTMAP_RES) as usize)?;
+        unsafe {
+            device.destroy_pipeline(drop_pipe, None);
+            device.destroy_pipeline_layout(drop_pipe_layout, None);
+            device.destroy_descriptor_set_layout(drop_set_layout, None);
+            device.destroy_pipeline(sync_pipe, None);
+            device.destroy_pipeline_layout(sync_pipe_layout, None);
+            device.destroy_descriptor_set_layout(sync_set_layout, None);
+            device.destroy_descriptor_pool(tmp_pool, None);
+        }
+        droplet_delta_buf.destroy(device, allocator, budget);
+        droplet_buf.destroy(device, allocator, budget);
         noise_staging.destroy(device, allocator, budget);
         readback.destroy(device, allocator, budget);
 

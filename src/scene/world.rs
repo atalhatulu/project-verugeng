@@ -17,6 +17,7 @@ pub struct PointLight {
     pub radius: f32,
     pub color: glam::Vec3,
     pub intensity: f32,
+    pub ground_offset_y: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -184,6 +185,263 @@ impl CloudCoverPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TuningParams {
+    pub fog_density_scale: f32,
+    pub fog_height_bias: f32,
+    pub fog_blur_scale: f32,
+    pub cloud_coverage_offset: f32,
+    pub cloud_speed_scale: f32,
+    pub water_ripple_scale: f32,
+    pub water_refl_scale: f32,
+    pub exposure_offset: f32,
+}
+
+impl Default for TuningParams {
+    fn default() -> Self {
+        Self {
+            fog_density_scale: 1.0,
+            fog_height_bias: 0.0,
+            fog_blur_scale: 1.0,
+            cloud_coverage_offset: 0.0,
+            cloud_speed_scale: 1.0,
+            water_ripple_scale: 1.0,
+            water_refl_scale: 1.0,
+            exposure_offset: 0.0,
+        }
+    }
+}
+
+impl TuningParams {
+    pub fn clamp_all(&mut self) {
+        self.fog_density_scale = self.fog_density_scale.clamp(0.0, 3.0);
+        self.fog_height_bias = self.fog_height_bias.clamp(-60.0, 80.0);
+        self.fog_blur_scale = self.fog_blur_scale.clamp(0.0, 2.0);
+        self.cloud_coverage_offset = self.cloud_coverage_offset.clamp(-0.4, 0.5);
+        self.cloud_speed_scale = self.cloud_speed_scale.clamp(0.0, 4.0);
+        self.water_ripple_scale = self.water_ripple_scale.clamp(0.2, 2.5);
+        self.water_refl_scale = self.water_refl_scale.clamp(0.2, 1.8);
+        self.exposure_offset = self.exposure_offset.clamp(-2.0, 2.0);
+    }
+
+    pub fn to_cfg_string(&self) -> String {
+        format!(
+            "fog_density_scale={:.3}\n\
+fog_height_bias={:.3}\n\
+fog_blur_scale={:.3}\n\
+cloud_coverage_offset={:.3}\n\
+cloud_speed_scale={:.3}\n\
+water_ripple_scale={:.3}\n\
+water_refl_scale={:.3}\n\
+exposure_offset={:.3}\n",
+            self.fog_density_scale,
+            self.fog_height_bias,
+            self.fog_blur_scale,
+            self.cloud_coverage_offset,
+            self.cloud_speed_scale,
+            self.water_ripple_scale,
+            self.water_refl_scale,
+            self.exposure_offset
+        )
+    }
+
+    pub fn from_cfg_str(raw: &str) -> Self {
+        let mut out = Self::default();
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=')
+                && let Ok(val) = v.trim().parse::<f32>()
+                && val.is_finite()
+            {
+                match k.trim() {
+                    "fog_density_scale" => out.fog_density_scale = val,
+                    "fog_height_bias" => out.fog_height_bias = val,
+                    "fog_blur_scale" => out.fog_blur_scale = val,
+                    "cloud_coverage_offset" => out.cloud_coverage_offset = val,
+                    "cloud_speed_scale" => out.cloud_speed_scale = val,
+                    "water_ripple_scale" => out.water_ripple_scale = val,
+                    "water_refl_scale" => out.water_refl_scale = val,
+                    "exposure_offset" => out.exposure_offset = val,
+                    _ => {}
+                }
+            }
+        }
+        out.clamp_all();
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LabItem {
+    #[default]
+    MatGranite,
+    MatTundra,
+    MatScree,
+    MatBark,
+    MatFloor,
+    MatSnow,
+    MatSlate,
+    MatHeather,
+    SpruceLod0,
+    SpruceLod1,
+    SpruceLod2,
+    AncientOak,
+    SilverBirch,
+    GraniteRock,
+    NordicShrub,
+    MeadowGrass,
+}
+
+impl LabItem {
+    pub const ALL: [LabItem; 16] = [
+        Self::MatGranite,
+        Self::MatTundra,
+        Self::MatScree,
+        Self::MatBark,
+        Self::MatFloor,
+        Self::MatSnow,
+        Self::MatSlate,
+        Self::MatHeather,
+        Self::SpruceLod0,
+        Self::SpruceLod1,
+        Self::SpruceLod2,
+        Self::AncientOak,
+        Self::SilverBirch,
+        Self::GraniteRock,
+        Self::NordicShrub,
+        Self::MeadowGrass,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MatGranite => "MAT GRANITE",
+            Self::MatTundra => "MAT TUNDRA",
+            Self::MatScree => "MAT SCREE",
+            Self::MatBark => "MAT BARK",
+            Self::MatFloor => "MAT FLOOR",
+            Self::MatSnow => "MAT SNOW",
+            Self::MatSlate => "MAT SLATE",
+            Self::MatHeather => "MAT HEATHER",
+            Self::SpruceLod0 => "SPRUCE LOD0",
+            Self::SpruceLod1 => "SPRUCE LOD1",
+            Self::SpruceLod2 => "SPRUCE LOD2",
+            Self::AncientOak => "ANCIENT OAK",
+            Self::SilverBirch => "SILVER BIRCH",
+            Self::GraniteRock => "GRANITE ROCK",
+            Self::NordicShrub => "NORDIC SHRUB",
+            Self::MeadowGrass => "MEADOW GRASS",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&it| it == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&it| it == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    pub fn pbr_layer(self) -> Option<u32> {
+        match self {
+            Self::MatGranite => Some(0),
+            Self::MatTundra => Some(1),
+            Self::MatScree => Some(2),
+            Self::MatBark => Some(3),
+            Self::MatFloor => Some(4),
+            Self::MatSnow => Some(5),
+            Self::MatSlate => Some(6),
+            Self::MatHeather => Some(7),
+            _ => None,
+        }
+    }
+
+    pub fn center_y(self) -> f32 {
+        match self {
+            Self::MatGranite
+            | Self::MatTundra
+            | Self::MatScree
+            | Self::MatBark
+            | Self::MatFloor
+            | Self::MatSnow
+            | Self::MatSlate
+            | Self::MatHeather => 2.0,
+            Self::SpruceLod0 | Self::SpruceLod1 | Self::SpruceLod2 | Self::SilverBirch => 5.8,
+            Self::AncientOak => 5.0,
+            Self::GraniteRock => 1.1,
+            Self::NordicShrub | Self::MeadowGrass => 0.6,
+        }
+    }
+
+    pub fn default_distance(self) -> f32 {
+        match self {
+            Self::MatGranite
+            | Self::MatTundra
+            | Self::MatScree
+            | Self::MatBark
+            | Self::MatFloor
+            | Self::MatSnow
+            | Self::MatSlate
+            | Self::MatHeather => 4.8,
+            Self::SpruceLod0
+            | Self::SpruceLod1
+            | Self::SpruceLod2
+            | Self::AncientOak
+            | Self::SilverBirch => 16.0,
+            Self::GraniteRock => 5.2,
+            Self::NordicShrub => 3.4,
+            Self::MeadowGrass => 2.4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LabInspectorState {
+    pub item: LabItem,
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub distance: f32,
+    pub auto_spin: bool,
+}
+
+impl Default for LabInspectorState {
+    fn default() -> Self {
+        Self {
+            item: LabItem::MatGranite,
+            yaw_rad: 0.45,
+            pitch_rad: 0.22,
+            distance: 4.8,
+            auto_spin: false,
+        }
+    }
+}
+
+impl LabInspectorState {
+    pub fn select(&mut self, item: LabItem) {
+        self.item = item;
+        self.distance = item.default_distance();
+    }
+
+    pub fn sync_camera(&self, cam: &mut FreeCamera) {
+        let target = glam::Vec3::new(0.0, self.item.center_y(), 0.0);
+        let cp = self.pitch_rad.cos();
+        let offset = glam::Vec3::new(
+            cp * self.yaw_rad.sin(),
+            self.pitch_rad.sin(),
+            cp * self.yaw_rad.cos(),
+        ) * self.distance;
+        cam.position = target + offset;
+        let to_target = (target - cam.position).normalize_or_zero();
+        cam.yaw_rad = to_target.x.atan2(-to_target.z);
+        cam.pitch_rad = to_target.y.clamp(-1.0, 1.0).asin();
+        cam.mode = crate::scene::camera::MovementMode::Flying;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SceneState {
     pub camera: FreeCamera,
@@ -195,10 +453,14 @@ pub struct SceneState {
     pub show_terrain: bool,
     pub show_foliage: bool,
     pub tree_lab_mode: bool,
+    pub lab: LabInspectorState,
     pub dof_enabled: bool,
     pub enable_physics_sim: bool,
     pub show_hud: bool,
     pub show_menu: bool,
+    pub show_tuning_menu: bool,
+    pub tuning: TuningParams,
+    pub tuning_status: String,
     pub show_crosshair: bool,
     pub wireframe_mode: bool,
     pub wind_storm_mode: bool,
@@ -214,6 +476,7 @@ pub struct SceneState {
     pub hovered_light: Option<usize>,
     pub held_light: Option<usize>,
     pub held_light_dist: f32,
+    pub environment_mode: crate::scene::asset::EnvironmentMode,
     pub time_of_day_hours: f64,
     pub time_speed_index: usize,
     pub orbit_auto_enabled: bool,
@@ -237,10 +500,14 @@ impl SceneState {
             show_terrain: true,
             show_foliage: true,
             tree_lab_mode: false,
+            lab: LabInspectorState::default(),
             dof_enabled: false,
             enable_physics_sim: false,
             show_hud: true,
             show_menu: false,
+            show_tuning_menu: false,
+            tuning: TuningParams::default(),
+            tuning_status: String::new(),
             show_crosshair: true,
             wireframe_mode: false,
             wind_storm_mode: false,
@@ -256,6 +523,7 @@ impl SceneState {
             hovered_light: None,
             held_light: None,
             held_light_dist: 3.0,
+            environment_mode: crate::scene::asset::EnvironmentMode::Procedural,
             time_of_day_hours: INITIAL_TIME_OF_DAY_HOURS,
             time_speed_index: 0,
             orbit_auto_enabled: true,
@@ -295,6 +563,7 @@ impl SceneState {
             radius,
             color,
             intensity,
+            ground_offset_y: None,
         });
         self.point_lights_enabled = true;
     }
@@ -400,7 +669,7 @@ impl SceneState {
     }
 
     pub fn is_dof_active(&self) -> bool {
-        self.tree_lab_mode || self.dof_enabled
+        self.dof_enabled
     }
 
     pub fn set_tree_lab_mode(&mut self, enabled: bool) {
@@ -409,10 +678,7 @@ impl SceneState {
         self.show_terrain = !enabled;
         self.show_foliage = true;
         if enabled {
-            self.camera.position = glam::Vec3::new(0.0, 5.5, 23.0);
-            self.camera.yaw_rad = 0.0;
-            self.camera.pitch_rad = -2.0_f32.to_radians();
-            self.camera.mode = crate::scene::camera::MovementMode::Flying;
+            self.lab.sync_camera(&mut self.camera);
         }
     }
 
@@ -423,32 +689,68 @@ impl SceneState {
         }
     }
 
+    /// Applies terrain config, world seed, and `PointLight` entities from a parsed `SceneAsset`.
+    pub fn apply_terrain_scene_asset(&mut self, asset: &crate::scene::asset::SceneAsset) {
+        use crate::scene::asset::ComponentData;
+
+        if let Some(t) = asset.terrain.as_ref() {
+            self.terrain.seed = t.seed;
+            self.terrain.clipmap_rings = t.clipmap_rings;
+            self.terrain.ring_grid_size = t.ring_grid_size;
+            self.terrain.base_cell_size_m = t.base_cell_size_m;
+            self.terrain.max_elevation_m = t.max_elevation_m;
+            self.terrain.water_level_m = t.water_level_m;
+            self.terrain.static_erosion_iterations = t.static_erosion_iterations;
+        }
+        let mut lights = Vec::new();
+        for ent in &asset.entities {
+            let mut pos = glam::Vec3::ZERO;
+            let mut light_opt = None;
+            for comp in &ent.components {
+                match comp {
+                    ComponentData::Transform(tr) => pos = glam::Vec3::from_array(tr.position),
+                    ComponentData::PointLight {
+                        color,
+                        intensity,
+                        radius,
+                        ground_relative_y,
+                    } => {
+                        light_opt = Some((*color, *intensity, *radius, *ground_relative_y));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((color, intensity, radius, ground_relative_y)) = light_opt {
+                lights.push(PointLight {
+                    position: pos,
+                    radius,
+                    color: glam::Vec3::from_array(color),
+                    intensity,
+                    ground_offset_y: if ground_relative_y { Some(pos.y) } else { None },
+                });
+            }
+        }
+        if !lights.is_empty() {
+            self.point_lights = lights;
+        }
+    }
+
     pub fn set_terrain_heights(&mut self, heights: TerrainHeightField) {
         self.terrain_heights = heights;
-        if self.point_lights.is_empty() {
-            let fg_y = self.terrain_heights.sample_height_m(-89.0, 307.0);
-            let shore_y = self.terrain_heights.sample_height_m(-72.0, 280.0);
-            let head_y = self.terrain_heights.sample_height_m(-18.0, 165.0);
-            self.point_lights.push(PointLight {
-                position: glam::Vec3::new(-89.0, fg_y + 1.15, 307.0),
-                radius: 24.0,
-                color: glam::Vec3::new(1.0, 0.94, 0.82),
-                intensity: 18.0,
-            });
-            self.point_lights.push(PointLight {
-                position: glam::Vec3::new(-72.0, shore_y + 0.75, 280.0),
-                radius: 22.0,
-                color: glam::Vec3::new(1.0, 0.45, 0.12),
-                intensity: 16.0,
-            });
-            self.point_lights.push(PointLight {
-                position: glam::Vec3::new(-18.0, head_y + 2.0, 165.0),
-                radius: 36.0,
-                color: glam::Vec3::new(0.48, 0.86, 1.0),
-                intensity: 28.0,
-            });
+        for light in &mut self.point_lights {
+            if let Some(offset_y) = light.ground_offset_y {
+                light.position.y = self
+                    .terrain_heights
+                    .sample_height_m(light.position.x, light.position.z)
+                    + offset_y;
+            }
         }
-        if self.tree_lab_mode {
+        if self.tree_lab_mode
+            || matches!(
+                self.environment_mode,
+                crate::scene::asset::EnvironmentMode::Empty { .. }
+            )
+        {
             return;
         }
         let ground_y = self
@@ -503,6 +805,9 @@ impl SceneState {
             self.ground_wetness = (self.ground_wetness - wet_rate).max(target_wet);
         }
 
+        if self.tree_lab_mode && self.lab.auto_spin {
+            self.lab.yaw_rad += 0.45 * dt_f;
+        }
         if self.orbit_auto_enabled {
             let hours_delta = dt * self.time_speed_multiplier() * (24.0 / GAME_DAY_SECONDS);
             self.time_of_day_hours = (self.time_of_day_hours + hours_delta).rem_euclid(24.0);
@@ -546,6 +851,7 @@ mod tests {
             radius: 20.0,
             color: glam::Vec3::ONE,
             intensity: 15.0,
+            ground_offset_y: None,
         });
 
         let hit = s.raycast_point_light(INTERACT_RANGE_M);
@@ -576,6 +882,7 @@ mod tests {
             radius: 20.0,
             color: glam::Vec3::ONE,
             intensity: 15.0,
+            ground_offset_y: None,
         });
 
         s.update_interaction(true, 0.1);
@@ -608,5 +915,59 @@ mod tests {
         s.set_season(Season::Winter);
         assert_eq!(s.rain_intensity, 0.0);
         assert!(s.snow_intensity > 0.7);
+    }
+
+    #[test]
+    fn tuning_params_defaults_and_cfg_round_trip() {
+        let def = TuningParams::default();
+        assert_eq!(def.fog_density_scale, 1.0);
+        assert_eq!(def.fog_height_bias, 0.0);
+        assert_eq!(def.fog_blur_scale, 1.0);
+        assert_eq!(def.cloud_coverage_offset, 0.0);
+        assert_eq!(def.cloud_speed_scale, 1.0);
+        assert_eq!(def.water_ripple_scale, 1.0);
+        assert_eq!(def.water_refl_scale, 1.0);
+        assert_eq!(def.exposure_offset, 0.0);
+
+        let custom = TuningParams {
+            fog_density_scale: 1.75,
+            fog_height_bias: -15.0,
+            fog_blur_scale: 0.4,
+            cloud_coverage_offset: 0.25,
+            cloud_speed_scale: 2.5,
+            water_ripple_scale: 1.6,
+            water_refl_scale: 0.8,
+            exposure_offset: -0.3,
+        };
+        let parsed = TuningParams::from_cfg_str(&custom.to_cfg_string());
+        assert!((parsed.fog_density_scale - 1.75).abs() < 1e-3);
+        assert!((parsed.fog_height_bias + 15.0).abs() < 1e-3);
+        assert!((parsed.fog_blur_scale - 0.4).abs() < 1e-3);
+        assert!((parsed.cloud_coverage_offset - 0.25).abs() < 1e-3);
+        assert!((parsed.cloud_speed_scale - 2.5).abs() < 1e-3);
+        assert!((parsed.water_ripple_scale - 1.6).abs() < 1e-3);
+        assert!((parsed.water_refl_scale - 0.8).abs() < 1e-3);
+        assert!((parsed.exposure_offset + 0.3).abs() < 1e-3);
+
+        let clamped = TuningParams::from_cfg_str("fog_density_scale=99.0\nexposure_offset=-9.0\n");
+        assert_eq!(clamped.fog_density_scale, 3.0);
+        assert_eq!(clamped.exposure_offset, -2.0);
+    }
+
+    #[test]
+    fn lab_inspector_sync_camera_aims_at_item_center() {
+        let mut cam = FreeCamera::default();
+        let mut lab = LabInspectorState::default();
+        for item in LabItem::ALL {
+            lab.select(item);
+            lab.sync_camera(&mut cam);
+            let target = glam::Vec3::new(0.0, item.center_y(), 0.0);
+            let dir = (target - cam.position).normalize();
+            assert!(
+                cam.forward().dot(dir) > 0.999,
+                "sync_camera mismatch for {}",
+                item.label()
+            );
+        }
     }
 }

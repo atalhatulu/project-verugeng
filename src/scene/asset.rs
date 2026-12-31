@@ -1,0 +1,274 @@
+//! Authoring/recipe format for scenes (`serde` + `RON`), completely GPU-independent.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum EmptyBackground {
+    #[default]
+    Dark,
+    White,
+}
+
+impl EmptyBackground {
+    pub fn clear_rgb_f32(self) -> [f32; 3] {
+        match self {
+            // #1A1A1A in linear sRGB (approx)
+            Self::Dark => [0.0103, 0.0103, 0.0103],
+            // #F2F2F2 in linear sRGB (approx)
+            Self::White => [0.896, 0.896, 0.896],
+        }
+    }
+
+    pub fn is_white(self) -> bool {
+        matches!(self, Self::White)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum EnvironmentMode {
+    #[default]
+    Procedural,
+    Empty {
+        background: EmptyBackground,
+    },
+}
+
+/// Global environment settings kept separate from entity tables
+/// (foliage scatter instances are never individual scene entities).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnvironmentSection {
+    #[serde(default)]
+    pub mode: EnvironmentMode,
+    pub time_hours: f64,
+    pub exposure_ev: f32,
+    pub fog_density: f32,
+    pub wind_speed: f32,
+}
+
+/// Procedural terrain configuration and world seed stored in `*.scene.ron`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerrainSection {
+    pub seed: u64,
+    pub clipmap_rings: u32,
+    pub ring_grid_size: u32,
+    pub base_cell_size_m: f32,
+    pub max_elevation_m: f32,
+    pub water_level_m: f32,
+    pub static_erosion_iterations: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TransformData {
+    pub position: [f32; 3],
+    #[serde(default)]
+    pub rotation_deg: [f32; 3],
+    #[serde(default = "default_scale")]
+    pub scale: [f32; 3],
+}
+
+fn default_scale() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+impl Default for TransformData {
+    fn default() -> Self {
+        Self {
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        }
+    }
+}
+
+fn default_light_radius() -> f32 {
+    24.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ComponentData {
+    Transform(TransformData),
+    Button {
+        pressed: bool,
+    },
+    Door {
+        open: bool,
+    },
+    PointLight {
+        color: [f32; 3],
+        intensity: f32,
+        #[serde(default = "default_light_radius")]
+        radius: f32,
+        #[serde(default)]
+        ground_relative_y: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityDef {
+    /// Persistent local ID unique within this scene file.
+    pub id: String,
+    /// Display name (never used for identity or connections).
+    pub name: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub components: Vec<ComponentData>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExposedField {
+    pub entity_id: String,
+    pub field: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExposedPort {
+    pub entity_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum OverrideValue {
+    Bool(bool),
+    Float(f32),
+    Vec3([f32; 3]),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldOverride {
+    pub target_id: String,
+    pub field: String,
+    pub value: OverrideValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubSceneInstance {
+    pub instance_id: String,
+    pub path: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub transform: TransformData,
+    #[serde(default)]
+    pub overrides: Vec<FieldOverride>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConnectionDef {
+    /// Persistent source entity ID (or `"instance_id/local_id"`).
+    pub source_id: String,
+    pub signal: String,
+    /// Persistent target entity ID (or `"instance_id/local_id"`).
+    pub target_id: String,
+    pub slot: String,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneAsset {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    pub name: String,
+    #[serde(default)]
+    pub environment: Option<EnvironmentSection>,
+    #[serde(default)]
+    pub terrain: Option<TerrainSection>,
+    #[serde(default)]
+    pub camera: Option<TransformData>,
+    #[serde(default)]
+    pub exposed: Vec<ExposedField>,
+    #[serde(default)]
+    pub exposed_signals: Vec<ExposedPort>,
+    #[serde(default)]
+    pub exposed_slots: Vec<ExposedPort>,
+    #[serde(default)]
+    pub entities: Vec<EntityDef>,
+    #[serde(default)]
+    pub sub_scenes: Vec<SubSceneInstance>,
+    #[serde(default)]
+    pub connections: Vec<ConnectionDef>,
+}
+
+impl SceneAsset {
+    pub fn from_ron_str(src: &str) -> Result<Self, ron::error::SpannedError> {
+        ron::from_str(src)
+    }
+
+    pub fn to_ron_string(&self) -> Result<String, ron::Error> {
+        ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scene_asset_round_trips_procedural_and_empty_modes() {
+        let terrain_src = include_str!("../../assets/scenes/terrain.scene.ron");
+        let terrain = SceneAsset::from_ron_str(terrain_src).expect("parse terrain.scene.ron");
+        assert_eq!(terrain.version, 1);
+        assert_eq!(
+            terrain.environment.as_ref().map(|e| e.mode),
+            Some(EnvironmentMode::Procedural)
+        );
+        let tcfg = terrain.terrain.as_ref().expect("terrain section present");
+        assert_eq!(tcfg.seed, 2026_1229);
+        assert_eq!(tcfg.clipmap_rings, 6);
+        assert_eq!(tcfg.ring_grid_size, 128);
+        assert!((tcfg.base_cell_size_m - 1.0).abs() < 1e-6);
+        assert!((tcfg.max_elevation_m - 1200.0).abs() < 1e-4);
+        assert!((tcfg.water_level_m - 195.0).abs() < 1e-4);
+        assert_eq!(tcfg.static_erosion_iterations, 64);
+        let light_count = terrain
+            .entities
+            .iter()
+            .filter(|e| {
+                e.components
+                    .iter()
+                    .any(|c| matches!(c, ComponentData::PointLight { .. }))
+            })
+            .count();
+        assert_eq!(light_count, 3);
+        let written = terrain.to_ron_string().expect("serialize terrain");
+        let reloaded = SceneAsset::from_ron_str(&written).expect("reparse terrain");
+        assert_eq!(terrain, reloaded);
+
+        let empty = SceneAsset {
+            version: 1,
+            name: "untitled".into(),
+            environment: Some(EnvironmentSection {
+                mode: EnvironmentMode::Empty {
+                    background: EmptyBackground::White,
+                },
+                time_hours: 12.0,
+                exposure_ev: 0.0,
+                fog_density: 0.0,
+                wind_speed: 0.0,
+            }),
+            terrain: None,
+            camera: Some(TransformData {
+                position: [5.0, 4.0, 6.0],
+                rotation_deg: [-22.0, 38.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+            }),
+            exposed: Vec::new(),
+            exposed_signals: Vec::new(),
+            exposed_slots: Vec::new(),
+            entities: vec![EntityDef {
+                id: "test_cube".into(),
+                name: "Test Cube".into(),
+                parent: None,
+                components: vec![ComponentData::Transform(TransformData::default())],
+            }],
+            sub_scenes: Vec::new(),
+            connections: Vec::new(),
+        };
+        let empty_ron = empty.to_ron_string().expect("serialize empty");
+        let empty_back = SceneAsset::from_ron_str(&empty_ron).expect("reparse empty");
+        assert_eq!(empty, empty_back);
+    }
+}

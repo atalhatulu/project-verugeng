@@ -1,0 +1,20 @@
+(
+    name: "Door",
+    exposed: [
+        (entity_id: "door_body", field: "door.open"),
+    ],
+    exposed_slots: [
+        (entity_id: "door_body", name: "open"),
+        (entity_id: "door_body", name: "close"),
+    ],
+    entities: [
+        (
+            id: "door_body",
+            name: "Door Panel",
+            components: [
+                Transform((position: (0.0, 1.0, 0.0))),
+                Door(open: false),
+            ],
+        ),
+    ],
+)

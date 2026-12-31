@@ -80,6 +80,10 @@ impl TerrainHeightField {
         self.heights.is_empty()
     }
 
+    pub fn raw_samples(&self) -> &[f32] {
+        &self.heights
+    }
+
     pub fn sample_height_m(&self, x: f32, z: f32) -> f32 {
         if self.heights.is_empty() || self.resolution < 2 {
             return 0.0;
@@ -88,8 +92,9 @@ impl TerrainHeightField {
         let u = ((x + half) / self.world_size_m).clamp(0.0, 1.0);
         let v = ((z + half) / self.world_size_m).clamp(0.0, 1.0);
         let max_idx = (self.resolution - 1) as f32;
-        let fx = u * max_idx;
-        let fz = v * max_idx;
+        // Match Vulkan `VK_FILTER_LINEAR` texel-center addressing (`uv * N - 0.5`).
+        let fx = (u * self.resolution as f32 - 0.5).clamp(0.0, max_idx);
+        let fz = (v * self.resolution as f32 - 0.5).clamp(0.0, max_idx);
 
         let x0 = fx.floor() as u32;
         let z0 = fz.floor() as u32;
@@ -133,7 +138,10 @@ mod tests {
     #[test]
     fn heightfield_bilinear_sampling_and_clamping() {
         let field = TerrainHeightField::from_samples(2, 100.0, vec![0.0, 10.0, 20.0, 30.0]);
+        // Texel centers for N=2 lie at u = 0.25 (-25 m) and u = 0.75 (+25 m).
         assert!((field.sample_height_m(-50.0, -50.0) - 0.0).abs() < 1e-4);
+        assert!((field.sample_height_m(-25.0, -25.0) - 0.0).abs() < 1e-4);
+        assert!((field.sample_height_m(25.0, 25.0) - 30.0).abs() < 1e-4);
         assert!((field.sample_height_m(50.0, 50.0) - 30.0).abs() < 1e-4);
         assert!((field.sample_height_m(0.0, 0.0) - 15.0).abs() < 1e-4);
         assert!((field.sample_height_m(999.0, -999.0) - 10.0).abs() < 1e-4);

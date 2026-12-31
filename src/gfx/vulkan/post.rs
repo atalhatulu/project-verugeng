@@ -55,7 +55,7 @@ pub struct PostProcessSystem {
     pub linear_sampler: vk::Sampler,
     pub ao_raw: GpuImage,
     pub ao_blur: GpuImage,
-    pub froxel_raw: GpuImage,
+    pub froxel_raw: [GpuImage; 2],
     pub froxel_integrated: GpuImage,
     pub taa_history: [GpuImage; 2],
     pub bloom_chain: GpuImage,
@@ -79,12 +79,12 @@ pub struct PostProcessSystem {
     froxel_inj_layout: vk::DescriptorSetLayout,
     froxel_inj_pipe_layout: vk::PipelineLayout,
     froxel_inj_pipe: vk::Pipeline,
-    froxel_inj_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+    froxel_inj_sets: [[vk::DescriptorSet; 2]; FRAMES_IN_FLIGHT],
 
     froxel_int_layout: vk::DescriptorSetLayout,
     froxel_int_pipe_layout: vk::PipelineLayout,
     froxel_int_pipe: vk::Pipeline,
-    froxel_int_set: vk::DescriptorSet,
+    froxel_int_sets: [vk::DescriptorSet; 2],
 
     taa_layout: vk::DescriptorSetLayout,
     taa_pipe_layout: vk::PipelineLayout,
@@ -121,6 +121,10 @@ pub struct PostProcessSystem {
 
     pub taa_write_idx: usize,
     pub taa_history_valid: bool,
+    froxel_ping: std::cell::Cell<usize>,
+    froxel_history_valid: std::cell::Cell<bool>,
+    froxel_raw_initialized: std::cell::Cell<[bool; 2]>,
+    froxel_int_initialized: std::cell::Cell<bool>,
     dof_bokeh_initialized: bool,
     hdr_format: vk::Format,
 }
@@ -243,10 +247,19 @@ impl PostProcessSystem {
                 b_samp(3),
                 b_samp(4),
                 b_store(5),
+                b_samp(6),
                 b_ubo(7),
             ],
         )?;
-        let froxel_inj_pipe_layout = create_pipe_layout(device, froxel_inj_layout, &[])?;
+        let froxel_inj_pipe_layout = create_pipe_layout(
+            device,
+            froxel_inj_layout,
+            &[vk::PushConstantRange {
+                stage_flags: vk::ShaderStageFlags::COMPUTE,
+                offset: 0,
+                size: 4,
+            }],
+        )?;
         let froxel_inj_pipe =
             create_compute_pipeline(device, froxel_inj_pipe_layout, FROXEL_INJECT_SPV)?;
 
@@ -310,10 +323,19 @@ impl PostProcessSystem {
         ];
         let gtao_blur_set = alloc_set(device, pool, gtao_blur_layout)?;
         let froxel_inj_sets = [
-            alloc_set(device, pool, froxel_inj_layout)?,
-            alloc_set(device, pool, froxel_inj_layout)?,
+            [
+                alloc_set(device, pool, froxel_inj_layout)?,
+                alloc_set(device, pool, froxel_inj_layout)?,
+            ],
+            [
+                alloc_set(device, pool, froxel_inj_layout)?,
+                alloc_set(device, pool, froxel_inj_layout)?,
+            ],
         ];
-        let froxel_int_set = alloc_set(device, pool, froxel_int_layout)?;
+        let froxel_int_sets = [
+            alloc_set(device, pool, froxel_int_layout)?,
+            alloc_set(device, pool, froxel_int_layout)?,
+        ];
         let taa_sets = [
             [
                 alloc_set(device, pool, taa_layout)?,
@@ -387,7 +409,7 @@ impl PostProcessSystem {
             froxel_int_layout,
             froxel_int_pipe_layout,
             froxel_int_pipe,
-            froxel_int_set,
+            froxel_int_sets,
             taa_layout,
             taa_pipe_layout,
             taa_pipe,
@@ -417,6 +439,10 @@ impl PostProcessSystem {
             dof_bokeh_sets,
             taa_write_idx: 0,
             taa_history_valid: false,
+            froxel_ping: std::cell::Cell::new(0),
+            froxel_history_valid: std::cell::Cell::new(false),
+            froxel_raw_initialized: std::cell::Cell::new([false, false]),
+            froxel_int_initialized: std::cell::Cell::new(false),
             dof_bokeh_initialized: false,
             hdr_format,
         };
@@ -471,6 +497,7 @@ impl PostProcessSystem {
         self.bloom_chain = create_bloom_image(device, allocator, budget, half, self.hdr_format)?;
         self.dof_bokeh = create_dof_bokeh_image(device, allocator, budget, half)?;
         self.taa_history_valid = false;
+        self.froxel_history_valid.set(false);
         self.dof_bokeh_initialized = false;
         self.taa_write_idx = 0;
 
@@ -516,7 +543,10 @@ impl PostProcessSystem {
         let ao_raw_store = [img_store(self.ao_raw.view)];
         let ao_raw_samp = [img_samp(self.linear_sampler, self.ao_raw.view)];
         let ao_blur_store = [img_store(self.ao_blur.view)];
-        let frox_raw_store = [img_store(self.froxel_raw.view)];
+        let frox_raw_store_0 = [img_store(self.froxel_raw[0].view)];
+        let frox_raw_store_1 = [img_store(self.froxel_raw[1].view)];
+        let frox_raw_samp_0 = [img_samp(self.linear_sampler, self.froxel_raw[0].view)];
+        let frox_raw_samp_1 = [img_samp(self.linear_sampler, self.froxel_raw[1].view)];
         let frox_int_store = [img_store(self.froxel_integrated.view)];
         let trans_samp = [img_samp(sky_sampler, transmittance_view)];
         let sky_samp = [img_samp(sky_sampler, sky_view_view)];
@@ -534,13 +564,6 @@ impl PostProcessSystem {
                 w_ubo(self.gtao_sets[i], 0, &f_buf),
                 w_samp(self.gtao_sets[i], 1, &depth_ro),
                 w_store(self.gtao_sets[i], 2, &ao_raw_store),
-                w_ubo(self.froxel_inj_sets[i], 0, &f_buf),
-                w_ubo(self.froxel_inj_sets[i], 1, &a_buf),
-                w_samp(self.froxel_inj_sets[i], 2, &trans_samp),
-                w_samp(self.froxel_inj_sets[i], 3, &sky_samp),
-                w_samp(self.froxel_inj_sets[i], 4, &csm_samp),
-                w_store(self.froxel_inj_sets[i], 5, &frox_raw_store),
-                w_ubo(self.froxel_inj_sets[i], 7, &s_buf),
                 w_ubo(self.exp_adapt_sets[i], 0, &f_buf),
                 w_ssbo(self.exp_adapt_sets[i], 1, &hist_ssbo),
                 w_ssbo(self.exp_adapt_sets[i], 2, &exp_ssbo),
@@ -549,6 +572,25 @@ impl PostProcessSystem {
                 w_ssbo(self.dof_af_sets[i], 2, &dof_ssbo),
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
+
+            for (ping, &inj_set) in self.froxel_inj_sets[i].iter().enumerate() {
+                let (dst_store, hist_samp) = if ping == 0 {
+                    (&frox_raw_store_0, &frox_raw_samp_1)
+                } else {
+                    (&frox_raw_store_1, &frox_raw_samp_0)
+                };
+                let fw = [
+                    w_ubo(inj_set, 0, &f_buf),
+                    w_ubo(inj_set, 1, &a_buf),
+                    w_samp(inj_set, 2, &trans_samp),
+                    w_samp(inj_set, 3, &sky_samp),
+                    w_samp(inj_set, 4, &csm_samp),
+                    w_store(inj_set, 5, dst_store),
+                    w_samp(inj_set, 6, hist_samp),
+                    w_ubo(inj_set, 7, &s_buf),
+                ];
+                unsafe { device.update_descriptor_sets(&fw, &[]) };
+            }
 
             for write_idx in 0..2 {
                 let read_idx = 1 - write_idx;
@@ -581,8 +623,10 @@ impl PostProcessSystem {
             w_samp(self.gtao_blur_set, 0, &ao_raw_samp),
             w_samp(self.gtao_blur_set, 1, &depth_ro),
             w_store(self.gtao_blur_set, 2, &ao_blur_store),
-            w_store(self.froxel_int_set, 0, &frox_raw_store),
-            w_store(self.froxel_int_set, 1, &frox_int_store),
+            w_store(self.froxel_int_sets[0], 0, &frox_raw_store_0),
+            w_store(self.froxel_int_sets[0], 1, &frox_int_store),
+            w_store(self.froxel_int_sets[1], 0, &frox_raw_store_1),
+            w_store(self.froxel_int_sets[1], 1, &frox_int_store),
         ];
         unsafe { device.update_descriptor_sets(&blur_writes, &[]) };
 
@@ -713,15 +757,49 @@ impl PostProcessSystem {
             vk::AccessFlags2::SHADER_SAMPLED_READ,
         );
 
+        let ping = self.froxel_ping.get();
+        let prev = 1 - ping;
+        let history_valid: u32 = u32::from(self.froxel_history_valid.get());
+        let mut raw_init = self.froxel_raw_initialized.get();
+
+        if !raw_init[prev] {
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.froxel_raw[prev].image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            );
+            raw_init[prev] = true;
+        }
+
+        let (raw_old_layout, raw_src_stage, raw_src_access) = if raw_init[ping] {
+            (
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            )
+        } else {
+            (
+                vk::ImageLayout::UNDEFINED,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+            )
+        };
         cmd_image_barrier(
             device,
             cmd,
-            self.froxel_raw.image,
+            self.froxel_raw[ping].image,
             vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::UNDEFINED,
+            raw_old_layout,
             vk::ImageLayout::GENERAL,
-            vk::PipelineStageFlags2::TOP_OF_PIPE,
-            vk::AccessFlags2::NONE,
+            raw_src_stage,
+            raw_src_access,
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_STORAGE_WRITE,
         );
@@ -732,8 +810,15 @@ impl PostProcessSystem {
                 vk::PipelineBindPoint::COMPUTE,
                 self.froxel_inj_pipe_layout,
                 0,
-                &[self.froxel_inj_sets[frame_idx]],
+                &[self.froxel_inj_sets[frame_idx][ping]],
                 &[],
+            );
+            device.cmd_push_constants(
+                cmd,
+                self.froxel_inj_pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&history_valid),
             );
             device.cmd_dispatch(
                 cmd,
@@ -745,7 +830,7 @@ impl PostProcessSystem {
         cmd_image_barrier(
             device,
             cmd,
-            self.froxel_raw.image,
+            self.froxel_raw[ping].image,
             vk::ImageAspectFlags::COLOR,
             vk::ImageLayout::GENERAL,
             vk::ImageLayout::GENERAL,
@@ -755,15 +840,28 @@ impl PostProcessSystem {
             vk::AccessFlags2::SHADER_STORAGE_READ,
         );
 
+        let (int_old_layout, int_src_stage, int_src_access) = if self.froxel_int_initialized.get() {
+            (
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            )
+        } else {
+            (
+                vk::ImageLayout::UNDEFINED,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+            )
+        };
         cmd_image_barrier(
             device,
             cmd,
             self.froxel_integrated.image,
             vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::UNDEFINED,
+            int_old_layout,
             vk::ImageLayout::GENERAL,
-            vk::PipelineStageFlags2::TOP_OF_PIPE,
-            vk::AccessFlags2::NONE,
+            int_src_stage,
+            int_src_access,
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_STORAGE_WRITE,
         );
@@ -774,7 +872,7 @@ impl PostProcessSystem {
                 vk::PipelineBindPoint::COMPUTE,
                 self.froxel_int_pipe_layout,
                 0,
-                &[self.froxel_int_set],
+                &[self.froxel_int_sets[ping]],
                 &[],
             );
             device.cmd_dispatch(
@@ -787,15 +885,32 @@ impl PostProcessSystem {
         cmd_image_barrier(
             device,
             cmd,
+            self.froxel_raw[ping].image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_READ,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+        );
+        cmd_image_barrier(
+            device,
+            cmd,
             self.froxel_integrated.image,
             vk::ImageAspectFlags::COLOR,
             vk::ImageLayout::GENERAL,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_STORAGE_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_SAMPLED_READ,
         );
+        raw_init[ping] = true;
+        self.froxel_raw_initialized.set(raw_init);
+        self.froxel_int_initialized.set(true);
+        self.froxel_history_valid.set(true);
+        self.froxel_ping.set(prev);
     }
 
     /// Runs TAA -> optional Autofocus DoF -> Auto-Exposure -> 5-mip Bloom and returns the resolved TAA image index.
@@ -1205,7 +1320,9 @@ impl PostProcessSystem {
             img.destroy(device, allocator, budget);
         }
         self.froxel_integrated.destroy(device, allocator, budget);
-        self.froxel_raw.destroy(device, allocator, budget);
+        for img in &mut self.froxel_raw {
+            img.destroy(device, allocator, budget);
+        }
         self.ao_blur.destroy(device, allocator, budget);
         self.ao_raw.destroy(device, allocator, budget);
     }
@@ -1254,19 +1371,32 @@ fn create_froxel_images(
     device: &ash::Device,
     allocator: &mut Allocator,
     budget: &mut VramBudgetTracker,
-) -> Result<(GpuImage, GpuImage), EngineError> {
+) -> Result<([GpuImage; 2], GpuImage), EngineError> {
     let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
-    let raw = GpuImage::new_3d(
-        device,
-        allocator,
-        budget,
-        "froxel_raw",
-        FROXEL_EXTENT,
-        vk::Format::R16G16B16A16_SFLOAT,
-        usage,
-        vk::ImageAspectFlags::COLOR,
-        VramCategory::AtmosphereAndClouds,
-    )?;
+    let raw = [
+        GpuImage::new_3d(
+            device,
+            allocator,
+            budget,
+            "froxel_raw_0",
+            FROXEL_EXTENT,
+            vk::Format::R16G16B16A16_SFLOAT,
+            usage,
+            vk::ImageAspectFlags::COLOR,
+            VramCategory::AtmosphereAndClouds,
+        )?,
+        GpuImage::new_3d(
+            device,
+            allocator,
+            budget,
+            "froxel_raw_1",
+            FROXEL_EXTENT,
+            vk::Format::R16G16B16A16_SFLOAT,
+            usage,
+            vk::ImageAspectFlags::COLOR,
+            VramCategory::AtmosphereAndClouds,
+        )?,
+    ];
     let integrated = GpuImage::new_3d(
         device,
         allocator,

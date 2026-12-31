@@ -1,0 +1,83 @@
+#version 460
+
+#include "frame_constants.glsl"
+#include "atmosphere_constants.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2DArray u_h0;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2DArray o_spec0;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2DArray o_spec1;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2DArray o_spec2;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2DArray o_spec3;
+
+const float TWO_PI = 6.28318530718;
+const float G = 9.81;
+const int N = 128;
+
+const float L_CASCADE[3] = float[3](240.0, 64.0, 12.0);
+const float DEPTH[3] = float[3](35.0, 20.0, 12.0);
+
+vec2 cmul(vec2 a, vec2 b) {
+    return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID.xyz);
+    if (id.x >= N || id.y >= N || id.z >= 3) {
+        return;
+    }
+
+    int cascade = id.z;
+    float L = L_CASCADE[cascade];
+    float depth = DEPTH[cascade];
+    float time_s = u_frame.resolution_and_time.z;
+
+    vec2 n_pos = vec2(float(id.x - N / 2), float(id.y - N / 2));
+    vec2 k_vec = n_pos * (TWO_PI / L);
+    float k = length(k_vec);
+
+    vec4 h0 = imageLoad(u_h0, id);
+    vec2 h0_pos = h0.xy;
+    vec2 h0_neg = h0.zw;
+
+    if (k < 1e-5) {
+        imageStore(o_spec0, id, vec4(0.0));
+        imageStore(o_spec1, id, vec4(0.0));
+        imageStore(o_spec2, id, vec4(0.0));
+        imageStore(o_spec3, id, vec4(0.0));
+        return;
+    }
+
+    // Finite-depth dispersion relation.
+    float omega = sqrt(G * k * tanh(min(k * depth, 20.0)));
+    float phase = omega * time_s;
+    vec2 exp_p = vec2(cos(phase), sin(phase));
+    vec2 exp_m = vec2(exp_p.x, -exp_p.y);
+
+    // Height spectrum h(k, t)
+    vec2 h = cmul(h0_pos, exp_p) + cmul(h0_neg, exp_m);
+
+    // Normalized wave vector k / |k|
+    vec2 kn = k_vec / k;
+
+    // Horizontal displacement spectra: Dx = -i * (kx/k) * h, Dz = -i * (kz/k) * h
+    vec2 neg_ih = vec2(h.y, -h.x);
+    vec2 pos_ih = vec2(-h.y, h.x);
+    vec2 dx = neg_ih * kn.x;
+    vec2 dz = neg_ih * kn.y;
+
+    // Slope spectra: dHdx = i * kx * h, dHdz = i * kz * h
+    vec2 dh_dx = pos_ih * k_vec.x;
+    vec2 dh_dz = pos_ih * k_vec.y;
+
+    // Jacobian derivative spectra: dDxdx = (kx^2/k) * h, dDzdz = (kz^2/k) * h, dDxdz = (kx*kz/k) * h
+    vec2 ddx_dx = h * (k_vec.x * kn.x);
+    vec2 ddz_dz = h * (k_vec.y * kn.y);
+    vec2 ddx_dz = h * (k_vec.x * kn.y);
+
+    imageStore(o_spec0, id, vec4(h, dx));
+    imageStore(o_spec1, id, vec4(dz, dh_dx));
+    imageStore(o_spec2, id, vec4(dh_dz, ddx_dx));
+    imageStore(o_spec3, id, vec4(ddz_dz, ddx_dz));
+}

@@ -57,6 +57,12 @@ use crate::gfx::vulkan::water::WaterSystem;
 use crate::scene::terrain::TerrainHeightField;
 use crate::scene::world::SceneState;
 
+pub struct EguiFrameData {
+    pub primitives: Vec<egui::ClippedPrimitive>,
+    pub textures_delta: egui::TexturesDelta,
+    pub pixels_per_point: f32,
+}
+
 pub struct VulkanRenderer {
     context: VulkanContext,
     budget: VramBudgetTracker,
@@ -79,6 +85,9 @@ pub struct VulkanRenderer {
     physics: PhysicsSystem,
     post: PostProcessSystem,
     hud: HudSystem,
+    egui_renderer:
+        Option<egui_ash_renderer::Renderer<egui_ash_renderer::allocator::DefaultAllocator>>,
+    pending_egui_free: [Vec<egui::TextureId>; FRAMES_IN_FLIGHT],
     query_pools: [vk::QueryPool; FRAMES_IN_FLIGHT],
     timestamp_period_ms: f64,
     query_written: [bool; FRAMES_IN_FLIGHT],
@@ -209,6 +218,8 @@ impl VulkanRenderer {
             &mut context.allocator,
             &mut budget,
             scene.terrain.static_erosion_iterations,
+            scene.terrain.seed,
+            scene.terrain.water_level_m,
         )?;
 
         let shadows = ShadowSystem::new(
@@ -356,6 +367,27 @@ impl VulkanRenderer {
             swapchain.format,
         )?;
 
+        let egui_renderer = egui_ash_renderer::Renderer::with_default_allocator(
+            &context.instance,
+            context.physical_device,
+            context.device.clone(),
+            egui_ash_renderer::RenderMode::DynamicRendering(egui_ash_renderer::DynamicRendering {
+                color_attachment_format: swapchain.format,
+                depth_attachment_format: None,
+                stencil_attachment_format: None,
+            }),
+            egui_ash_renderer::Options {
+                in_flight_frames: FRAMES_IN_FLIGHT,
+                enable_depth_test: false,
+                enable_depth_write: false,
+                srgb_framebuffer: matches!(
+                    swapchain.format,
+                    vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB
+                ),
+            },
+        )
+        .map_err(|e| EngineError::Vulkan(format!("create egui renderer failed: {e}")))?;
+
         let timestamp_period_ms = unsafe {
             context
                 .instance
@@ -402,6 +434,8 @@ impl VulkanRenderer {
             physics,
             post,
             hud,
+            egui_renderer: Some(egui_renderer),
+            pending_egui_free: [Vec::new(), Vec::new()],
             query_pools,
             timestamp_period_ms,
             query_written: [false; FRAMES_IN_FLIGHT],
@@ -431,7 +465,7 @@ impl VulkanRenderer {
         self.foliage.lod_triangle_counts()
     }
 
-    pub fn foliage_asset_tris(&self) -> [u32; 5] {
+    pub fn foliage_asset_tris(&self) -> [u32; 7] {
         self.foliage.asset_triangle_counts()
     }
 
@@ -684,6 +718,7 @@ impl VulkanRenderer {
         &mut self,
         scene: &SceneState,
         hud_metrics: HudMetrics<'_>,
+        egui_data: Option<EguiFrameData>,
         screenshot_target: Option<ScreenshotTarget<'_>>,
     ) -> Result<(), EngineError> {
         let completed = self.sync.completed_timeline_value(&self.context.device)?;
@@ -692,6 +727,33 @@ impl VulkanRenderer {
 
         self.sync.wait_for_current_frame(&self.context.device)?;
         let frame_idx = self.sync.current_frame;
+        if !self.pending_egui_free[frame_idx].is_empty()
+            && let Some(egui_r) = self.egui_renderer.as_mut()
+        {
+            let ids = std::mem::take(&mut self.pending_egui_free[frame_idx]);
+            for id in ids {
+                if let Err(e) = egui_r.free_texture(id) {
+                    log::error!("egui free_texture failed: {e}");
+                }
+            }
+        }
+        if let Some(egui_frame) = egui_data.as_ref()
+            && !egui_frame.textures_delta.set.is_empty()
+            && let Some(egui_r) = self.egui_renderer.as_mut()
+        {
+            for (id, deltas) in &egui_frame.textures_delta.set {
+                for delta in deltas {
+                    if let Err(e) = egui_r.set_texture(
+                        self.context.graphics_queue,
+                        self.sync.frames[frame_idx].command_pool,
+                        *id,
+                        delta,
+                    ) {
+                        log::error!("egui set_texture failed: {e}");
+                    }
+                }
+            }
+        }
         let query_pool = self.query_pools[frame_idx];
         if self.query_written[frame_idx] {
             let mut ts = [0u64; 24];
@@ -822,160 +884,97 @@ impl VulkanRenderer {
         }
         write_ts(1);
 
-        // 2. 3-cascade texel-snapped shadow map (CSM).
-        write_ts(2);
-        let updated_csm = self.shadows.record_csm(
-            device,
-            cmd,
-            frame_idx,
-            self.terrain.vertex_buffer.buffer,
-            self.terrain.solid_index_buffer.buffer,
-            self.terrain.solid_index_count,
-            self.terrain.ring_index_buffer.buffer,
-            self.terrain.ring_index_count,
-            self.terrain.ring_count,
-            self.terrain.base_cell_size_m,
-            64,
-            [scene.camera.position.x, scene.camera.position.z],
-            scene.show_terrain && !scene.tree_lab_mode,
-            self.frame_counter,
-            crate::gfx::gpu_types::active_shadow_light_dir(scene.sun.direction()).to_array(),
-        );
-        write_ts(3);
-
-        // 3. Terrain depth pre-pass + GTAO + Froxels.
-        write_ts(4);
-        cmd_image_barrier(
-            device,
-            cmd,
-            self.depth.image,
-            vk::ImageAspectFlags::DEPTH,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-            vk::PipelineStageFlags2::TOP_OF_PIPE,
-            vk::AccessFlags2::NONE,
-            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-        );
-        self.terrain.record_depth_prepass(
-            device,
-            cmd,
-            frame_idx,
-            &self.depth,
-            [scene.camera.position.x, scene.camera.position.z],
-            scene.show_terrain && !scene.tree_lab_mode,
-        );
-        write_ts(5);
-
-        write_ts(6);
-        cmd_image_barrier(
-            device,
-            cmd,
-            self.depth.image,
-            vk::ImageAspectFlags::DEPTH,
-            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-            vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::COMPUTE_SHADER
-                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-            vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
-        );
-        self.post.record_gtao_and_froxels(device, cmd, frame_idx);
-        write_ts(7);
-
-        // 4. Half-res clouds compute.
-        write_ts(8);
-        let cloud_idx = if scene.tree_lab_mode {
-            0
+        let sc_image = self.swapchain.images[image_index as usize];
+        let sc_view = self.swapchain.views[image_index as usize];
+        if let crate::scene::asset::EnvironmentMode::Empty { background } = scene.environment_mode {
+            // Empty scene: skip sky, shadow, terrain, GTAO, froxel, cloud, water, foliage passes.
+            let rgb = background.clear_rgb_f32();
+            cmd_image_barrier(
+                device,
+                cmd,
+                sc_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            );
+            let clear = vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [rgb[0], rgb[1], rgb[2], 1.0],
+                },
+            };
+            let color_att = [vk::RenderingAttachmentInfo::default()
+                .image_view(sc_view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(clear)];
+            let rendering = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                })
+                .layer_count(1)
+                .color_attachments(&color_att);
+            unsafe {
+                device.cmd_begin_rendering(cmd, &rendering);
+                device.cmd_end_rendering(cmd);
+            }
+            for idx in 2..=22 {
+                write_ts(idx);
+            }
         } else {
-            self.clouds.record_clouds(device, cmd, frame_idx)
-        };
-        write_ts(9);
-
-        // 4b. GPU foliage scatter / tree_lab + foliage CSM shadow pass.
-        write_ts(10);
-        if scene.tree_lab_mode {
-            self.foliage.record_tree_lab(device, cmd);
-        } else if scene.show_terrain && scene.show_foliage {
-            let ground_y = scene
-                .terrain_heights
-                .sample_height_m(scene.camera.position.x, scene.camera.position.z);
-            let include_grass = (scene.camera.position.y - ground_y) < 38.0;
-            self.foliage.record_scatter(
+            // Full procedural landscape render passes.
+            // 2. 3-cascade texel-snapped shadow map (CSM).
+            write_ts(2);
+            let updated_csm = self.shadows.record_csm(
                 device,
                 cmd,
                 frame_idx,
+                self.terrain.vertex_buffer.buffer,
+                self.terrain.solid_index_buffer.buffer,
+                self.terrain.solid_index_count,
+                self.terrain.ring_index_buffer.buffer,
+                self.terrain.ring_index_count,
+                self.terrain.ring_count,
+                self.terrain.base_cell_size_m,
+                64,
                 [scene.camera.position.x, scene.camera.position.z],
-                include_grass,
+                scene.show_terrain && !scene.tree_lab_mode,
+                self.frame_counter,
+                crate::gfx::gpu_types::active_shadow_light_dir(scene.sun.direction()).to_array(),
             );
-            self.foliage
-                .record_shadows(device, cmd, frame_idx, &self.shadows.csm_map, updated_csm);
-        }
-        write_ts(11);
+            write_ts(3);
 
-        // 5. Forward PBR Terrain (read-only depth EQUAL, zero overdraw).
-        write_ts(12);
-        cmd_image_barrier(
-            device,
-            cmd,
-            self.hdr_color.image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::PipelineStageFlags2::TOP_OF_PIPE,
-            vk::AccessFlags2::NONE,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-        );
-        self.terrain.record_terrain(
-            device,
-            cmd,
-            frame_idx,
-            &self.hdr_color,
-            &self.depth,
-            [scene.camera.position.x, scene.camera.position.z],
-            scene.show_terrain && !scene.tree_lab_mode,
-            scene.wireframe_mode,
-        );
-        write_ts(13);
-
-        // 5a. Sky HDR (also draws flat y = 0 reference ground in tree_lab_mode).
-        write_ts(14);
-        self.sky
-            .record_hdr_sky(device, cmd, frame_idx, &self.hdr_color, &self.depth);
-        write_ts(15);
-
-        // 5b. Procedural foliage & rocks (optional, toggle with V).
-        write_ts(16);
-        if scene.tree_lab_mode || (scene.show_terrain && scene.show_foliage) {
+            // 3. Terrain depth pre-pass + GTAO + Froxels.
+            write_ts(4);
             cmd_image_barrier(
                 device,
                 cmd,
                 self.depth.image,
                 vk::ImageAspectFlags::DEPTH,
-                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                    | vk::AccessFlags2::SHADER_SAMPLED_READ,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
                 vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
                     | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
             );
-            self.foliage.record_foliage(
+            self.terrain.record_depth_prepass(
                 device,
                 cmd,
                 frame_idx,
-                &self.hdr_color,
                 &self.depth,
-                scene.wireframe_mode,
+                [scene.camera.position.x, scene.camera.position.z],
+                scene.show_terrain && !scene.tree_lab_mode,
             );
+            write_ts(5);
+
+            write_ts(6);
             cmd_image_barrier(
                 device,
                 cmd,
@@ -985,88 +984,242 @@ impl VulkanRenderer {
                 vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
                 vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
                 vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER
-                    | vk::PipelineStageFlags2::COMPUTE_SHADER
+                vk::PipelineStageFlags2::COMPUTE_SHADER
                     | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
                     | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
                 vk::AccessFlags2::SHADER_SAMPLED_READ
                     | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
             );
-        }
-        write_ts(17);
+            self.post.record_gtao_and_froxels(device, cmd, frame_idx);
+            write_ts(7);
 
-        // 5c. Clouds composite.
-        write_ts(18);
-        if !scene.tree_lab_mode {
-            self.clouds
-                .record_composite(device, cmd, cloud_idx, &self.hdr_color, &self.depth);
-        }
-        write_ts(19);
+            // 4. Half-res clouds compute.
+            write_ts(8);
+            let cloud_idx = if scene.tree_lab_mode {
+                0
+            } else {
+                self.clouds.record_clouds(device, cmd, frame_idx)
+            };
+            write_ts(9);
 
-        // 5d. Water.
-        write_ts(20);
-        if !scene.tree_lab_mode {
-            self.water.record_water(
+            // 4b. GPU foliage scatter / tree_lab + foliage CSM shadow pass.
+            write_ts(10);
+            if scene.tree_lab_mode {
+                self.foliage.record_tree_lab(device, cmd, scene.lab.item);
+            } else if scene.show_terrain && scene.show_foliage {
+                let ground_y = scene
+                    .terrain_heights
+                    .sample_height_m(scene.camera.position.x, scene.camera.position.z);
+                let include_grass = (scene.camera.position.y - ground_y) < 38.0;
+                self.foliage.record_scatter(
+                    device,
+                    cmd,
+                    frame_idx,
+                    [scene.camera.position.x, scene.camera.position.z],
+                    include_grass,
+                );
+                self.foliage.record_shadows(
+                    device,
+                    cmd,
+                    frame_idx,
+                    &self.shadows.csm_map,
+                    updated_csm,
+                );
+            }
+            write_ts(11);
+
+            // 5. Forward PBR Terrain (read-only depth EQUAL, zero overdraw).
+            write_ts(12);
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.hdr_color.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            );
+            self.terrain.record_terrain(
                 device,
                 cmd,
                 frame_idx,
                 &self.hdr_color,
                 &self.depth,
-                scene.terrain.water_level_m,
+                [scene.camera.position.x, scene.camera.position.z],
+                scene.show_terrain && !scene.tree_lab_mode,
                 scene.wireframe_mode,
             );
+            write_ts(13);
+
+            // 5a. Sky HDR (also draws flat y = 0 reference ground in tree_lab_mode).
+            write_ts(14);
+            self.sky
+                .record_hdr_sky(device, cmd, frame_idx, &self.hdr_color, &self.depth);
+            write_ts(15);
+
+            // 5b. Procedural foliage & rocks (optional, toggle with V).
+            write_ts(16);
+            if scene.tree_lab_mode || (scene.show_terrain && scene.show_foliage) {
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    self.depth.image,
+                    vk::ImageAspectFlags::DEPTH,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                );
+                self.foliage.record_foliage(
+                    device,
+                    cmd,
+                    frame_idx,
+                    &self.hdr_color,
+                    &self.depth,
+                    scene.wireframe_mode,
+                );
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    self.depth.image,
+                    vk::ImageAspectFlags::DEPTH,
+                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ
+                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+                );
+            }
+            write_ts(17);
+
+            // 5c. Clouds composite.
+            write_ts(18);
+            if !scene.tree_lab_mode {
+                self.clouds
+                    .record_composite(device, cmd, cloud_idx, &self.hdr_color, &self.depth);
+            }
+            write_ts(19);
+
+            // 5d. Water.
+            write_ts(20);
+            if !scene.tree_lab_mode {
+                self.water.record_water(
+                    device,
+                    cmd,
+                    frame_idx,
+                    &self.hdr_color,
+                    &self.depth,
+                    scene.terrain.water_level_m,
+                    scene.wireframe_mode,
+                );
+            }
+            write_ts(21);
+
+            // 6. TAA -> Auto-Exposure -> 5-mip Bloom.
+            write_ts(22);
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.hdr_color.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            );
+            let dof_active = scene.is_dof_active();
+            let taa_out_idx = self
+                .post
+                .record_taa_exposure_bloom(device, cmd, frame_idx, extent, dof_active);
+
+            // 7. AgX tonemap from resolved TAA output + Bloom + Auto-Exposure into swapchain.
+            let sc_image = self.swapchain.images[image_index as usize];
+            let sc_view = self.swapchain.views[image_index as usize];
+            cmd_image_barrier(
+                device,
+                cmd,
+                sc_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            );
+            let inspect_dof = if dof_active { 1.0 } else { 0.0 };
+            self.sky.record_tonemap(
+                device,
+                cmd,
+                taa_out_idx,
+                sc_view,
+                extent,
+                self.swapchain.is_srgb,
+                inspect_dof,
+            );
         }
-        write_ts(21);
-
-        // 6. TAA -> Auto-Exposure -> 5-mip Bloom.
-        write_ts(22);
-        cmd_image_barrier(
-            device,
-            cmd,
-            self.hdr_color.image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_SAMPLED_READ,
-        );
-        let dof_active = scene.is_dof_active();
-        let taa_out_idx = self
-            .post
-            .record_taa_exposure_bloom(device, cmd, frame_idx, extent, dof_active);
-
-        // 7. AgX tonemap from resolved TAA output + Bloom + Auto-Exposure into swapchain.
-        let sc_image = self.swapchain.images[image_index as usize];
-        let sc_view = self.swapchain.views[image_index as usize];
-        cmd_image_barrier(
-            device,
-            cmd,
-            sc_image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::PipelineStageFlags2::TOP_OF_PIPE,
-            vk::AccessFlags2::NONE,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-        );
-        let inspect_dof = if dof_active { 1.0 } else { 0.0 };
-        self.sky.record_tonemap(
-            device,
-            cmd,
-            taa_out_idx,
-            sc_view,
-            extent,
-            self.swapchain.is_srgb,
-            inspect_dof,
-        );
 
         // 8. Optional minimal top-left FPS/telemetry HUD overlay (F3), menu (M) & center crosshair dot.
-        if scene.show_hud || scene.show_crosshair || scene.show_menu {
+        if !matches!(
+            scene.environment_mode,
+            crate::scene::asset::EnvironmentMode::Empty { .. }
+        ) && (scene.show_hud || scene.show_crosshair || scene.show_menu)
+        {
             self.hud
                 .record(device, cmd, frame_idx, sc_view, extent, hud_metrics)?;
+        }
+
+        // 8b. Optional native egui Editor / Play overlay pass.
+        if let Some(egui_frame) = egui_data
+            && let Some(egui_r) = self.egui_renderer.as_mut()
+        {
+            if !egui_frame.primitives.is_empty() {
+                let color_att = [vk::RenderingAttachmentInfo::default()
+                    .image_view(sc_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)];
+                let rendering = vk::RenderingInfo::default()
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent,
+                    })
+                    .layer_count(1)
+                    .color_attachments(&color_att);
+                unsafe {
+                    device.cmd_begin_rendering(cmd, &rendering);
+                    if let Err(e) = egui_r.cmd_draw(
+                        cmd,
+                        extent,
+                        egui_frame.pixels_per_point,
+                        &egui_frame.primitives,
+                    ) {
+                        log::error!("egui cmd_draw failed: {e}");
+                    }
+                    device.cmd_end_rendering(cmd);
+                }
+            }
+            if !egui_frame.textures_delta.free.is_empty() {
+                self.pending_egui_free[frame_idx]
+                    .extend(egui_frame.textures_delta.free.iter().copied());
+            }
         }
         write_ts(23);
         self.query_written[frame_idx] = true;
@@ -1343,6 +1496,7 @@ impl Drop for VulkanRenderer {
             &mut self.context.allocator,
             &mut self.budget,
         );
+        drop(self.egui_renderer.take());
         self.swapchain.destroy(&self.context.device);
         self.sync.destroy(&self.context.device);
         self.context.drop_allocator();

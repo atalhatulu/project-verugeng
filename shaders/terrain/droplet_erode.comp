@@ -1,0 +1,188 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer HeightFixed {
+    int h[];
+} u_h_fixed;
+
+layout(std430, set = 0, binding = 1) buffer HeightDelta {
+    int d[];
+} u_h_delta;
+
+layout(push_constant) uniform DropletPush {
+    uint batch_seed;
+    uint droplet_count;
+    uint map_size;
+    float water_level_m;
+} pc;
+
+const float INV_SCALE = 1.0 / 4096.0;
+const float SCALE = 4096.0;
+
+// Beyer (2015) Table 6.1/6.2 constants
+const float INERTIA = 0.30;
+const float CAPACITY = 8.0;
+const float DEPOSITION = 0.25;
+const float EROSION = 0.45;
+const float EVAPORATION = 0.02;
+const float MIN_SLOPE = 0.01;
+const float GRAVITY = 10.0;
+const int RADIUS = 4;
+const int MAX_PATH = 72;
+
+uint wang_hash(uint s) {
+    s = (s ^ 61u) ^ (s >> 16u);
+    s *= 9u;
+    s = s ^ (s >> 4u);
+    s *= 0x27d4eb2du;
+    s = s ^ (s >> 15u);
+    return s;
+}
+
+float rand01(inout uint state) {
+    state = wang_hash(state);
+    return float(state) * (1.0 / 4294967296.0);
+}
+
+float read_h(int x, int y, int n) {
+    return float(u_h_fixed.h[y * n + x]) * INV_SCALE;
+}
+
+void add_h(int x, int y, int n, float delta_m) {
+    int di = int(round(delta_m * SCALE));
+    if (di != 0) {
+        atomicAdd(u_h_delta.d[y * n + x], di);
+    }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.droplet_count) {
+        return;
+    }
+
+    int n = int(pc.map_size);
+    uint rng = wang_hash(gid ^ (pc.batch_seed * 1664525u + 1013904223u));
+
+    float min_spawn = 6.0;
+    float max_spawn = float(n - 7);
+    float pos_x = min_spawn + rand01(rng) * (max_spawn - min_spawn);
+    float pos_y = min_spawn + rand01(rng) * (max_spawn - min_spawn);
+
+    int sx = int(pos_x);
+    int sy = int(pos_y);
+    float h0 = read_h(sx, sy, n);
+    if (h0 < pc.water_level_m + 1.0) {
+        return;
+    }
+
+    float dir_x = 0.0;
+    float dir_y = 0.0;
+    float speed = 1.0;
+    float water = 1.0;
+    float sediment = 0.0;
+
+    for (int step = 0; step < MAX_PATH; step++) {
+        int node_x = int(floor(pos_x));
+        int node_y = int(floor(pos_y));
+        if (node_x < 4 || node_x > n - 6 || node_y < 4 || node_y > n - 6) {
+            break;
+        }
+
+        float cell_u = pos_x - float(node_x);
+        float cell_v = pos_y - float(node_y);
+
+        float h00 = read_h(node_x, node_y, n);
+        float h10 = read_h(node_x + 1, node_y, n);
+        float h01 = read_h(node_x, node_y + 1, n);
+        float h11 = read_h(node_x + 1, node_y + 1, n);
+
+        float grad_x = (h10 - h00) * (1.0 - cell_v) + (h11 - h01) * cell_v;
+        float grad_y = (h01 - h00) * (1.0 - cell_u) + (h11 - h10) * cell_u;
+        float old_h = (h00 * (1.0 - cell_u) + h10 * cell_u) * (1.0 - cell_v)
+                    + (h01 * (1.0 - cell_u) + h11 * cell_u) * cell_v;
+
+        if (old_h < pc.water_level_m - 2.0) {
+            break;
+        }
+
+        dir_x = dir_x * INERTIA - grad_x * (1.0 - INERTIA);
+        dir_y = dir_y * INERTIA - grad_y * (1.0 - INERTIA);
+        float dlen = sqrt(dir_x * dir_x + dir_y * dir_y);
+        if (dlen < 1e-5) {
+            float ang = rand01(rng) * 6.2831853;
+            dir_x = cos(ang);
+            dir_y = sin(ang);
+        } else {
+            dir_x /= dlen;
+            dir_y /= dlen;
+        }
+
+        float new_x = pos_x + dir_x;
+        float new_y = pos_y + dir_y;
+        int n_x = int(floor(new_x));
+        int n_y = int(floor(new_y));
+        if (n_x < 4 || n_x > n - 6 || n_y < 4 || n_y > n - 6) {
+            break;
+        }
+
+        float nu = new_x - float(n_x);
+        float nv = new_y - float(n_y);
+        float nh00 = read_h(n_x, n_y, n);
+        float nh10 = read_h(n_x + 1, n_y, n);
+        float nh01 = read_h(n_x, n_y + 1, n);
+        float nh11 = read_h(n_x + 1, n_y + 1, n);
+        float new_h = (nh00 * (1.0 - nu) + nh10 * nu) * (1.0 - nv)
+                    + (nh01 * (1.0 - nu) + nh11 * nu) * nv;
+
+        float delta_h = new_h - old_h;
+        float capacity = max(-delta_h, MIN_SLOPE) * speed * water * CAPACITY;
+
+        if (sediment > capacity || delta_h > 0.0) {
+            float deposit = (delta_h > 0.0)
+                ? min(delta_h, sediment)
+                : (sediment - capacity) * DEPOSITION;
+            sediment -= deposit;
+            // Bilinear deposit onto the 4 enclosing corners (no needle peaks).
+            add_h(node_x, node_y, n, deposit * (1.0 - cell_u) * (1.0 - cell_v));
+            add_h(node_x + 1, node_y, n, deposit * cell_u * (1.0 - cell_v));
+            add_h(node_x, node_y + 1, n, deposit * (1.0 - cell_u) * cell_v);
+            add_h(node_x + 1, node_y + 1, n, deposit * cell_u * cell_v);
+        } else {
+            // Subtle rock-hardness modulation (0.65..1.15) by altitude band.
+            float elev_t = clamp((old_h - pc.water_level_m) / 260.0, 0.0, 1.0);
+            float hardness = mix(1.15, 0.65, smoothstep(0.15, 0.85, elev_t));
+            float erode_amount = min((capacity - sediment) * EROSION * hardness, -delta_h);
+            sediment += erode_amount;
+
+            // Normalized circular falloff brush (RADIUS = 4).
+            float w_sum = 0.0;
+            for (int dy = -RADIUS; dy <= RADIUS; dy++) {
+                for (int dx = -RADIUS; dx <= RADIUS; dx++) {
+                    float dist = sqrt(float(dx * dx + dy * dy));
+                    if (dist < float(RADIUS)) {
+                        w_sum += (float(RADIUS) - dist);
+                    }
+                }
+            }
+            float inv_w = (w_sum > 1e-5) ? (1.0 / w_sum) : 0.0;
+            for (int dy = -RADIUS; dy <= RADIUS; dy++) {
+                for (int dx = -RADIUS; dx <= RADIUS; dx++) {
+                    float dist = sqrt(float(dx * dx + dy * dy));
+                    if (dist < float(RADIUS)) {
+                        int ex = clamp(node_x + dx, 1, n - 2);
+                        int ey = clamp(node_y + dy, 1, n - 2);
+                        float w = (float(RADIUS) - dist) * inv_w;
+                        add_h(ex, ey, n, -erode_amount * w);
+                    }
+                }
+            }
+        }
+
+        speed = sqrt(max(speed * speed + (-delta_h) * GRAVITY, 0.01));
+        water *= (1.0 - EVAPORATION);
+        pos_x = new_x;
+        pos_y = new_y;
+    }
+}

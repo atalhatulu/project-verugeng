@@ -57,6 +57,21 @@ void main() {
     float archetype = inst.rot_type_seed.y;
     float seed = inst.rot_type_seed.z;
     float biome_var = inst.rot_type_seed.w;
+    // 2K PBR Material Preview Sphere for Inspector Studio (archetype == 10.0).
+    if (archetype > 9.5) {
+        vec3 wp = base_pos + i_pos;
+        v_world_pos = wp;
+        v_normal = normalize(i_normal);
+        v_color = vec3(1.0);
+        v_archetype = 10.0;
+        v_crown_ao = 1.0;
+        v_local_pos = i_pos;
+        v_tip_weight = 1.0;
+        v_uv = i_uv;
+        v_biome_var = biome_var;
+        gl_Position = u_frame.view_proj * vec4(wp, 1.0);
+        return;
+    }
     vec3 ground_n = vec3(0.0, 1.0, 0.0);
     if (biome_var >= 2.0) {
         float shifted = biome_var - 2.0;

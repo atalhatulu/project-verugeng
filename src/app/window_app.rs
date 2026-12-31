@@ -10,13 +10,14 @@ use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+use crate::app::editor_ui::{EditorMetrics, EditorState, apply_editor_theme, draw_editor_ui};
 use crate::app::input::{InputState, KeyAction};
 use crate::core::clock::FixedStepClock;
 use crate::core::config::EngineConfig;
 use crate::core::error::EngineError;
 use crate::gfx::gpu_types::FrameUniforms;
 use crate::gfx::vulkan::hud::{CrosshairMode, HudLabel, HudMenuItem, HudMetrics};
-use crate::gfx::vulkan::{ScreenshotTarget, VulkanRenderer};
+use crate::gfx::vulkan::{EguiFrameData, ScreenshotTarget, VulkanRenderer};
 use crate::scene::world::SceneState;
 
 pub struct RunOutcome {
@@ -27,7 +28,7 @@ pub struct RunOutcome {
 
 #[allow(clippy::too_many_arguments)]
 pub fn run_windowed(
-    config: EngineConfig,
+    mut config: EngineConfig,
     smoke_frames: Option<u32>,
     screenshot_path: Option<PathBuf>,
     initial_time_hours: Option<f64>,
@@ -39,16 +40,25 @@ pub fn run_windowed(
     no_hud: bool,
     no_lights: bool,
     open_menu: bool,
+    open_editor: bool,
     debug_view: Option<crate::scene::world::DebugViewMode>,
     initial_season: Option<crate::scene::world::Season>,
     initial_weather: Option<crate::scene::world::WeatherPreset>,
+    dump_heightmap_path: Option<PathBuf>,
 ) -> Result<RunOutcome, EngineError> {
     config.validate()?;
     let event_loop =
         EventLoop::new().map_err(|e| EngineError::Window(format!("EventLoop::new failed: {e}")))?;
 
-    let world_seed = config.world_seed;
-    let mut scene = SceneState::new(world_seed);
+    let mut scene = SceneState::new(config.world_seed);
+    let has_empty_cli = std::env::args().any(|a| a.starts_with("--empty-scene="));
+    if !has_empty_cli
+        && let Ok(raw) = std::fs::read_to_string(crate::app::editor::DEFAULT_TERRAIN_SCENE_PATH)
+        && let Ok(asset) = crate::scene::asset::SceneAsset::from_ron_str(&raw)
+    {
+        scene.apply_terrain_scene_asset(&asset);
+        config.world_seed = scene.terrain.seed;
+    }
     if let Some(hours) = initial_time_hours {
         scene.set_time_of_day(hours);
     }
@@ -82,10 +92,37 @@ pub fn run_windowed(
     if let Some(weather) = initial_weather {
         scene.set_weather_immediate(weather);
     }
+    let mut editor = EditorState {
+        editor_mode: open_editor || (smoke_frames.is_none() && !no_hud),
+        ..EditorState::default()
+    };
+    if open_editor && open_menu {
+        editor.chrome.force_open_scene_menu = true;
+    }
+    if tree_lab {
+        editor
+            .chrome
+            .add_empty_tab(crate::scene::asset::EmptyBackground::Dark, &mut scene);
+    }
+    for arg in std::env::args() {
+        if let Some(val) = arg.strip_prefix("--empty-scene=") {
+            let bg = if val.eq_ignore_ascii_case("white") {
+                crate::scene::asset::EmptyBackground::White
+            } else {
+                crate::scene::asset::EmptyBackground::Dark
+            };
+            editor.chrome.add_empty_tab(bg, &mut scene);
+        } else if arg == "--wireframe" {
+            scene.wireframe_mode = true;
+        }
+    }
+    let egui_ctx = egui::Context::default();
+    apply_editor_theme(&egui_ctx);
     let mut app = VerugengApp {
         config,
         smoke_frames,
         screenshot_path,
+        dump_heightmap_path,
         camera_override,
         walk_mode,
         screenshot_taken: false,
@@ -93,6 +130,9 @@ pub fn run_windowed(
         window: None,
         renderer: None,
         scene,
+        editor,
+        egui_ctx,
+        egui_winit: None,
         input: InputState::default(),
         clock: FixedStepClock::default(),
         last_frame: Instant::now(),
@@ -139,6 +179,7 @@ struct VerugengApp {
     config: EngineConfig,
     smoke_frames: Option<u32>,
     screenshot_path: Option<PathBuf>,
+    dump_heightmap_path: Option<PathBuf>,
     camera_override: Option<([f32; 3], f32, f32)>,
     walk_mode: bool,
     screenshot_taken: bool,
@@ -146,6 +187,9 @@ struct VerugengApp {
     window: Option<Window>,
     renderer: Option<VulkanRenderer>,
     scene: SceneState,
+    editor: EditorState,
+    egui_ctx: egui::Context,
+    egui_winit: Option<egui_winit::State>,
     input: InputState,
     clock: FixedStepClock,
     last_frame: Instant,
@@ -184,6 +228,7 @@ impl VerugengApp {
 
     fn capture_validation_and_exit(&mut self, event_loop: &ActiveEventLoop) {
         self.set_cursor_lock(false);
+        self.egui_winit = None;
         if let Some(renderer) = self.renderer.take() {
             let (e, w) = renderer.validation_counts();
             self.validation_errors = e;
@@ -266,6 +311,23 @@ impl ApplicationHandler for VerugengApp {
         ) {
             Ok(mut renderer) => {
                 if let Some(heights) = renderer.take_initial_terrain_heights() {
+                    if let Some(path) = self.dump_heightmap_path.as_ref() {
+                        let bytes: &[u8] = bytemuck::cast_slice(heights.raw_samples());
+                        if let Some(parent) = path.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        match std::fs::write(path, bytes) {
+                            Ok(()) => log::info!(
+                                "Dumped raw heightmap ({} samples, {} bytes) to {}",
+                                heights.raw_samples().len(),
+                                bytes.len(),
+                                path.display()
+                            ),
+                            Err(e) => log::error!("Failed to dump heightmap: {e}"),
+                        }
+                    }
                     self.scene.set_terrain_heights(heights);
                 }
                 if let Some((pos, yaw_deg, pitch_deg)) = self.camera_override {
@@ -281,6 +343,14 @@ impl ApplicationHandler for VerugengApp {
                     }
                 }
                 self.renderer = Some(renderer);
+                self.egui_winit = Some(egui_winit::State::new(
+                    self.egui_ctx.clone(),
+                    egui::ViewportId::ROOT,
+                    &window,
+                    Some(window.scale_factor() as f32),
+                    None,
+                    None,
+                ));
                 self.window = Some(window);
                 self.last_frame = Instant::now();
                 self.fps_timer = Instant::now();
@@ -309,6 +379,14 @@ impl ApplicationHandler for VerugengApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if let (Some(w), Some(ew)) = (self.window.as_ref(), self.egui_winit.as_mut()) {
+            let resp = ew.on_window_event(w, &event);
+            if resp.consumed
+                && !matches!(event, WindowEvent::CloseRequested | WindowEvent::Resized(_))
+            {
+                return;
+            }
+        }
         match event {
             WindowEvent::CloseRequested => {
                 self.capture_validation_and_exit(event_loop);
@@ -322,12 +400,18 @@ impl ApplicationHandler for VerugengApp {
                     .on_key(event.physical_key, event.state, &mut self.scene)
                 {
                     KeyAction::UnlockOrExit => {
-                        if self.scene.show_menu {
-                            self.scene.show_menu = false;
-                        } else if self.input.cursor_locked {
+                        if self.input.cursor_locked {
                             self.set_cursor_lock(false);
+                        } else if self.editor.editor_mode {
+                            self.editor.runtime.perspective_menu_open = false;
+                            self.editor.chrome.add_node_menu_open = false;
+                        } else if self.scene.show_tuning_menu {
+                            self.scene.show_tuning_menu = false;
+                        } else if self.scene.show_menu {
+                            self.scene.show_menu = false;
                         } else {
-                            self.capture_validation_and_exit(event_loop);
+                            self.editor.editor_mode = true;
+                            self.set_cursor_lock(false);
                         }
                     }
                     KeyAction::ToggleCursorLock => {
@@ -336,6 +420,14 @@ impl ApplicationHandler for VerugengApp {
                     KeyAction::ToggleMenu => {
                         self.scene.show_menu = !self.scene.show_menu;
                         if self.scene.show_menu {
+                            self.scene.show_tuning_menu = false;
+                            self.set_cursor_lock(false);
+                        }
+                    }
+                    KeyAction::ToggleTuningMenu => {
+                        self.scene.show_tuning_menu = !self.scene.show_tuning_menu;
+                        if self.scene.show_tuning_menu {
+                            self.scene.show_menu = false;
                             self.set_cursor_lock(false);
                         }
                     }
@@ -355,7 +447,87 @@ impl ApplicationHandler for VerugengApp {
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.on_cursor_moved(position.x, position.y);
             }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let lines = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) / 40.0,
+                };
+                self.input.on_mouse_wheel(lines);
+            }
             WindowEvent::MouseInput { button, state, .. } => {
+                if self.scene.tree_lab_mode && !self.scene.show_menu && !self.scene.show_tuning_menu
+                {
+                    if button == winit::event::MouseButton::Left
+                        && state == winit::event::ElementState::Pressed
+                        && let Some(sz) = self.window.as_ref().map(|w| w.inner_size())
+                    {
+                        let (cx, cy) = self.input.cursor_pos;
+                        let (_panel, items) = build_lab_studio_items(
+                            sz.width as f32,
+                            &self.scene,
+                            (cx, cy),
+                            self.renderer
+                                .as_ref()
+                                .map(|r| r.foliage_asset_tris())
+                                .unwrap_or([0; 7]),
+                        );
+                        for item in &items {
+                            if !item.is_header
+                                && cx >= item.x
+                                && cx <= item.x + item.w
+                                && cy >= item.y
+                                && cy <= item.y + item.h
+                                && let Some(action) = item.action
+                            {
+                                apply_menu_action(action, &mut self.scene, 1.0);
+                                return;
+                            }
+                        }
+                    }
+                    let _ = self.input.on_mouse_button(button, state);
+                    return;
+                }
+                if self.scene.show_tuning_menu
+                    && matches!(
+                        button,
+                        winit::event::MouseButton::Left | winit::event::MouseButton::Right
+                    )
+                    && state == winit::event::ElementState::Pressed
+                    && let Some(sz) = self.window.as_ref().map(|w| w.inner_size())
+                {
+                    let (cx, cy) = self.input.cursor_pos;
+                    let (panel, items) =
+                        build_tuning_menu_items(sz.width as f32, &self.scene, (cx, cy));
+                    let dir = if button == winit::event::MouseButton::Left {
+                        1.0_f32
+                    } else {
+                        -1.0_f32
+                    };
+                    let mut hit_action = None;
+                    for item in &items {
+                        if !item.is_header
+                            && cx >= item.x
+                            && cx <= item.x + item.w
+                            && cy >= item.y
+                            && cy <= item.y + item.h
+                        {
+                            hit_action = item.action;
+                            break;
+                        }
+                    }
+                    if let Some(action) = hit_action {
+                        apply_menu_action(action, &mut self.scene, dir);
+                        return;
+                    }
+                    let in_panel = cx >= panel[0]
+                        && cx <= panel[0] + panel[2]
+                        && cy >= panel[1]
+                        && cy <= panel[1] + panel[3];
+                    if !in_panel {
+                        self.scene.show_tuning_menu = false;
+                    }
+                    return;
+                }
                 if self.scene.show_menu
                     && button == winit::event::MouseButton::Left
                     && state == winit::event::ElementState::Pressed
@@ -376,7 +548,7 @@ impl ApplicationHandler for VerugengApp {
                         }
                     }
                     if let Some(action) = hit_action {
-                        if apply_menu_action(action, &mut self.scene)
+                        if apply_menu_action(action, &mut self.scene, 1.0)
                             && let Some(renderer) = self.renderer.as_mut()
                             && let Err(err) = renderer.reload_shaders()
                         {
@@ -414,15 +586,20 @@ impl ApplicationHandler for VerugengApp {
 
                 if dt > 0.0 && dt.is_finite() {
                     let inst_ms = (dt * 1000.0) as f32;
-                    let inst_fps = (1.0 / dt) as f32;
                     self.smoothed_frame_ms = self.smoothed_frame_ms * 0.9 + inst_ms * 0.1;
-                    self.smoothed_fps = self.smoothed_fps * 0.9 + inst_fps * 0.1;
+                    self.smoothed_fps = if self.smoothed_frame_ms > 0.001 {
+                        1000.0 / self.smoothed_frame_ms
+                    } else {
+                        0.0
+                    };
                 }
 
                 self.input.apply_to_scene(&mut self.scene, dt as f32);
-                let step = self.clock.advance(dt);
-                for _ in 0..step.steps {
-                    self.scene.step_fixed(self.clock.fixed_dt());
+                if !self.editor.is_paused() {
+                    let step = self.clock.advance(dt);
+                    for _ in 0..step.steps {
+                        self.scene.step_fixed(self.clock.fixed_dt());
+                    }
                 }
 
                 let size = self.window.as_ref().map(|w| w.inner_size());
@@ -451,6 +628,8 @@ impl ApplicationHandler for VerugengApp {
                         format!("{} TRIS", asset_tris[2]),
                         format!("{} TRIS", asset_tris[3]),
                         format!("{} TRIS", asset_tris[4]),
+                        format!("{} TRIS", asset_tris[5]),
+                        format!("{} TRIS", asset_tris[6]),
                     ];
                     let mut labels: Vec<HudLabel<'_>> = Vec::new();
                     if self.scene.tree_lab_mode
@@ -462,6 +641,8 @@ impl ApplicationHandler for VerugengApp {
                             ([-8.0_f32, 11.4, 0.0], "LOD 0", 0usize),
                             ([0.0_f32, 11.4, 0.0], "LOD 1", 1usize),
                             ([8.0_f32, 11.4, 0.0], "LOD 2", 2usize),
+                            ([-15.0_f32, 10.6, 1.5], "OAK", 5usize),
+                            ([15.0_f32, 11.4, 1.5], "BIRCH", 6usize),
                             ([-6.5_f32, 2.4, 9.5], "ROCK A", 3usize),
                             ([-2.8_f32, 2.4, 9.5], "ROCK B", 3usize),
                             ([0.8_f32, 2.4, 9.5], "JUNIPER", 4usize),
@@ -489,10 +670,26 @@ impl ApplicationHandler for VerugengApp {
                             }
                         }
                     }
-                    let (menu_panel, owned_menu) = if self.scene.show_menu
+                    let (menu_panel, owned_menu) = if self.editor.editor_mode {
+                        ([0.0; 4], Vec::new())
+                    } else if self.scene.show_tuning_menu
+                        && let Some(sz) = size
+                    {
+                        build_tuning_menu_items(sz.width as f32, &self.scene, self.input.cursor_pos)
+                    } else if self.scene.show_menu
                         && let Some(sz) = size
                     {
                         build_menu_items(sz.width as f32, &self.scene, self.input.cursor_pos)
+                    } else if self.scene.tree_lab_mode
+                        && self.scene.show_hud
+                        && let Some(sz) = size
+                    {
+                        build_lab_studio_items(
+                            sz.width as f32,
+                            &self.scene,
+                            self.input.cursor_pos,
+                            asset_tris,
+                        )
                     } else {
                         ([0.0; 4], Vec::new())
                     };
@@ -524,8 +721,8 @@ impl ApplicationHandler for VerugengApp {
                         vram_budget_mib,
                         shader_status: &status,
                         wireframe: self.scene.wireframe_mode,
-                        show_telemetry: self.scene.show_hud,
-                        show_crosshair: self.scene.show_crosshair,
+                        show_telemetry: self.scene.show_hud && !self.editor.editor_mode,
+                        show_crosshair: self.scene.show_crosshair && !self.editor.editor_mode,
                         crosshair_mode: if self.scene.held_light.is_some() {
                             CrosshairMode::Holding
                         } else if self.scene.hovered_light.is_some() {
@@ -534,11 +731,64 @@ impl ApplicationHandler for VerugengApp {
                             CrosshairMode::Normal
                         },
                         dof_active: self.scene.is_dof_active(),
-                        menu_open: self.scene.show_menu,
+                        menu_open: !self.editor.editor_mode
+                            && (self.scene.show_menu
+                                || self.scene.show_tuning_menu
+                                || (self.scene.tree_lab_mode && self.scene.show_hud)),
                         menu_panel,
                         menu_items: &menu_items,
                         gpu_timings: renderer.gpu_timings(),
                         labels: &labels,
+                    };
+
+                    let mut defer_lock_cursor = false;
+                    let egui_data = if let (Some(w), Some(ew)) =
+                        (self.window.as_ref(), self.egui_winit.as_mut())
+                    {
+                        let raw_input = ew.take_egui_input(w);
+                        let metrics = EditorMetrics {
+                            fps: self.smoothed_fps,
+                            frame_ms: self.smoothed_frame_ms,
+                            vram_used_mib,
+                            vram_budget_mib,
+                            gpu_timings: renderer.gpu_timings(),
+                            asset_tris,
+                        };
+                        let mut editor_actions = crate::app::editor_ui::EditorActions::default();
+                        let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+                            editor_actions =
+                                draw_editor_ui(ui, &mut self.editor, &mut self.scene, &metrics);
+                        });
+                        ew.handle_platform_output(w, full_output.platform_output);
+                        if editor_actions.quit_requested {
+                            self.capture_validation_and_exit(event_loop);
+                            return;
+                        }
+                        if editor_actions.enter_play {
+                            self.editor.editor_mode = false;
+                            defer_lock_cursor = true;
+                        }
+                        if editor_actions.reload_shaders
+                            && let Err(err) = renderer.reload_shaders()
+                        {
+                            let msg = format!("Shader yenileme hatası: {err}");
+                            log::error!("{msg}");
+                            self.editor.push_log(msg);
+                        }
+                        if editor_actions.take_screenshot {
+                            self.pending_clipboard_shot = true;
+                        }
+                        let pixels_per_point = full_output.pixels_per_point;
+                        let primitives = self
+                            .egui_ctx
+                            .tessellate(full_output.shapes, pixels_per_point);
+                        Some(EguiFrameData {
+                            primitives,
+                            textures_delta: full_output.textures_delta,
+                            pixels_per_point,
+                        })
+                    } else {
+                        None
                     };
 
                     let next_frame_num = self.total_frames + 1;
@@ -556,7 +806,9 @@ impl ApplicationHandler for VerugengApp {
                         None
                     };
 
-                    if let Err(err) = renderer.render_frame(&self.scene, hud_metrics, take_shot) {
+                    if let Err(err) =
+                        renderer.render_frame(&self.scene, hud_metrics, egui_data, take_shot)
+                    {
                         self.error = Some(err);
                         self.capture_validation_and_exit(event_loop);
                         return;
@@ -567,21 +819,14 @@ impl ApplicationHandler for VerugengApp {
 
                     let elapsed = self.fps_timer.elapsed().as_secs_f64();
                     if elapsed >= 1.0 {
-                        let fps = self.fps_frames as f64 / elapsed;
-                        let sun_deg = self.scene.sun.elevation_rad.to_degrees();
                         if let Some(window) = self.window.as_ref() {
-                            window.set_title(&format!(
-                                "{} | {:.0} FPS | {} | Sun {:.1}° | VRAM {:.1}/{} MiB",
-                                self.config.window.title,
-                                fps,
-                                self.scene.camera.mode.label(),
-                                sun_deg,
-                                vram_used_mib,
-                                vram_budget_mib
-                            ));
+                            window.set_title("Verugeng");
                         }
                         self.fps_frames = 0;
                         self.fps_timer = Instant::now();
+                    }
+                    if defer_lock_cursor {
+                        self.set_cursor_lock(true);
                     }
                 }
 
@@ -621,6 +866,23 @@ enum MenuAction {
     CycleDebugView,
     CycleTimeSpeed,
     SetTime(f64),
+    OpenTuningMenu,
+    BackToMainMenu,
+    AdjustFogDensity,
+    AdjustFogHeight,
+    AdjustFogBlur,
+    AdjustCloudCover,
+    AdjustCloudSpeed,
+    AdjustWaterRipple,
+    AdjustWaterRefl,
+    AdjustExposure,
+    SaveCustomTuning,
+    LoadCustomTuning,
+    ResetTuningDefaults,
+    LabPrevItem,
+    LabNextItem,
+    LabToggleSpin,
+    LabSelectItem(crate::scene::world::LabItem),
     ReloadShaders,
 }
 
@@ -880,6 +1142,14 @@ fn build_menu_items(
     push_btn(
         &mut items,
         &mut y,
+        "TUNING LAB [F7]",
+        "OPEN".to_string(),
+        false,
+        MenuAction::OpenTuningMenu,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
         "RELOAD SHADERS",
         "RUN".to_string(),
         false,
@@ -890,8 +1160,323 @@ fn build_menu_items(
     ([px, py, pw, ph], items)
 }
 
+fn build_tuning_menu_items(
+    viewport_w: f32,
+    scene: &SceneState,
+    cursor_pos: (f32, f32),
+) -> ([f32; 4], Vec<OwnedMenuItem>) {
+    let pw = 324.0_f32;
+    let px = (viewport_w - pw - 12.0).max(12.0);
+    let py = 12.0_f32;
+    let pad = 10.0_f32;
+    let row_w = pw - pad * 2.0;
+    let row_h = 26.0_f32;
+    let header_h = 24.0_f32;
+    let gap = 4.0_f32;
+
+    let mut y = py + pad;
+    let mut items = Vec::with_capacity(18);
+
+    let push_hdr = |items: &mut Vec<OwnedMenuItem>, y: &mut f32, label: &'static str| {
+        items.push(OwnedMenuItem {
+            x: px + pad,
+            y: *y,
+            w: row_w,
+            h: header_h,
+            label,
+            value: String::new(),
+            active: false,
+            hovered: false,
+            is_header: true,
+            action: None,
+        });
+        *y += header_h + gap;
+    };
+
+    let push_btn = |items: &mut Vec<OwnedMenuItem>,
+                    y: &mut f32,
+                    label: &'static str,
+                    value: String,
+                    active: bool,
+                    action: MenuAction| {
+        let bx = px + pad;
+        let hovered = cursor_pos.0 >= bx
+            && cursor_pos.0 <= bx + row_w
+            && cursor_pos.1 >= *y
+            && cursor_pos.1 <= *y + row_h;
+        items.push(OwnedMenuItem {
+            x: bx,
+            y: *y,
+            w: row_w,
+            h: row_h,
+            label,
+            value,
+            active,
+            hovered,
+            is_header: false,
+            action: Some(action),
+        });
+        *y += row_h + gap;
+    };
+
+    let t = &scene.tuning;
+    push_hdr(&mut items, &mut y, "TUNING LAB [F7]");
+    push_hdr(&mut items, &mut y, "LMB + / RMB -");
+    push_btn(
+        &mut items,
+        &mut y,
+        "FOG DENSITY",
+        format!("{:.2}X", t.fog_density_scale),
+        (t.fog_density_scale - 1.0).abs() > 1e-3,
+        MenuAction::AdjustFogDensity,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "FOG HEIGHT",
+        format!("{:+.0}M", t.fog_height_bias),
+        t.fog_height_bias.abs() > 1e-3,
+        MenuAction::AdjustFogHeight,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "FOG BLUR",
+        format!("{:.2}X", t.fog_blur_scale),
+        (t.fog_blur_scale - 1.0).abs() > 1e-3,
+        MenuAction::AdjustFogBlur,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "CLOUD COVER",
+        format!("{:+.2}", t.cloud_coverage_offset),
+        t.cloud_coverage_offset.abs() > 1e-3,
+        MenuAction::AdjustCloudCover,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "CLOUD SPEED",
+        format!("{:.2}X", t.cloud_speed_scale),
+        (t.cloud_speed_scale - 1.0).abs() > 1e-3,
+        MenuAction::AdjustCloudSpeed,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "WATER RIPPLE",
+        format!("{:.2}X", t.water_ripple_scale),
+        (t.water_ripple_scale - 1.0).abs() > 1e-3,
+        MenuAction::AdjustWaterRipple,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "WATER REFL",
+        format!("{:.2}X", t.water_refl_scale),
+        (t.water_refl_scale - 1.0).abs() > 1e-3,
+        MenuAction::AdjustWaterRefl,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "EXPOSURE EV",
+        format!("{:+.2}", t.exposure_offset),
+        t.exposure_offset.abs() > 1e-3,
+        MenuAction::AdjustExposure,
+    );
+
+    push_hdr(&mut items, &mut y, "PRESETS");
+    push_btn(
+        &mut items,
+        &mut y,
+        "SAVE CUSTOM",
+        "CFG".to_string(),
+        false,
+        MenuAction::SaveCustomTuning,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "LOAD CUSTOM",
+        "CFG".to_string(),
+        false,
+        MenuAction::LoadCustomTuning,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "RESET DEFAULTS",
+        "RUN".to_string(),
+        false,
+        MenuAction::ResetTuningDefaults,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "BACK TO MENU [M]",
+        "ESC".to_string(),
+        false,
+        MenuAction::BackToMainMenu,
+    );
+
+    let ph = y - py + pad - gap;
+    ([px, py, pw, ph], items)
+}
+
+const CUSTOM_TUNING_PATH: &str = "presets/custom_tuning.cfg";
+
+fn build_lab_studio_items(
+    viewport_w: f32,
+    scene: &SceneState,
+    cursor_pos: (f32, f32),
+    asset_tris: [u32; 7],
+) -> ([f32; 4], Vec<OwnedMenuItem>) {
+    use crate::scene::world::LabItem;
+    let pw = 292.0_f32;
+    let px = (viewport_w - pw - 12.0).max(12.0);
+    let py = 12.0_f32;
+    let pad = 10.0_f32;
+    let row_w = pw - pad * 2.0;
+    let row_h = 24.0_f32;
+    let header_h = 22.0_f32;
+    let gap = 3.0_f32;
+
+    let mut y = py + pad;
+    let mut items = Vec::with_capacity(24);
+
+    let push_hdr = |items: &mut Vec<OwnedMenuItem>, y: &mut f32, label: &'static str| {
+        items.push(OwnedMenuItem {
+            x: px + pad,
+            y: *y,
+            w: row_w,
+            h: header_h,
+            label,
+            value: String::new(),
+            active: false,
+            hovered: false,
+            is_header: true,
+            action: None,
+        });
+        *y += header_h + gap;
+    };
+
+    let push_btn = |items: &mut Vec<OwnedMenuItem>,
+                    y: &mut f32,
+                    label: &'static str,
+                    value: String,
+                    active: bool,
+                    action: MenuAction| {
+        let bx = px + pad;
+        let hovered = cursor_pos.0 >= bx
+            && cursor_pos.0 <= bx + row_w
+            && cursor_pos.1 >= *y
+            && cursor_pos.1 <= *y + row_h;
+        items.push(OwnedMenuItem {
+            x: bx,
+            y: *y,
+            w: row_w,
+            h: row_h,
+            label,
+            value,
+            active,
+            hovered,
+            is_header: false,
+            action: Some(action),
+        });
+        *y += row_h + gap;
+    };
+
+    push_hdr(&mut items, &mut y, "INSPECTOR STUDIO [F4]");
+    push_hdr(&mut items, &mut y, "DRAG ROTATE / SCROLL ZOOM");
+    push_btn(
+        &mut items,
+        &mut y,
+        "PREV ITEM",
+        "<".to_string(),
+        false,
+        MenuAction::LabPrevItem,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "NEXT ITEM",
+        ">".to_string(),
+        false,
+        MenuAction::LabNextItem,
+    );
+    push_btn(
+        &mut items,
+        &mut y,
+        "AUTO SPIN",
+        on_off(scene.lab.auto_spin),
+        scene.lab.auto_spin,
+        MenuAction::LabToggleSpin,
+    );
+
+    push_hdr(&mut items, &mut y, "2K PBR MATERIALS");
+    for item in [
+        LabItem::MatGranite,
+        LabItem::MatTundra,
+        LabItem::MatScree,
+        LabItem::MatBark,
+        LabItem::MatFloor,
+        LabItem::MatSnow,
+        LabItem::MatSlate,
+        LabItem::MatHeather,
+    ] {
+        push_btn(
+            &mut items,
+            &mut y,
+            item.label(),
+            "2K".to_string(),
+            scene.lab.item == item,
+            MenuAction::LabSelectItem(item),
+        );
+    }
+
+    push_hdr(&mut items, &mut y, "3D ASSETS");
+    for (item, tri) in [
+        (LabItem::SpruceLod0, asset_tris[0]),
+        (LabItem::SpruceLod1, asset_tris[1]),
+        (LabItem::SpruceLod2, asset_tris[2]),
+        (LabItem::AncientOak, asset_tris[5]),
+        (LabItem::SilverBirch, asset_tris[6]),
+        (LabItem::GraniteRock, asset_tris[3]),
+        (LabItem::NordicShrub, asset_tris[4]),
+        (LabItem::MeadowGrass, 0),
+    ] {
+        let val = if tri > 0 {
+            format!("{tri}T")
+        } else {
+            "CARD".to_string()
+        };
+        push_btn(
+            &mut items,
+            &mut y,
+            item.label(),
+            val,
+            scene.lab.item == item,
+            MenuAction::LabSelectItem(item),
+        );
+    }
+
+    push_btn(
+        &mut items,
+        &mut y,
+        "EXIT STUDIO [F4]",
+        "ESC".to_string(),
+        false,
+        MenuAction::ToggleTreeLab,
+    );
+
+    let ph = y - py + pad - gap;
+    ([px, py, pw, ph], items)
+}
+
 /// Returns `true` if shaders should be reloaded.
-fn apply_menu_action(action: MenuAction, scene: &mut SceneState) -> bool {
+fn apply_menu_action(action: MenuAction, scene: &mut SceneState, dir: f32) -> bool {
     match action {
         MenuAction::ToggleFlightMode => {
             scene.camera.toggle_flight_mode();
@@ -947,6 +1532,94 @@ fn apply_menu_action(action: MenuAction, scene: &mut SceneState) -> bool {
         MenuAction::SetTime(hours) => {
             scene.set_time_of_day(hours);
             scene.orbit_auto_enabled = true;
+        }
+        MenuAction::OpenTuningMenu => {
+            scene.show_menu = false;
+            scene.show_tuning_menu = true;
+        }
+        MenuAction::BackToMainMenu => {
+            scene.show_tuning_menu = false;
+            scene.show_menu = true;
+        }
+        MenuAction::AdjustFogDensity => {
+            scene.tuning.fog_density_scale += 0.10 * dir;
+            scene.tuning.clamp_all();
+        }
+        MenuAction::AdjustFogHeight => {
+            scene.tuning.fog_height_bias += 5.0 * dir;
+            scene.tuning.clamp_all();
+        }
+        MenuAction::AdjustFogBlur => {
+            scene.tuning.fog_blur_scale += 0.10 * dir;
+            scene.tuning.clamp_all();
+        }
+        MenuAction::AdjustCloudCover => {
+            scene.tuning.cloud_coverage_offset += 0.05 * dir;
+            scene.tuning.clamp_all();
+        }
+        MenuAction::AdjustCloudSpeed => {
+            scene.tuning.cloud_speed_scale += 0.25 * dir;
+            scene.tuning.clamp_all();
+        }
+        MenuAction::AdjustWaterRipple => {
+            scene.tuning.water_ripple_scale += 0.10 * dir;
+            scene.tuning.clamp_all();
+        }
+        MenuAction::AdjustWaterRefl => {
+            scene.tuning.water_refl_scale += 0.10 * dir;
+            scene.tuning.clamp_all();
+        }
+        MenuAction::AdjustExposure => {
+            scene.tuning.exposure_offset += 0.10 * dir;
+            scene.tuning.clamp_all();
+        }
+        MenuAction::SaveCustomTuning => {
+            if let Some(parent) = std::path::Path::new(CUSTOM_TUNING_PATH).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::write(CUSTOM_TUNING_PATH, scene.tuning.to_cfg_string()) {
+                Ok(()) => {
+                    scene.tuning_status = format!("Saved {CUSTOM_TUNING_PATH}");
+                    log::info!("{}", scene.tuning_status);
+                }
+                Err(e) => {
+                    scene.tuning_status = format!("Save failed: {e}");
+                    log::error!("{}", scene.tuning_status);
+                }
+            }
+        }
+        MenuAction::LoadCustomTuning => match std::fs::read_to_string(CUSTOM_TUNING_PATH) {
+            Ok(raw) => {
+                scene.tuning = crate::scene::world::TuningParams::from_cfg_str(&raw);
+                scene.tuning_status = format!("Loaded {CUSTOM_TUNING_PATH}");
+                log::info!("{}", scene.tuning_status);
+            }
+            Err(e) => {
+                scene.tuning_status = format!("Load failed: {e}");
+                log::error!("{}", scene.tuning_status);
+            }
+        },
+        MenuAction::ResetTuningDefaults => {
+            scene.tuning = crate::scene::world::TuningParams::default();
+            scene.tuning_status = "Reset tuning defaults".to_string();
+            log::info!("{}", scene.tuning_status);
+        }
+        MenuAction::LabPrevItem => {
+            let next = scene.lab.item.prev();
+            scene.lab.select(next);
+            scene.lab.sync_camera(&mut scene.camera);
+        }
+        MenuAction::LabNextItem => {
+            let next = scene.lab.item.next();
+            scene.lab.select(next);
+            scene.lab.sync_camera(&mut scene.camera);
+        }
+        MenuAction::LabToggleSpin => {
+            scene.lab.auto_spin = !scene.lab.auto_spin;
+        }
+        MenuAction::LabSelectItem(item) => {
+            scene.lab.select(item);
+            scene.lab.sync_camera(&mut scene.camera);
         }
         MenuAction::ReloadShaders => return true,
     }

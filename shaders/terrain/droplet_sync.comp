@@ -1,0 +1,35 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(r32f, set = 0, binding = 0) uniform image2D u_height;
+layout(std430, set = 0, binding = 1) buffer HeightFixed {
+    int h[];
+} u_h_fixed;
+layout(std430, set = 0, binding = 2) buffer HeightDelta {
+    int d[];
+} u_h_delta;
+
+layout(push_constant) uniform SyncPush {
+    uint direction;
+} pc;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(u_height);
+    if (coord.x >= size.x || coord.y >= size.y) {
+        return;
+    }
+    int idx = coord.y * size.x + coord.x;
+    if (pc.direction == 0u) {
+        float hf = imageLoad(u_height, coord).r;
+        u_h_fixed.h[idx] = int(round(hf * 4096.0));
+        u_h_delta.d[idx] = 0;
+    } else if (pc.direction == 1u) {
+        float hf = float(u_h_fixed.h[idx]) / 4096.0;
+        imageStore(u_height, coord, vec4(hf, 0.0, 0.0, 0.0));
+    } else {
+        u_h_fixed.h[idx] += u_h_delta.d[idx];
+        u_h_delta.d[idx] = 0;
+    }
+}

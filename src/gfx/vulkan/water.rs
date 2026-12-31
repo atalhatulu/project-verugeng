@@ -1,5 +1,7 @@
 //! Visual alpine lake water system: Gerstner waves, Beer-Lambert absorption, SSR, and foam.
 
+use std::cell::Cell;
+
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use gpu_allocator::vulkan::Allocator;
@@ -8,15 +10,27 @@ use crate::core::error::EngineError;
 use crate::gfx::budget::{VramBudgetTracker, VramCategory};
 use crate::gfx::vulkan::buffer::GpuBuffer;
 use crate::gfx::vulkan::image::GpuImage;
-use crate::gfx::vulkan::pipeline::create_shader_module;
+use crate::gfx::vulkan::pipeline::{create_compute_pipeline, create_shader_module};
 use crate::gfx::vulkan::sync::{FRAMES_IN_FLIGHT, cmd_image_barrier};
 
 const WATER_VERT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/water/water.vert.spv"));
 const WATER_FRAG_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/water/water.frag.spv"));
+const FFT_INIT_SPV: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shaders/water/fft_init_spectrum.comp.spv"
+));
+const FFT_STEP_SPV: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shaders/water/fft_time_step.comp.spv"
+));
+const FFT_PASS_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/water/fft_pass.comp.spv"));
 
-const WATER_GRID_CELLS: i32 = 192;
+const WATER_GRID_CELLS: i32 = 256;
+const FFT_SIZE: u32 = 128;
+const FFT_CASCADES: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -29,6 +43,26 @@ struct WaterPush {
 pub struct WaterSystem {
     pub scene_color_copy: GpuImage,
     sampler: vk::Sampler,
+    fft_sampler: vk::Sampler,
+    fft_h0: GpuImage,
+    fft_spec: [GpuImage; 4],
+    fft_temp: [GpuImage; 4],
+    fft_disp: GpuImage,
+    fft_grad_foam: GpuImage,
+    fft_initialized: Cell<bool>,
+    fft_init_layout: vk::DescriptorSetLayout,
+    fft_init_pipe_layout: vk::PipelineLayout,
+    fft_init_pipe: vk::Pipeline,
+    fft_init_set: vk::DescriptorSet,
+    fft_step_layout: vk::DescriptorSetLayout,
+    fft_step_pipe_layout: vk::PipelineLayout,
+    fft_step_pipe: vk::Pipeline,
+    fft_step_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+    fft_pass_layout: vk::DescriptorSetLayout,
+    fft_pass_pipe_layout: vk::PipelineLayout,
+    fft_pass_pipe: vk::Pipeline,
+    fft_pass_h_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+    fft_pass_v_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     vertex_buffer: GpuBuffer,
     index_buffer: GpuBuffer,
     index_count: u32,
@@ -85,6 +119,37 @@ impl WaterSystem {
         }
         .map_err(|e| EngineError::Vulkan(format!("create water sampler failed: {e}")))?;
 
+        let fft_sampler = unsafe {
+            device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::REPEAT)
+                    .address_mode_v(vk::SamplerAddressMode::REPEAT)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )
+        }
+        .map_err(|e| EngineError::Vulkan(format!("create fft sampler failed: {e}")))?;
+
+        let fft_h0 = create_fft_image(device, allocator, budget, "water_fft_h0", false)?;
+        let fft_spec = [
+            create_fft_image(device, allocator, budget, "water_fft_spec0", false)?,
+            create_fft_image(device, allocator, budget, "water_fft_spec1", false)?,
+            create_fft_image(device, allocator, budget, "water_fft_spec2", false)?,
+            create_fft_image(device, allocator, budget, "water_fft_spec3", false)?,
+        ];
+        let fft_temp = [
+            create_fft_image(device, allocator, budget, "water_fft_temp0", false)?,
+            create_fft_image(device, allocator, budget, "water_fft_temp1", false)?,
+            create_fft_image(device, allocator, budget, "water_fft_temp2", false)?,
+            create_fft_image(device, allocator, budget, "water_fft_temp3", false)?,
+        ];
+        let fft_disp = create_fft_image(device, allocator, budget, "water_fft_disp", true)?;
+        let fft_grad_foam =
+            create_fft_image(device, allocator, budget, "water_fft_grad_foam", true)?;
+
         let (verts, indices) = build_water_grid(WATER_GRID_CELLS);
         let mut vertex_buffer = GpuBuffer::new_host_visible(
             device,
@@ -110,17 +175,21 @@ impl WaterSystem {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: 16,
+                descriptor_count: 32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 24,
+                descriptor_count: 32,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_IMAGE,
+                descriptor_count: 64,
             },
         ];
         let pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(FRAMES_IN_FLIGHT as u32)
+                    .max_sets(16)
                     .pool_sizes(&pool_sizes),
                 None,
             )
@@ -129,6 +198,7 @@ impl WaterSystem {
 
         let vf = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
         let f = vk::ShaderStageFlags::FRAGMENT;
+        let cs = vk::ShaderStageFlags::COMPUTE;
         let bindings = [
             b_desc(0, vk::DescriptorType::UNIFORM_BUFFER, vf),
             b_desc(1, vk::DescriptorType::UNIFORM_BUFFER, f),
@@ -142,6 +212,8 @@ impl WaterSystem {
             b_desc(9, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
             b_desc(10, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
             b_desc(11, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vf),
+            b_desc(12, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vf),
+            b_desc(13, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
         ];
         let set_layout = unsafe {
             device.create_descriptor_set_layout(
@@ -150,6 +222,85 @@ impl WaterSystem {
             )
         }
         .map_err(|e| EngineError::Vulkan(format!("create water set layout failed: {e}")))?;
+
+        let fft_init_bindings = [b_desc(0, vk::DescriptorType::STORAGE_IMAGE, cs)];
+        let fft_init_layout = unsafe {
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&fft_init_bindings),
+                None,
+            )
+        }
+        .map_err(|e| EngineError::Vulkan(format!("create fft init layout failed: {e}")))?;
+        let fft_init_pipe_layout = unsafe {
+            device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&[fft_init_layout]),
+                None,
+            )
+        }
+        .map_err(|e| EngineError::Vulkan(format!("create fft init pipe layout failed: {e}")))?;
+        let fft_init_pipe = create_compute_pipeline(device, fft_init_pipe_layout, FFT_INIT_SPV)?;
+
+        let fft_step_bindings = [
+            b_desc(0, vk::DescriptorType::UNIFORM_BUFFER, cs),
+            b_desc(1, vk::DescriptorType::UNIFORM_BUFFER, cs),
+            b_desc(2, vk::DescriptorType::STORAGE_IMAGE, cs),
+            b_desc(3, vk::DescriptorType::STORAGE_IMAGE, cs),
+            b_desc(4, vk::DescriptorType::STORAGE_IMAGE, cs),
+            b_desc(5, vk::DescriptorType::STORAGE_IMAGE, cs),
+            b_desc(6, vk::DescriptorType::STORAGE_IMAGE, cs),
+        ];
+        let fft_step_layout = unsafe {
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&fft_step_bindings),
+                None,
+            )
+        }
+        .map_err(|e| EngineError::Vulkan(format!("create fft step layout failed: {e}")))?;
+        let fft_step_pipe_layout = unsafe {
+            device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&[fft_step_layout]),
+                None,
+            )
+        }
+        .map_err(|e| EngineError::Vulkan(format!("create fft step pipe layout failed: {e}")))?;
+        let fft_step_pipe = create_compute_pipeline(device, fft_step_pipe_layout, FFT_STEP_SPV)?;
+
+        let fft_pass_bindings = [
+            b_desc(0, vk::DescriptorType::UNIFORM_BUFFER, cs),
+            b_desc(1, vk::DescriptorType::UNIFORM_BUFFER, cs),
+            b_desc(2, vk::DescriptorType::STORAGE_IMAGE, cs),
+            b_desc(3, vk::DescriptorType::STORAGE_IMAGE, cs),
+            b_desc(4, vk::DescriptorType::STORAGE_IMAGE, cs),
+            b_desc(5, vk::DescriptorType::STORAGE_IMAGE, cs),
+            b_desc(6, vk::DescriptorType::STORAGE_IMAGE, cs),
+            b_desc(7, vk::DescriptorType::STORAGE_IMAGE, cs),
+            b_desc(8, vk::DescriptorType::STORAGE_IMAGE, cs),
+            b_desc(9, vk::DescriptorType::STORAGE_IMAGE, cs),
+            b_desc(10, vk::DescriptorType::STORAGE_IMAGE, cs),
+            b_desc(11, vk::DescriptorType::STORAGE_IMAGE, cs),
+        ];
+        let fft_pass_layout = unsafe {
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&fft_pass_bindings),
+                None,
+            )
+        }
+        .map_err(|e| EngineError::Vulkan(format!("create fft pass layout failed: {e}")))?;
+        let fft_pass_push = [vk::PushConstantRange {
+            stage_flags: cs,
+            offset: 0,
+            size: 4,
+        }];
+        let fft_pass_pipe_layout = unsafe {
+            device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&[fft_pass_layout])
+                    .push_constant_ranges(&fft_pass_push),
+                None,
+            )
+        }
+        .map_err(|e| EngineError::Vulkan(format!("create fft pass pipe layout failed: {e}")))?;
+        let fft_pass_pipe = create_compute_pipeline(device, fft_pass_pipe_layout, FFT_PASS_SPV)?;
 
         let layouts = [set_layout];
         let push_ranges = [vk::PushConstantRange {
@@ -202,9 +353,43 @@ impl WaterSystem {
         .try_into()
         .map_err(|_| EngineError::Vulkan("water set count mismatch".into()))?;
 
+        let fft_init_set = alloc_single_set(device, pool, fft_init_layout)?;
+        let fft_step_sets = [
+            alloc_single_set(device, pool, fft_step_layout)?,
+            alloc_single_set(device, pool, fft_step_layout)?,
+        ];
+        let fft_pass_h_sets = [
+            alloc_single_set(device, pool, fft_pass_layout)?,
+            alloc_single_set(device, pool, fft_pass_layout)?,
+        ];
+        let fft_pass_v_sets = [
+            alloc_single_set(device, pool, fft_pass_layout)?,
+            alloc_single_set(device, pool, fft_pass_layout)?,
+        ];
+
         let sys = Self {
             scene_color_copy,
             sampler,
+            fft_sampler,
+            fft_h0,
+            fft_spec,
+            fft_temp,
+            fft_disp,
+            fft_grad_foam,
+            fft_initialized: Cell::new(false),
+            fft_init_layout,
+            fft_init_pipe_layout,
+            fft_init_pipe,
+            fft_init_set,
+            fft_step_layout,
+            fft_step_pipe_layout,
+            fft_step_pipe,
+            fft_step_sets,
+            fft_pass_layout,
+            fft_pass_pipe_layout,
+            fft_pass_pipe,
+            fft_pass_h_sets,
+            fft_pass_v_sets,
             vertex_buffer,
             index_buffer,
             index_count: indices.len() as u32,
@@ -273,6 +458,23 @@ impl WaterSystem {
         let frox_info = [img_info(post_sampler, froxel_view)];
         let weather_info = [img_info(weather_sampler, weather_view)];
         let hm_info = [img_info(heightmap_sampler, heightmap_view)];
+        let fft_disp_info = [img_info(self.fft_sampler, self.fft_disp.view)];
+        let fft_gf_info = [img_info(self.fft_sampler, self.fft_grad_foam.view)];
+
+        let h0_store = [img_store(self.fft_h0.view)];
+        let spec0_store = [img_store(self.fft_spec[0].view)];
+        let spec1_store = [img_store(self.fft_spec[1].view)];
+        let spec2_store = [img_store(self.fft_spec[2].view)];
+        let spec3_store = [img_store(self.fft_spec[3].view)];
+        let temp0_store = [img_store(self.fft_temp[0].view)];
+        let temp1_store = [img_store(self.fft_temp[1].view)];
+        let temp2_store = [img_store(self.fft_temp[2].view)];
+        let temp3_store = [img_store(self.fft_temp[3].view)];
+        let disp_store = [img_store(self.fft_disp.view)];
+        let gf_store = [img_store(self.fft_grad_foam.view)];
+
+        let init_writes = [w_store(self.fft_init_set, 0, &h0_store)];
+        unsafe { device.update_descriptor_sets(&init_writes, &[]) };
 
         for i in 0..FRAMES_IN_FLIGHT {
             let f_buf = [buf_info(frame_ubos[i].buffer)];
@@ -292,6 +494,39 @@ impl WaterSystem {
                 w_samp(self.sets[i], 9, &frox_info),
                 w_samp(self.sets[i], 10, &weather_info),
                 w_samp(self.sets[i], 11, &hm_info),
+                w_samp(self.sets[i], 12, &fft_disp_info),
+                w_samp(self.sets[i], 13, &fft_gf_info),
+                w_ubo(self.fft_step_sets[i], 0, &f_buf),
+                w_ubo(self.fft_step_sets[i], 1, &a_buf),
+                w_store(self.fft_step_sets[i], 2, &h0_store),
+                w_store(self.fft_step_sets[i], 3, &spec0_store),
+                w_store(self.fft_step_sets[i], 4, &spec1_store),
+                w_store(self.fft_step_sets[i], 5, &spec2_store),
+                w_store(self.fft_step_sets[i], 6, &spec3_store),
+                w_ubo(self.fft_pass_h_sets[i], 0, &f_buf),
+                w_ubo(self.fft_pass_h_sets[i], 1, &a_buf),
+                w_store(self.fft_pass_h_sets[i], 2, &spec0_store),
+                w_store(self.fft_pass_h_sets[i], 3, &spec1_store),
+                w_store(self.fft_pass_h_sets[i], 4, &spec2_store),
+                w_store(self.fft_pass_h_sets[i], 5, &spec3_store),
+                w_store(self.fft_pass_h_sets[i], 6, &temp0_store),
+                w_store(self.fft_pass_h_sets[i], 7, &temp1_store),
+                w_store(self.fft_pass_h_sets[i], 8, &temp2_store),
+                w_store(self.fft_pass_h_sets[i], 9, &temp3_store),
+                w_store(self.fft_pass_h_sets[i], 10, &disp_store),
+                w_store(self.fft_pass_h_sets[i], 11, &gf_store),
+                w_ubo(self.fft_pass_v_sets[i], 0, &f_buf),
+                w_ubo(self.fft_pass_v_sets[i], 1, &a_buf),
+                w_store(self.fft_pass_v_sets[i], 2, &temp0_store),
+                w_store(self.fft_pass_v_sets[i], 3, &temp1_store),
+                w_store(self.fft_pass_v_sets[i], 4, &temp2_store),
+                w_store(self.fft_pass_v_sets[i], 5, &temp3_store),
+                w_store(self.fft_pass_v_sets[i], 6, &spec0_store),
+                w_store(self.fft_pass_v_sets[i], 7, &spec1_store),
+                w_store(self.fft_pass_v_sets[i], 8, &spec2_store),
+                w_store(self.fft_pass_v_sets[i], 9, &spec3_store),
+                w_store(self.fft_pass_v_sets[i], 10, &disp_store),
+                w_store(self.fft_pass_v_sets[i], 11, &gf_store),
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }
@@ -357,6 +592,206 @@ impl WaterSystem {
         water_level_m: f32,
         wireframe: bool,
     ) {
+        // 3-cascade 128x128 GPU FFT spectrum init (first frame) + time step + 2D IFFT.
+        let first_frame = !self.fft_initialized.get();
+        if first_frame {
+            cmd_fft_barrier(
+                device,
+                cmd,
+                self.fft_h0.image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            );
+            unsafe {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.fft_init_pipe);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.fft_init_pipe_layout,
+                    0,
+                    &[self.fft_init_set],
+                    &[],
+                );
+                device.cmd_dispatch(cmd, FFT_SIZE / 8, FFT_SIZE / 8, FFT_CASCADES);
+            }
+            cmd_fft_barrier(
+                device,
+                cmd,
+                self.fft_h0.image,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ,
+            );
+            self.fft_initialized.set(true);
+        }
+
+        for img in &self.fft_spec {
+            cmd_fft_barrier(
+                device,
+                cmd,
+                img.image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            );
+        }
+        unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.fft_step_pipe);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.fft_step_pipe_layout,
+                0,
+                &[self.fft_step_sets[frame_idx]],
+                &[],
+            );
+            device.cmd_dispatch(cmd, FFT_SIZE / 8, FFT_SIZE / 8, FFT_CASCADES);
+        }
+        for img in &self.fft_spec {
+            cmd_fft_barrier(
+                device,
+                cmd,
+                img.image,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ,
+            );
+        }
+        for img in &self.fft_temp {
+            cmd_fft_barrier(
+                device,
+                cmd,
+                img.image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            );
+        }
+        let axis_h: u32 = 0;
+        unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.fft_pass_pipe);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.fft_pass_pipe_layout,
+                0,
+                &[self.fft_pass_h_sets[frame_idx]],
+                &[],
+            );
+            device.cmd_push_constants(
+                cmd,
+                self.fft_pass_pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&axis_h),
+            );
+            device.cmd_dispatch(cmd, FFT_SIZE, FFT_CASCADES, 1);
+        }
+        for img in &self.fft_temp {
+            cmd_fft_barrier(
+                device,
+                cmd,
+                img.image,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ,
+            );
+        }
+        cmd_fft_barrier(
+            device,
+            cmd,
+            self.fft_disp.image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::GENERAL,
+            vk::PipelineStageFlags2::TOP_OF_PIPE,
+            vk::AccessFlags2::NONE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+        );
+        cmd_fft_barrier(
+            device,
+            cmd,
+            self.fft_grad_foam.image,
+            if first_frame {
+                vk::ImageLayout::UNDEFINED
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            },
+            vk::ImageLayout::GENERAL,
+            if first_frame {
+                vk::PipelineStageFlags2::TOP_OF_PIPE
+            } else {
+                vk::PipelineStageFlags2::FRAGMENT_SHADER
+            },
+            if first_frame {
+                vk::AccessFlags2::NONE
+            } else {
+                vk::AccessFlags2::SHADER_SAMPLED_READ
+            },
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+        );
+        let axis_v: u32 = 1;
+        unsafe {
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.fft_pass_pipe_layout,
+                0,
+                &[self.fft_pass_v_sets[frame_idx]],
+                &[],
+            );
+            device.cmd_push_constants(
+                cmd,
+                self.fft_pass_pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&axis_v),
+            );
+            device.cmd_dispatch(cmd, FFT_SIZE, FFT_CASCADES, 1);
+        }
+        cmd_fft_barrier(
+            device,
+            cmd,
+            self.fft_disp.image,
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+        );
+        cmd_fft_barrier(
+            device,
+            cmd,
+            self.fft_grad_foam.image,
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+        );
+
         // Copy pre-water HDR scene color for refraction & SSR.
         cmd_image_barrier(
             device,
@@ -549,9 +984,28 @@ impl WaterSystem {
             device.destroy_pipeline(self.pipeline, None);
             device.destroy_pipeline_layout(self.pipeline_layout, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
+            device.destroy_pipeline(self.fft_pass_pipe, None);
+            device.destroy_pipeline_layout(self.fft_pass_pipe_layout, None);
+            device.destroy_descriptor_set_layout(self.fft_pass_layout, None);
+            device.destroy_pipeline(self.fft_step_pipe, None);
+            device.destroy_pipeline_layout(self.fft_step_pipe_layout, None);
+            device.destroy_descriptor_set_layout(self.fft_step_layout, None);
+            device.destroy_pipeline(self.fft_init_pipe, None);
+            device.destroy_pipeline_layout(self.fft_init_pipe_layout, None);
+            device.destroy_descriptor_set_layout(self.fft_init_layout, None);
             device.destroy_descriptor_pool(self.pool, None);
+            device.destroy_sampler(self.fft_sampler, None);
             device.destroy_sampler(self.sampler, None);
         }
+        self.fft_grad_foam.destroy(device, allocator, budget);
+        self.fft_disp.destroy(device, allocator, budget);
+        for img in &mut self.fft_temp {
+            img.destroy(device, allocator, budget);
+        }
+        for img in &mut self.fft_spec {
+            img.destroy(device, allocator, budget);
+        }
+        self.fft_h0.destroy(device, allocator, budget);
         self.index_buffer.destroy(device, allocator, budget);
         self.vertex_buffer.destroy(device, allocator, budget);
         self.scene_color_copy.destroy(device, allocator, budget);
@@ -720,6 +1174,100 @@ fn w_ubo<'a>(
         .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
         .buffer_info(info)
 }
+fn create_fft_image(
+    device: &ash::Device,
+    allocator: &mut Allocator,
+    budget: &mut VramBudgetTracker,
+    name: &str,
+    sampled: bool,
+) -> Result<GpuImage, EngineError> {
+    let mut usage = vk::ImageUsageFlags::STORAGE;
+    if sampled {
+        usage |= vk::ImageUsageFlags::SAMPLED;
+    }
+    GpuImage::new_2d_array(
+        device,
+        allocator,
+        budget,
+        name,
+        vk::Extent2D {
+            width: FFT_SIZE,
+            height: FFT_SIZE,
+        },
+        FFT_CASCADES,
+        vk::Format::R16G16B16A16_SFLOAT,
+        usage,
+        vk::ImageAspectFlags::COLOR,
+        VramCategory::HdrTargets,
+    )
+}
+
+fn alloc_single_set(
+    device: &ash::Device,
+    pool: vk::DescriptorPool,
+    layout: vk::DescriptorSetLayout,
+) -> Result<vk::DescriptorSet, EngineError> {
+    let layouts = [layout];
+    let sets = unsafe {
+        device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(pool)
+                .set_layouts(&layouts),
+        )
+    }
+    .map_err(|e| EngineError::Vulkan(format!("alloc fft desc set failed: {e}")))?;
+    Ok(sets[0])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_fft_barrier(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+    src_stage: vk::PipelineStageFlags2,
+    src_access: vk::AccessFlags2,
+    dst_stage: vk::PipelineStageFlags2,
+    dst_access: vk::AccessFlags2,
+) {
+    let barrier = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(src_stage)
+        .src_access_mask(src_access)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: FFT_CASCADES,
+        })];
+    let dep = vk::DependencyInfo::default().image_memory_barriers(&barrier);
+    unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
+}
+
+fn img_store(view: vk::ImageView) -> vk::DescriptorImageInfo {
+    vk::DescriptorImageInfo::default()
+        .image_view(view)
+        .image_layout(vk::ImageLayout::GENERAL)
+}
+
+fn w_store<'a>(
+    dst_set: vk::DescriptorSet,
+    binding: u32,
+    info: &'a [vk::DescriptorImageInfo],
+) -> vk::WriteDescriptorSet<'a> {
+    vk::WriteDescriptorSet::default()
+        .dst_set(dst_set)
+        .dst_binding(binding)
+        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+        .image_info(info)
+}
+
 fn w_samp<'a>(
     dst_set: vk::DescriptorSet,
     binding: u32,

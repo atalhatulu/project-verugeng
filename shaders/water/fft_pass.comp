@@ -1,0 +1,120 @@
+#version 460
+
+#include "frame_constants.glsl"
+#include "atmosphere_constants.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform FftPush {
+    uint axis;
+} u_fft;
+
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2DArray u_in0;
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2DArray u_in1;
+layout(set = 0, binding = 4, rgba16f) uniform readonly image2DArray u_in2;
+layout(set = 0, binding = 5, rgba16f) uniform readonly image2DArray u_in3;
+
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2DArray o_out0;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2DArray o_out1;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2DArray o_out2;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2DArray o_out3;
+
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2DArray o_disp;
+layout(set = 0, binding = 11, rgba16f) uniform image2DArray io_grad_foam;
+
+const float TWO_PI = 6.28318530718;
+const uint N = 128u;
+const uint LOG2_N = 7u;
+
+shared vec4 s_buf[4][128];
+
+vec2 cmul(vec2 a, vec2 b) {
+    return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+uint bit_reverse_7(uint x) {
+    x = ((x & 0x55u) << 1u) | ((x & 0xAAu) >> 1u);
+    x = ((x & 0x33u) << 2u) | ((x & 0xCCu) >> 2u);
+    x = ((x & 0x0Fu) << 4u) | ((x & 0xF0u) >> 4u);
+    return x >> 1u;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint line = gl_WorkGroupID.x;
+    int cascade = int(gl_WorkGroupID.y);
+
+    ivec3 read_coord = (u_fft.axis == 0u)
+        ? ivec3(int(tid), int(line), cascade)
+        : ivec3(int(line), int(tid), cascade);
+
+    uint rev = bit_reverse_7(tid);
+    s_buf[0][rev] = imageLoad(u_in0, read_coord);
+    s_buf[1][rev] = imageLoad(u_in1, read_coord);
+    s_buf[2][rev] = imageLoad(u_in2, read_coord);
+    s_buf[3][rev] = imageLoad(u_in3, read_coord);
+    barrier();
+
+    // 7-stage iterative radix-2 IFFT (positive exp(+i * 2pi * k / size)).
+    for (uint s = 0u; s < LOG2_N; s++) {
+        uint half_size = 1u << s;
+        uint size = half_size << 1u;
+        uint group = tid / size;
+        uint idx = tid % size;
+        if (idx < half_size) {
+            uint i0 = group * size + idx;
+            uint i1 = i0 + half_size;
+            float angle = TWO_PI * float(idx) / float(size);
+            vec2 tw = vec2(cos(angle), sin(angle));
+            for (int c = 0; c < 4; c++) {
+                vec4 a = s_buf[c][i0];
+                vec4 b = s_buf[c][i1];
+                vec2 t0 = cmul(tw, b.xy);
+                vec2 t1 = cmul(tw, b.zw);
+                s_buf[c][i0] = vec4(a.xy + t0, a.zw + t1);
+                s_buf[c][i1] = vec4(a.xy - t0, a.zw - t1);
+            }
+        }
+        barrier();
+    }
+
+    ivec3 write_coord = read_coord;
+    if (u_fft.axis == 0u) {
+        imageStore(o_out0, write_coord, s_buf[0][tid]);
+        imageStore(o_out1, write_coord, s_buf[1][tid]);
+        imageStore(o_out2, write_coord, s_buf[2][tid]);
+        imageStore(o_out3, write_coord, s_buf[3][tid]);
+        return;
+    }
+
+    // Vertical pass: sign-flip for centered k in [-N/2, N/2), extract real parts,
+    // compute exact Jacobian & persistent breaking-wave foam.
+    float sign_flip = (((line + tid) & 1u) == 0u) ? 1.0 : -1.0;
+
+    float h = s_buf[0][tid].x * sign_flip;
+    float dx = s_buf[0][tid].z * sign_flip;
+    float dz = s_buf[1][tid].x * sign_flip;
+    float dh_dx = s_buf[1][tid].z * sign_flip;
+    float dh_dz = s_buf[2][tid].x * sign_flip;
+    float ddx_dx = s_buf[2][tid].z * sign_flip;
+    float ddz_dz = s_buf[3][tid].x * sign_flip;
+    float ddx_dz = s_buf[3][tid].z * sign_flip;
+
+    float precip = clamp(max(u_atmo.weather_and_season.y, u_atmo.weather_and_season.z), 0.0, 1.0);
+    float ripple_scale = clamp(u_atmo.tuning_b.y, 0.2, 2.5);
+    float lambda = mix(0.75, 1.15, precip) * ripple_scale;
+
+    float j_xx = 1.0 + lambda * ddx_dx;
+    float j_zz = 1.0 + lambda * ddz_dz;
+    float j_xz = lambda * ddx_dz;
+    float J = j_xx * j_zz - j_xz * j_xz;
+
+    float prev_foam = imageLoad(io_grad_foam, write_coord).z;
+    float dt = clamp(u_frame.jitter_and_dt.z, 0.0, 0.1);
+    float j_thresh = mix(0.18, 0.30, precip);
+    float foam_gen = (cascade == 2) ? 0.0 : clamp((j_thresh - J) * 1.4, 0.0, 1.0);
+    float foam = max(prev_foam * exp(-dt / 4.0), foam_gen);
+
+    imageStore(o_disp, write_coord, vec4(dx * lambda, h, dz * lambda, J));
+    imageStore(io_grad_foam, write_coord, vec4(dh_dx, dh_dz, foam, 1.0));
+}

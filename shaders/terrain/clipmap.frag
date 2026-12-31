@@ -69,10 +69,18 @@ float height_blend_factor(float w_a, float h_a, float w_b, float h_b, float dept
 }
 
 vec3 pbr_rg_to_world_pert(vec2 rg, vec3 macro_n, float strength) {
-    vec2 t = (rg * 2.0 - 1.0) * strength;
+    // Reoriented Normal Mapping (RNM) in tangent space, transformed into world space.
+    vec2 xy = (rg * 2.0 - 1.0) * strength;
+    vec3 n1 = vec3(0.0, 0.0, 1.0);
+    vec3 n2 = normalize(vec3(xy, 1.0));
+    vec3 t_rnm = n1 + vec3(0.0, 0.0, 1.0);
+    vec3 u_rnm = n2 * vec3(-1.0, -1.0, 1.0);
+    vec3 rnm = normalize(t_rnm * (dot(t_rnm, u_rnm) / max(t_rnm.z, 1e-4)) - u_rnm);
+
     vec3 T = normalize(vec3(1.0, 0.0, 0.0) - macro_n * macro_n.x);
     vec3 B = cross(macro_n, T);
-    return T * t.x + B * t.y;
+    vec3 world_n = normalize(T * rnm.x + B * rnm.y + macro_n * rnm.z);
+    return world_n - macro_n;
 }
 
 vec2 hash22_hex(vec2 p) {
@@ -81,7 +89,22 @@ vec2 hash22_hex(vec2 p) {
     return fract((p3.xx + p3.yz) * p3.zy);
 }
 
-// Mikkelsen-style hex/simplex anti-tiling using pre-offset dFdx/dFdy for clean mipmaps.
+mat2 hex_rot2(vec2 vertex, float rot_strength) {
+    float angle = (hash22_hex(vertex + vec2(37.1, 91.7)).x * 2.0 - 1.0) * 3.14159265 * rot_strength;
+    float cs = cos(angle);
+    float si = sin(angle);
+    return mat2(cs, si, -si, cs);
+}
+
+vec3 gain3(vec3 x, float r) {
+    vec3 k = vec3(clamp(r, 0.001, 0.999));
+    vec3 lo = 0.5 * pow(2.0 * clamp(x, 0.0, 0.5), log(1.0 - k) / log(0.5));
+    vec3 hi = 1.0 - 0.5 * pow(2.0 * (1.0 - clamp(x, 0.5, 1.0)), log(1.0 - k) / log(0.5));
+    return mix(lo, hi, step(vec3(0.5), x));
+}
+
+// Mikkelsen (JCGT 2022) Practical Real-Time Hex-Tiling with per-hex rotation,
+// luminance contrast weighting, Gain3 S-curve blending, and linear normal blending.
 void sample_hex_pbr(vec2 uv, float layer, bool use_hex, out vec4 out_alb, out vec4 out_no) {
     vec2 ddx = dFdx(uv);
     vec2 ddy = dFdy(uv);
@@ -91,7 +114,11 @@ void sample_hex_pbr(vec2 uv, float layer, bool use_hex, out vec4 out_alb, out ve
         return;
     }
     const mat2 TO_SKEW = mat2(1.0, 0.0, -0.57735027, 1.15470054);
-    vec2 sk = TO_SKEW * (uv * 1.15);
+    const mat2 INV_SKEW = mat2(1.0, 0.0, 0.5, 0.86602540);
+    const float ROT_STRENGTH = 0.65;
+
+    vec2 st = uv * 1.15;
+    vec2 sk = TO_SKEW * st;
     vec2 base_id = floor(sk);
     vec2 f = fract(sk);
     vec2 v1 = base_id;
@@ -100,19 +127,45 @@ void sample_hex_pbr(vec2 uv, float layer, bool use_hex, out vec4 out_alb, out ve
     vec3 w = (f.x > f.y)
         ? vec3(1.0 - f.x, f.x - f.y, f.y)
         : vec3(1.0 - f.y, f.y - f.x, f.x);
-    w = pow(max(w, vec3(0.0)), vec3(3.0));
-    w /= max(w.x + w.y + w.z, 1e-4);
 
-    vec2 uv1 = uv + hash22_hex(v1);
-    vec2 uv2 = uv + hash22_hex(v2);
-    vec2 uv3 = uv + hash22_hex(v3);
+    vec2 cen1 = INV_SKEW * v1 / 1.15;
+    vec2 cen2 = INV_SKEW * v2 / 1.15;
+    vec2 cen3 = INV_SKEW * v3 / 1.15;
 
-    out_alb = textureGrad(u_pbr_albedo, vec3(uv1, layer), ddx, ddy) * w.x
-        + textureGrad(u_pbr_albedo, vec3(uv2, layer), ddx, ddy) * w.y
-        + textureGrad(u_pbr_albedo, vec3(uv3, layer), ddx, ddy) * w.z;
-    out_no = textureGrad(u_pbr_norm_orm, vec3(uv1, layer), ddx, ddy) * w.x
-        + textureGrad(u_pbr_norm_orm, vec3(uv2, layer), ddx, ddy) * w.y
-        + textureGrad(u_pbr_norm_orm, vec3(uv3, layer), ddx, ddy) * w.z;
+    mat2 r1 = hex_rot2(v1, ROT_STRENGTH);
+    mat2 r2 = hex_rot2(v2, ROT_STRENGTH);
+    mat2 r3 = hex_rot2(v3, ROT_STRENGTH);
+
+    vec2 uv1 = r1 * (uv - cen1) + cen1 + hash22_hex(v1);
+    vec2 uv2 = r2 * (uv - cen2) + cen2 + hash22_hex(v2);
+    vec2 uv3 = r3 * (uv - cen3) + cen3 + hash22_hex(v3);
+
+    vec4 a1 = textureGrad(u_pbr_albedo, vec3(uv1, layer), r1 * ddx, r1 * ddy);
+    vec4 a2 = textureGrad(u_pbr_albedo, vec3(uv2, layer), r2 * ddx, r2 * ddy);
+    vec4 a3 = textureGrad(u_pbr_albedo, vec3(uv3, layer), r3 * ddx, r3 * ddy);
+
+    vec4 no1 = textureGrad(u_pbr_norm_orm, vec3(uv1, layer), r1 * ddx, r1 * ddy);
+    vec4 no2 = textureGrad(u_pbr_norm_orm, vec3(uv2, layer), r2 * ddx, r2 * ddy);
+    vec4 no3 = textureGrad(u_pbr_norm_orm, vec3(uv3, layer), r3 * ddx, r3 * ddy);
+
+    // Luminance contrast weighting + Gain3 S-curve for albedo/AO/roughness.
+    const vec3 Lw = vec3(0.2126, 0.7152, 0.0722);
+    vec3 lum = vec3(dot(a1.rgb, Lw), dot(a2.rgb, Lw), dot(a3.rgb, Lw));
+    vec3 dw = mix(vec3(1.0), lum, 0.6);
+    vec3 wp = dw * pow(max(w, vec3(0.0)), vec3(7.0));
+    wp /= max(wp.x + wp.y + wp.z, 1e-5);
+    vec3 w_s = gain3(wp, 0.75);
+    w_s /= max(w_s.x + w_s.y + w_s.z, 1e-5);
+
+    out_alb = a1 * w_s.x + a2 * w_s.y + a3 * w_s.z;
+
+    // Linear weights (r=0.5) for inverse-rotated tangent normals; S-curve weights for AO/roughness.
+    vec2 n1 = transpose(r1) * (no1.rg * 2.0 - 1.0);
+    vec2 n2 = transpose(r2) * (no2.rg * 2.0 - 1.0);
+    vec2 n3 = transpose(r3) * (no3.rg * 2.0 - 1.0);
+    vec2 n_blend = n1 * wp.x + n2 * wp.y + n3 * wp.z;
+    vec2 ao_r = no1.ba * w_s.x + no2.ba * w_s.y + no3.ba * w_s.z;
+    out_no = vec4(n_blend * 0.5 + 0.5, ao_r);
 }
 
 vec2 sky_view_uv(vec3 rd) {
@@ -149,18 +202,33 @@ vec3 fresnel_schlick(float cos_theta, vec3 f0) {
     return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec2 vogel_disk(int i, int count, float rot_rad) {
+    float r = sqrt((float(i) + 0.5) / float(count));
+    float theta = float(i) * 2.3999632 + rot_rad;
+    return vec2(cos(theta), sin(theta)) * r;
+}
+
+vec3 gtao_multi_bounce(float vis, vec3 albedo) {
+    vec3 a = 2.0404 * albedo - 0.3324;
+    vec3 b = -4.7951 * albedo + 0.6417;
+    vec3 c = 2.7552 * albedo + 0.6903;
+    float v = clamp(vis, 0.0, 1.0);
+    return max(vec3(v), ((v * a + b) * v + c) * v);
+}
+
 float sample_csm_shadow(vec3 world_pos, vec3 n, vec3 l, float dist) {
     int cascade = 2;
     float bias = 0.0022;
-    float filter_px = 1.6;
     if (dist < u_shadow.cascade_splits_m.x) {
         cascade = 0;
         bias = 0.0010;
-        filter_px = 1.4;
     } else if (dist < u_shadow.cascade_splits_m.y) {
         cascade = 1;
         bias = 0.0016;
-        filter_px = 1.5;
     }
 
     vec3 offset_pos = world_pos + n * (0.35 + float(cascade) * 0.55);
@@ -173,17 +241,40 @@ float sample_csm_shadow(vec3 world_pos, vec3 n, vec3 l, float dist) {
 
     float n_dot_l = clamp(dot(n, l), 0.0, 1.0);
     float slope_bias = bias * (1.0 + (1.0 - n_dot_l) * 2.0);
-    float texel = filter_px / max(u_shadow.cascade_splits_m.w, 1.0);
+    float inv_map_size = 1.0 / max(u_shadow.cascade_splits_m.w, 1.0);
+    float rot_rad = ign(gl_FragCoord.xy) * 2.0 * PI;
 
-    float angle = hash21(gl_FragCoord.xy) * 2.0 * PI;
-    float s = sin(angle);
-    float c = cos(angle);
-    mat2 rot = mat2(c, -s, s, c);
+    // PCSS blocker search on cascades 0 & 1 (standard 0..1 depth: stored < ndc.z - slope_bias is a blocker).
+    float pen_px = 1.6;
+    if (cascade <= 1) {
+        float search_r = ((cascade == 0) ? 4.5 : 2.8) * inv_map_size;
+        float blocker_sum = 0.0;
+        int blockers = 0;
+        for (int i = 0; i < 6; i++) {
+            vec2 suv = clamp(uv + vogel_disk(i, 6, rot_rad) * search_r, vec2(0.0), vec2(1.0));
+            float stored = texture(u_csm_array, vec3(suv, float(cascade))).r;
+            if (stored < ndc.z - slope_bias) {
+                blocker_sum += stored;
+                blockers++;
+            }
+        }
+        if (blockers == 0) {
+            return 1.0;
+        }
+        float avg_blocker_z = blocker_sum / float(blockers);
+        float depth_diff = max(ndc.z - avg_blocker_z, 0.0);
+        pen_px = clamp(
+            0.65 + depth_diff * ((cascade == 0) ? 950.0 : 420.0),
+            0.75,
+            (cascade == 0) ? 5.5 : 3.2
+        );
+    }
 
+    float texel = pen_px * inv_map_size;
     int taps = (cascade == 0) ? 16 : 8;
     float lit = 0.0;
     for (int i = 0; i < taps; i++) {
-        vec2 suv = clamp(uv + (rot * POISSON_16[i]) * texel, vec2(0.0), vec2(1.0));
+        vec2 suv = clamp(uv + vogel_disk(i, taps, rot_rad) * texel, vec2(0.0), vec2(1.0));
         float stored = texture(u_csm_array, vec3(suv, float(cascade))).r;
         lit += (ndc.z - slope_bias <= stored) ? 1.0 : 0.0;
     }
@@ -781,12 +872,14 @@ void main() {
         vec3 overcast_sky = vec3(0.36, 0.42, 0.48) * day_k * overcast_hemi;
         sky_irrad = mix(sky_irrad, overcast_sky, precip_lit * 0.84);
     }
-    vec3 ambient = albedo * sky_irrad * (1.42 * INV_PI) * ao;
+    vec3 ao_mb = gtao_multi_bounce(ao, albedo);
+    vec3 ambient = albedo * sky_irrad * (1.42 * INV_PI) * ao_mb;
 
-    // Subtle ground bounce fill and low-sun horizon rim light to keep backlit slopes readable.
-    vec3 ground_bounce = (sky_mid_sun * 0.08 + sun_t * 0.06 * max(l.y, 0.04))
-        * clamp(1.0 - n.y * 0.65, 0.25, 1.0) * sun_above;
-    ambient += albedo * ground_bounce * INV_PI * ao;
+    // 1st-bounce sunlit slope/ground GI for shaded valley walls (warm indirect sunlight).
+    float bounce_facing = clamp(dot(n, -vec3(l.x, -0.35, l.z)), 0.0, 1.0);
+    ambient += albedo * sun_t * vec3(0.16, 0.14, 0.09)
+        * bounce_facing * sun_above * mix(1.0, 0.15, precip_lit)
+        * (1.0 - shadow * 0.55) * gtao_multi_bounce(gtao, albedo);
 
     float rim_grazing = pow(1.0 - n_dot_v, 3.2) * smoothstep(-0.25, 0.85, dot(v, -l));
     vec3 rim_light = (sky_mid_sun * 0.45 + sun_t * 0.35)

@@ -1,0 +1,307 @@
+//! Left dock column: two separate floating boxes for `Scene` and `FileSystem`.
+
+use std::path::Path;
+
+use crate::scene::asset::EnvironmentMode;
+use crate::scene::world::SceneState;
+
+use super::theme::{
+    ACCENT, BG_CANVAS, BG_CARD, BG_PANEL, RADIUS_PANEL, SPACE_SM, SPACE_XS, TEXT_MUTED,
+    TEXT_ON_ACCENT, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use super::widgets::{action_button, draw_fs_icon, draw_node_icon, filter_input};
+use super::{EditorState, FsEntry, HierarchyNode};
+
+pub fn scan_dir(path: &Path, depth: usize, max_depth: usize) -> Option<FsEntry> {
+    if !path.exists() {
+        return None;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string_lossy().to_string());
+    let is_dir = path.is_dir();
+    let mut children = Vec::new();
+    if is_dir
+        && depth < max_depth
+        && let Ok(entries) = std::fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            if let Some(child) = scan_dir(&entry.path(), depth + 1, max_depth) {
+                children.push(child);
+            }
+        }
+        children.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    }
+    Some(FsEntry {
+        name,
+        path: path.to_string_lossy().to_string(),
+        is_dir,
+        children,
+    })
+}
+
+fn draw_fs_tree(ui: &mut egui::Ui, entries: &[FsEntry], filter: &str, selected_path: &mut String) {
+    for entry in entries {
+        let res_path = format!("res://{}", entry.path.replace('\\', "/"));
+        if entry.is_dir {
+            let matches_self =
+                filter.is_empty() || entry.name.to_ascii_lowercase().contains(filter);
+            let has_matching_child = !filter.is_empty()
+                && entry
+                    .children
+                    .iter()
+                    .any(|c| c.name.to_ascii_lowercase().contains(filter));
+            if !matches_self && !has_matching_child {
+                continue;
+            }
+            let header = egui::CollapsingHeader::new(
+                egui::RichText::new(&entry.name)
+                    .size(11.5)
+                    .color(TEXT_PRIMARY),
+            )
+            .id_salt(&entry.path)
+            .default_open(!filter.is_empty())
+            .show(ui, |ui| {
+                draw_fs_tree(ui, &entry.children, filter, selected_path);
+            });
+            if header.header_response.clicked() {
+                *selected_path = res_path;
+            }
+        } else if filter.is_empty() || entry.name.to_ascii_lowercase().contains(filter) {
+            let is_sel = *selected_path == res_path;
+            let resp = ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                draw_fs_icon(
+                    ui.painter(),
+                    ir.center(),
+                    false,
+                    if is_sel { ACCENT } else { TEXT_MUTED },
+                );
+                ui.selectable_label(
+                    is_sel,
+                    egui::RichText::new(&entry.name)
+                        .size(11.0)
+                        .color(if is_sel {
+                            TEXT_ON_ACCENT
+                        } else {
+                            TEXT_SECONDARY
+                        }),
+                )
+            });
+            if resp.inner.clicked() {
+                *selected_path = res_path;
+            }
+        }
+    }
+}
+
+pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut SceneState) {
+    let is_empty = matches!(scene.environment_mode, EnvironmentMode::Empty { .. });
+    egui::Panel::left("verugeng_left_panel")
+        .exact_size(240.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(BG_CANVAS)
+                .inner_margin(egui::Margin::same(SPACE_XS as i8)),
+        )
+        .show(ui, |ui| {
+            let total_h = ui.available_height();
+            let gap = SPACE_XS;
+            let scene_h = ((total_h - gap) * 0.54).max(160.0);
+            let fs_h = (total_h - gap - scene_h).max(120.0);
+
+            // Box 1: Scene hierarchy (own card + own scroll)
+            egui::Frame::NONE
+                .fill(BG_PANEL)
+                .corner_radius(egui::CornerRadius::same(RADIUS_PANEL))
+                .inner_margin(egui::Margin::same(SPACE_SM as i8))
+                .show(ui, |ui| {
+                    ui.set_min_height(scene_h - SPACE_SM * 2.0);
+                    ui.set_max_height(scene_h - SPACE_SM * 2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Scene")
+                                .strong()
+                                .size(12.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        if !is_empty {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if action_button(
+                                        ui,
+                                        "+",
+                                        editor.chrome.add_node_menu_open,
+                                        24.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        editor.chrome.add_node_menu_open =
+                                            !editor.chrome.add_node_menu_open;
+                                    }
+                                },
+                            );
+                        }
+                    });
+                    if !is_empty && editor.chrome.add_node_menu_open {
+                        egui::Frame::NONE
+                            .fill(BG_CARD)
+                            .corner_radius(egui::CornerRadius::same(RADIUS_PANEL))
+                            .inner_margin(egui::Margin::same(SPACE_XS as i8))
+                            .show(ui, |ui| {
+                                if action_button(ui, "Point Light", false, ui.available_width())
+                                    .clicked()
+                                {
+                                    scene.spawn_camera_light();
+                                    editor.chrome.selected = HierarchyNode::PointLights;
+                                    editor.push_log("Added Point Light at camera.");
+                                    editor.chrome.add_node_menu_open = false;
+                                }
+                            });
+                    }
+                    filter_input(ui, &mut editor.chrome.search_query, "Filter Nodes...");
+                    ui.add_space(SPACE_XS);
+                    let q = editor.chrome.search_query.to_ascii_lowercase();
+                    egui::ScrollArea::vertical()
+                        .id_salt("scene_tree_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if is_empty {
+                                let nodes = [
+                                    HierarchyNode::Environment,
+                                    HierarchyNode::Camera,
+                                    HierarchyNode::TestCube,
+                                ];
+                                for node in nodes {
+                                    let lbl = node.label();
+                                    if !q.is_empty() && !lbl.to_ascii_lowercase().contains(&q) {
+                                        continue;
+                                    }
+                                    draw_node_row(ui, editor, node, lbl);
+                                }
+                            } else {
+                                egui::CollapsingHeader::new("World")
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        let groups: [(&str, &[HierarchyNode]); 3] = [
+                                            (
+                                                "Environment",
+                                                &[
+                                                    HierarchyNode::SunAndSky,
+                                                    HierarchyNode::Clouds,
+                                                    HierarchyNode::VolumetricFog,
+                                                    HierarchyNode::FftWater,
+                                                    HierarchyNode::Terrain,
+                                                    HierarchyNode::Forest,
+                                                ],
+                                            ),
+                                            ("Lights", &[HierarchyNode::PointLights]),
+                                            ("Cameras", &[HierarchyNode::Camera]),
+                                        ];
+                                        for (gname, nodes) in groups {
+                                            egui::CollapsingHeader::new(
+                                                egui::RichText::new(gname)
+                                                    .size(11.5)
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .default_open(true)
+                                            .show(
+                                                ui,
+                                                |ui| {
+                                                    for &node in nodes {
+                                                        let lbl = node.label();
+                                                        if !q.is_empty()
+                                                            && !lbl
+                                                                .to_ascii_lowercase()
+                                                                .contains(&q)
+                                                        {
+                                                            continue;
+                                                        }
+                                                        draw_node_row(ui, editor, node, lbl);
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    });
+                            }
+                        });
+                });
+
+            ui.add_space(gap);
+
+            // Box 2: FileSystem browser (own card + own scroll)
+            egui::Frame::NONE
+                .fill(BG_PANEL)
+                .corner_radius(egui::CornerRadius::same(RADIUS_PANEL))
+                .inner_margin(egui::Margin::same(SPACE_SM as i8))
+                .show(ui, |ui| {
+                    ui.set_min_height((fs_h - SPACE_SM * 2.0).max(80.0));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("FileSystem")
+                                .strong()
+                                .size(12.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if action_button(ui, "Refresh", false, 60.0).clicked() {
+                                editor.chrome.refresh_fs_cache();
+                            }
+                        });
+                    });
+                    filter_input(ui, &mut editor.chrome.fs_filter, "Filter Files...");
+                    ui.add_space(SPACE_XS);
+                    let fqf = editor.chrome.fs_filter.to_ascii_lowercase();
+                    egui::ScrollArea::vertical()
+                        .id_salt("fs_tree_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::CollapsingHeader::new(
+                                egui::RichText::new("res://")
+                                    .strong()
+                                    .size(11.5)
+                                    .color(ACCENT),
+                            )
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                draw_fs_tree(
+                                    ui,
+                                    &editor.chrome.fs_cache,
+                                    &fqf,
+                                    &mut editor.chrome.selected_fs_path,
+                                );
+                            });
+                        });
+                });
+        });
+}
+
+fn draw_node_row(ui: &mut egui::Ui, editor: &mut EditorState, node: HierarchyNode, lbl: &str) {
+    let active = editor.chrome.selected == node;
+    let clicked = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (ir, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            draw_node_icon(
+                ui.painter(),
+                ir.center(),
+                node,
+                if active { ACCENT } else { TEXT_MUTED },
+            );
+            ui.selectable_label(
+                active,
+                egui::RichText::new(lbl).color(if active {
+                    TEXT_ON_ACCENT
+                } else {
+                    TEXT_SECONDARY
+                }),
+            )
+            .clicked()
+        })
+        .inner;
+    if clicked {
+        editor.chrome.selected = node;
+    }
+}

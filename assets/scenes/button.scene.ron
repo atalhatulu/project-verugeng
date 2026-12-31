@@ -1,0 +1,16 @@
+(
+    name: "Button",
+    exposed_signals: [
+        (entity_id: "btn_switch", name: "pressed"),
+    ],
+    entities: [
+        (
+            id: "btn_switch",
+            name: "Wall Button",
+            components: [
+                Transform((position: (0.0, 1.2, 0.0))),
+                Button(pressed: false),
+            ],
+        ),
+    ],
+)

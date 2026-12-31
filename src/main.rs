@@ -12,7 +12,11 @@ fn main() -> ExitCode {
     .init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let config = EngineConfig::default();
+    let mut config = EngineConfig::default();
+    if let Some((w, h)) = parse_window_size(&args) {
+        config.window.width = w;
+        config.window.height = h;
+    }
 
     if args.iter().any(|a| a == "--bootstrap-only") {
         return match run_bootstrap_check(config) {
@@ -34,10 +38,12 @@ fn main() -> ExitCode {
     let no_crosshair = args.iter().any(|a| a == "--no-crosshair");
     let no_hud = args.iter().any(|a| a == "--no-hud");
     let no_lights = args.iter().any(|a| a == "--no-lights");
-    let open_menu = args.iter().any(|a| a == "--menu");
+    let open_menu = args.iter().any(|a| a == "--menu" || a == "--open-menu");
+    let open_editor = args.iter().any(|a| a == "--editor");
     let debug_view = parse_debug_view(&args);
     let initial_season = parse_season(&args);
     let initial_weather = parse_weather(&args);
+    let dump_heightmap_path = parse_dump_heightmap_path(&args);
     match run_windowed(
         config,
         smoke_frames,
@@ -51,9 +57,11 @@ fn main() -> ExitCode {
         no_hud,
         no_lights,
         open_menu,
+        open_editor,
         debug_view,
         initial_season,
         initial_weather,
+        dump_heightmap_path,
     ) {
         Ok(outcome) => {
             log::info!(
@@ -134,6 +142,39 @@ fn parse_weather(args: &[String]) -> Option<verugeng::scene::world::WeatherPrese
         "storm" => Some(WeatherPreset::Storm),
         _ => None,
     }
+}
+
+fn parse_dump_heightmap_path(args: &[String]) -> Option<PathBuf> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--dump-heightmap" {
+            return iter.next().map(PathBuf::from);
+        }
+        if let Some(rest) = arg.strip_prefix("--dump-heightmap=") {
+            return Some(PathBuf::from(rest));
+        }
+    }
+    None
+}
+
+fn parse_window_size(args: &[String]) -> Option<(u32, u32)> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let raw = if arg == "--size" {
+            iter.next().map(String::as_str)
+        } else {
+            arg.strip_prefix("--size=")
+        };
+        if let Some(val) = raw
+            && let Some((w_s, h_s)) = val.split_once('x')
+            && let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>())
+            && w >= 640
+            && h >= 480
+        {
+            return Some((w, h));
+        }
+    }
+    None
 }
 
 fn parse_smoke_frames(args: &[String]) -> Option<u32> {
