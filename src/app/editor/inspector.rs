@@ -487,5 +487,6 @@ fn draw_entity_inspector(
                 }
             }
             super::workbench::draw_workbench_inspector(ui, editor, scene);
+            super::workbench::draw_cloth_lab_panel(ui, scene);
         });
 }

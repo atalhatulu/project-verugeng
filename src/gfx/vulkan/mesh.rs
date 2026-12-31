@@ -106,8 +106,10 @@ pub struct PrimitiveMeshSystem {
     sphere: PrimitiveBuffers,
     plane: PrimitiveBuffers,
     cloth_vb: [GpuBuffer; FRAMES_IN_FLIGHT],
-    cloth_ib: GpuBuffer,
+    cloth_ib: [GpuBuffer; FRAMES_IN_FLIGHT],
     cloth_index_count: u32,
+    cloth_frame_index_count: [u32; FRAMES_IN_FLIGHT],
+    cloth_last_torn: [usize; FRAMES_IN_FLIGHT],
     cloth_max_index_count: u32,
     pool: vk::DescriptorPool,
     set_layout: vk::DescriptorSetLayout,
@@ -356,25 +358,38 @@ impl PrimitiveMeshSystem {
             )?,
         ];
         let cloth_indices = ClothSim::build_double_sided_indices(DEFAULT_CLOTH_W, DEFAULT_CLOTH_H);
-        let mut cloth_ib = GpuBuffer::new_host_visible(
+        let mut cloth_ib_0 = GpuBuffer::new_host_visible(
             device,
             allocator,
             budget,
-            "cloth_ib",
+            "cloth_ib_0",
             std::mem::size_of_val(cloth_indices.as_slice()) as u64,
             vk::BufferUsageFlags::INDEX_BUFFER,
             VramCategory::Misc,
         )?;
-        cloth_ib.write_slice(&cloth_indices)?;
+        cloth_ib_0.write_slice(&cloth_indices)?;
+        let mut cloth_ib_1 = GpuBuffer::new_host_visible(
+            device,
+            allocator,
+            budget,
+            "cloth_ib_1",
+            std::mem::size_of_val(cloth_indices.as_slice()) as u64,
+            vk::BufferUsageFlags::INDEX_BUFFER,
+            VramCategory::Misc,
+        )?;
+        cloth_ib_1.write_slice(&cloth_indices)?;
+        let cloth_max_index_count = cloth_indices.len() as u32;
 
         Ok(Self {
             cube,
             sphere,
             plane,
             cloth_vb,
-            cloth_ib,
+            cloth_ib: [cloth_ib_0, cloth_ib_1],
             cloth_index_count: 0,
-            cloth_max_index_count: cloth_indices.len() as u32,
+            cloth_frame_index_count: [cloth_max_index_count; FRAMES_IN_FLIGHT],
+            cloth_last_torn: [usize::MAX; FRAMES_IN_FLIGHT],
+            cloth_max_index_count,
             pool,
             set_layout,
             pipeline_layout,
@@ -405,7 +420,17 @@ impl PrimitiveMeshSystem {
             .map(|(pos, normal)| MeshVertex { pos, normal })
             .collect();
         if self.cloth_vb[frame_idx].write_slice(&verts).is_ok() {
-            self.cloth_index_count = self.cloth_max_index_count;
+            if self.cloth_last_torn[frame_idx] != sim.torn_count {
+                let active = sim.build_active_double_sided_indices();
+                if active.is_empty() {
+                    self.cloth_frame_index_count[frame_idx] = 0;
+                } else if self.cloth_ib[frame_idx].write_slice(&active).is_ok() {
+                    self.cloth_frame_index_count[frame_idx] = active.len() as u32;
+                }
+                self.cloth_last_torn[frame_idx] = sim.torn_count;
+            }
+            self.cloth_index_count = self.cloth_frame_index_count[frame_idx]
+                .min(self.cloth_max_index_count);
         }
     }
 
@@ -535,7 +560,7 @@ impl PrimitiveMeshSystem {
                     );
                     device.cmd_bind_index_buffer(
                         cmd,
-                        self.cloth_ib.buffer,
+                        self.cloth_ib[frame_idx].buffer,
                         0,
                         vk::IndexType::UINT32,
                     );
@@ -738,7 +763,7 @@ impl PrimitiveMeshSystem {
                 );
                 device.cmd_bind_index_buffer(
                     cmd,
-                    self.cloth_ib.buffer,
+                    self.cloth_ib[frame_idx].buffer,
                     0,
                     vk::IndexType::UINT32,
                 );
@@ -760,7 +785,9 @@ impl PrimitiveMeshSystem {
         for vb in &mut self.cloth_vb {
             vb.destroy(device, allocator, budget);
         }
-        self.cloth_ib.destroy(device, allocator, budget);
+        for ib in &mut self.cloth_ib {
+            ib.destroy(device, allocator, budget);
+        }
         unsafe {
             if self.hdr_wire != self.hdr_solid {
                 device.destroy_pipeline(self.hdr_wire, None);

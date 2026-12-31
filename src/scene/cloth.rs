@@ -28,6 +28,8 @@ pub struct DistanceConstraint {
     pub b: usize,
     pub rest_len: f32,
     pub compliance: f32,
+    pub is_tearable: bool,
+    pub broken: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -43,9 +45,14 @@ pub struct ClothSim {
     pub velocities: Vec<Vec3>,
     pub inv_masses: Vec<f32>,
     pub constraints: Vec<DistanceConstraint>,
+    pub tri_broken: Vec<bool>,
     pub obstacles: Vec<ClothBoxObstacle>,
     pub wind_base: Vec3,
     pub wind_gust_amp: f32,
+    pub wind_turbulence: f32,
+    pub tear_ratio: f32,
+    pub max_tears_per_step: usize,
+    pub torn_count: usize,
     pub gravity: Vec3,
     pub damping: f32,
     pub last_obstacle_hits: usize,
@@ -81,7 +88,7 @@ impl ClothSim {
 
         let idx = |x: usize, y: usize| y * w + x;
         let mut constraints = Vec::new();
-        let mut add = |a: usize, b: usize, compliance: f32| {
+        let mut add = |a: usize, b: usize, compliance: f32, is_tearable: bool| {
             let rest_len = (positions[b] - positions[a]).length();
             if rest_len > 1e-6 {
                 constraints.push(DistanceConstraint {
@@ -89,6 +96,8 @@ impl ClothSim {
                     b,
                     rest_len,
                     compliance,
+                    is_tearable,
+                    broken: false,
                 });
             }
         };
@@ -97,24 +106,25 @@ impl ClothSim {
         for y in 0..h {
             for x in 0..w {
                 if x + 1 < w {
-                    add(idx(x, y), idx(x + 1, y), 1e-5);
+                    add(idx(x, y), idx(x + 1, y), 1e-5, true);
                 }
                 if y + 1 < h {
-                    add(idx(x, y), idx(x, y + 1), 1e-5);
+                    add(idx(x, y), idx(x, y + 1), 1e-5, true);
                 }
                 if x + 1 < w && y + 1 < h {
-                    add(idx(x, y), idx(x + 1, y + 1), 5e-5);
-                    add(idx(x + 1, y), idx(x, y + 1), 5e-5);
+                    add(idx(x, y), idx(x + 1, y + 1), 5e-5, true);
+                    add(idx(x + 1, y), idx(x, y + 1), 5e-5, true);
                 }
                 if x + 2 < w {
-                    add(idx(x, y), idx(x + 2, y), 4e-3);
+                    add(idx(x, y), idx(x + 2, y), 4e-3, false);
                 }
                 if y + 2 < h {
-                    add(idx(x, y), idx(x, y + 2), 4e-3);
+                    add(idx(x, y), idx(x, y + 2), 4e-3, false);
                 }
             }
         }
 
+        let tri_count = (w - 1) * (h - 1) * 2;
         Self {
             width: w,
             height: h,
@@ -127,9 +137,14 @@ impl ClothSim {
             velocities,
             inv_masses,
             constraints,
+            tri_broken: vec![false; tri_count],
             obstacles: Vec::new(),
             wind_base: Vec3::new(0.5, 0.1, 7.5),
             wind_gust_amp: 3.5,
+            wind_turbulence: 1.0,
+            tear_ratio: 1.65,
+            max_tears_per_step: 6,
+            torn_count: 0,
             gravity: Vec3::new(0.0, -9.81, 0.0),
             damping: 0.02,
             last_obstacle_hits: 0,
@@ -186,7 +201,34 @@ impl ClothSim {
                 self.inv_masses[i] = if pinned { 0.0 } else { 1.0 };
             }
         }
+        for c in &mut self.constraints {
+            c.broken = false;
+        }
+        self.tri_broken.fill(false);
+        self.torn_count = 0;
         self.last_obstacle_hits = 0;
+    }
+
+    fn mark_triangles_for_broken_edge(&mut self, a: usize, b: usize) {
+        let w = self.width;
+        let h = self.height;
+        let mut ti = 0usize;
+        for y in 0..(h - 1) {
+            for x in 0..(w - 1) {
+                let i00 = y * w + x;
+                let i10 = i00 + 1;
+                let i01 = i00 + w;
+                let i11 = i01 + 1;
+                for tri in [(i00, i10, i11), (i00, i11, i01)] {
+                    let has_a = tri.0 == a || tri.1 == a || tri.2 == a;
+                    let has_b = tri.0 == b || tri.1 == b || tri.2 == b;
+                    if has_a && has_b {
+                        self.tri_broken[ti] = true;
+                    }
+                    ti += 1;
+                }
+            }
+        }
     }
 
     pub fn step(&mut self, time_sec: f32, dt_sec: f32, substeps: usize) {
@@ -199,14 +241,21 @@ impl ClothSim {
         let gh = self.height;
         let mut lambdas = vec![0.0_f32; self.constraints.len()];
         let mut aero_acc = vec![Vec3::ZERO; n];
+        let mut newly_broken: Vec<(usize, usize)> = Vec::new();
+        let mut tears_this_step = 0usize;
         self.last_obstacle_hits = 0;
 
         for s in 0..steps {
             let t = time_sec + s as f32 * h;
             aero_acc.fill(Vec3::ZERO);
 
-            // 1. Aerodynamic wind force per triangle.
-            if self.wind_base.length_squared() > 1e-6 || self.wind_gust_amp.abs() > 1e-6 {
+            // 1. Aerodynamic wind pressure + 3-octave spatio-temporal turbulence per triangle.
+            if self.wind_base.length_squared() > 1e-6
+                || self.wind_gust_amp.abs() > 1e-6
+                || self.wind_turbulence > 1e-4
+            {
+                let turb = self.wind_turbulence.clamp(0.0, 4.0);
+                let mut ti = 0usize;
                 for y in 0..(gh - 1) {
                     for x in 0..(w - 1) {
                         let i00 = y * w + x;
@@ -214,6 +263,11 @@ impl ClothSim {
                         let i01 = i00 + w;
                         let i11 = i01 + 1;
                         for (a, b, c) in [(i00, i10, i11), (i00, i11, i01)] {
+                            if self.tri_broken[ti] {
+                                ti += 1;
+                                continue;
+                            }
+                            ti += 1;
                             let pa = self.positions[a];
                             let pb = self.positions[b];
                             let pc = self.positions[c];
@@ -225,12 +279,22 @@ impl ClothSim {
                             let n_tri = cross / double_area;
                             let area = double_area * 0.5;
                             let center = (pa + pb + pc) * (1.0 / 3.0);
-                            let gust = ((t * 2.1 + center.x * 0.8 + center.y * 0.5).sin() * 0.5 + 0.5)
-                                * self.wind_gust_amp;
-                            let wind = self.wind_base + Vec3::new(gust * 0.25, 0.0, gust);
+                            let o1 = (t * 1.9 + center.x * 0.7 + center.y * 0.4).sin();
+                            let o2 = (t * 4.3 - center.x * 1.6 + center.y * 1.3 + center.z * 0.9).sin() * 0.55;
+                            let o3 = (t * 7.7 + center.x * 3.1 - center.y * 2.7).cos() * 0.28;
+                            let swirl = (o1 + o2 + o3) * self.wind_gust_amp * turb;
+                            let wind = self.wind_base
+                                + Vec3::new(
+                                    o2 * self.wind_gust_amp * 0.45 * turb,
+                                    o3 * 0.6 * turb,
+                                    swirl,
+                                );
                             let avg_v = (self.velocities[a] + self.velocities[b] + self.velocities[c])
                                 * (1.0 / 3.0);
-                            let f = n_tri * (n_tri.dot(wind - avg_v) * area * 6.5);
+                            let rel_v = wind - avg_v;
+                            let vn = n_tri.dot(rel_v);
+                            let f = (n_tri * (vn * vn.abs() * area * 1.15) + rel_v * (area * 0.35))
+                                .clamp_length_max(40.0);
                             let share = f * (1.0 / 3.0);
                             aero_acc[a] += share;
                             aero_acc[b] += share;
@@ -257,9 +321,13 @@ impl ClothSim {
                 }
             }
 
-            // 3. XPBD Gauss-Seidel distance constraints.
+            // 3. XPBD Gauss-Seidel distance constraints + capped tearing.
             lambdas.fill(0.0);
-            for (ci, c) in self.constraints.iter().enumerate() {
+            newly_broken.clear();
+            for (ci, c) in self.constraints.iter_mut().enumerate() {
+                if c.broken {
+                    continue;
+                }
                 let wa = self.inv_masses[c.a];
                 let wb = self.inv_masses[c.b];
                 let w_sum = wa + wb;
@@ -271,6 +339,19 @@ impl ClothSim {
                 if len < 1e-6 || !len.is_finite() {
                     continue;
                 }
+                if c.is_tearable
+                    && self.tear_ratio > 1.0
+                    && wa > 0.0
+                    && wb > 0.0
+                    && tears_this_step < self.max_tears_per_step
+                    && len > c.rest_len * self.tear_ratio
+                {
+                    c.broken = true;
+                    self.torn_count += 1;
+                    tears_this_step += 1;
+                    newly_broken.push((c.a, c.b));
+                    continue;
+                }
                 let err = len - c.rest_len;
                 let alpha = c.compliance / h2;
                 let dl = -(err + alpha * lambdas[ci]) / (w_sum + alpha);
@@ -280,6 +361,9 @@ impl ClothSim {
                     self.positions[c.a] -= corr * wa;
                     self.positions[c.b] += corr * wb;
                 }
+            }
+            for &(a, b) in &newly_broken {
+                self.mark_triangles_for_broken_edge(a, b);
             }
 
             // 4. 3D box/pole collision projection.
@@ -357,6 +441,7 @@ impl ClothSim {
         let w = self.width;
         let h = self.height;
         let mut normals = vec![Vec3::ZERO; n];
+        let mut ti = 0usize;
         for y in 0..(h - 1) {
             for x in 0..(w - 1) {
                 let i00 = y * w + x;
@@ -364,11 +449,14 @@ impl ClothSim {
                 let i01 = i00 + w;
                 let i11 = i01 + 1;
                 for (a, b, c) in [(i00, i10, i11), (i00, i11, i01)] {
-                    let fn_ = (self.positions[b] - self.positions[a])
-                        .cross(self.positions[c] - self.positions[a]);
-                    normals[a] += fn_;
-                    normals[b] += fn_;
-                    normals[c] += fn_;
+                    if !self.tri_broken[ti] {
+                        let fn_ = (self.positions[b] - self.positions[a])
+                            .cross(self.positions[c] - self.positions[a]);
+                        normals[a] += fn_;
+                        normals[b] += fn_;
+                        normals[c] += fn_;
+                    }
+                    ti += 1;
                 }
             }
         }
@@ -382,6 +470,30 @@ impl ClothSim {
             out.push((self.positions[i].to_array(), nr.to_array()));
         }
         out
+    }
+
+    /// Emits front and back indices for intact triangles only (vertex indices remain fixed).
+    pub fn build_active_double_sided_indices(&self) -> Vec<u32> {
+        let n = (self.width * self.height) as u32;
+        let mut idx = Vec::with_capacity((self.width - 1) * (self.height - 1) * 12);
+        let mut ti = 0usize;
+        for y in 0..(self.height - 1) {
+            for x in 0..(self.width - 1) {
+                let i00 = (y * self.width + x) as u32;
+                let i10 = i00 + 1;
+                let i01 = i00 + self.width as u32;
+                let i11 = i01 + 1;
+                if !self.tri_broken[ti] {
+                    idx.extend_from_slice(&[i00, i10, i11, n + i00, n + i11, n + i10]);
+                }
+                ti += 1;
+                if !self.tri_broken[ti] {
+                    idx.extend_from_slice(&[i00, i11, i01, n + i00, n + i01, n + i11]);
+                }
+                ti += 1;
+            }
+        }
+        idx
     }
 
     pub fn build_double_sided_indices(width: usize, height: usize) -> Vec<u32> {
@@ -496,5 +608,57 @@ mod tests {
         let (_, _, max_v, nans) = cloth.stats();
         assert_eq!(nans, 0);
         assert!(max_v.is_finite() && max_v < MAX_CLOTH_SPEED + 1e-3);
+    }
+
+    #[test]
+    fn high_stretch_tears_constraints_without_nan() {
+        let mut cloth = ClothSim::new(16, 16, Vec3::new(0.0, 4.0, 0.0), 4.0, 2.0);
+        cloth.tear_ratio = 1.25;
+        let p0 = cloth.positions[0];
+        let pr = cloth.positions[cloth.width - 1];
+        for y in (cloth.height / 2)..cloth.height {
+            for x in 0..cloth.width {
+                let i = y * cloth.width + x;
+                cloth.positions[i].y -= 2.0;
+            }
+        }
+        for i in 0..60 {
+            cloth.step(i as f32 / 60.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
+        }
+        assert!(cloth.torn_count > 0, "expected high stretch to tear constraints");
+        assert!((cloth.positions[0] - p0).length() < 1e-6);
+        assert!((cloth.positions[cloth.width - 1] - pr).length() < 1e-6);
+        assert!(
+            cloth.build_active_double_sided_indices().len()
+                < ClothSim::build_double_sided_indices(16, 16).len()
+        );
+        let (_, _, _, nans) = cloth.stats();
+        assert_eq!(nans, 0);
+    }
+
+    #[test]
+    fn cloth_continues_sagging_smoothly_after_tear() {
+        let mut cloth = ClothSim::new(16, 16, Vec3::new(0.0, 4.0, 0.0), 4.0, 2.0);
+        cloth.tear_ratio = 1.25;
+        cloth.wind_base = Vec3::ZERO;
+        cloth.wind_gust_amp = 0.0;
+        for y in (cloth.height / 2)..cloth.height {
+            for x in 0..cloth.width {
+                cloth.positions[y * cloth.width + x].y -= 1.8;
+            }
+        }
+        for i in 0..30 {
+            cloth.step(i as f32 / 60.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
+        }
+        assert!(cloth.torn_count > 0);
+        let mid = (cloth.height / 2) * cloth.width + cloth.width / 2;
+        let y_before = cloth.positions[mid].y;
+        for i in 30..120 {
+            cloth.step(i as f32 / 60.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
+        }
+        let (_, _, max_v, nans) = cloth.stats();
+        assert_eq!(nans, 0);
+        assert!(max_v.is_finite() && max_v <= MAX_CLOTH_SPEED + 1e-3);
+        assert!(cloth.positions[mid].y < y_before + 0.5);
     }
 }
