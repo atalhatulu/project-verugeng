@@ -748,8 +748,8 @@ impl RuntimeScene {
             if !self.alive[i] {
                 continue;
             }
-            if let Some(light) = self.lights[i]
-                && let Some(offset_y) = light.ground_offset_y
+            if let Some(light) = self.lights[i].as_mut()
+                && let Some(offset_y) = light.ground_offset_y.take()
             {
                 let pos = self.local_transforms[i].position;
                 self.local_transforms[i].position[1] = sample_height(pos[0], pos[2]) + offset_y;

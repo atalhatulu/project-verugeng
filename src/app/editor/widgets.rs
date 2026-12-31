@@ -564,6 +564,10 @@ pub fn slider_row_float(
     });
     let w = ui.available_width();
     ui.spacing_mut().slider_width = (w - SPACE_XS).max(60.0);
-    ui.add(egui::Slider::new(value, range).show_value(false))
-        .changed()
+    ui.add(
+        egui::Slider::new(value, range)
+            .show_value(false)
+            .clamping(egui::SliderClamping::Always),
+    )
+    .changed()
 }

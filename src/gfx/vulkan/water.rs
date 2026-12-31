@@ -159,7 +159,7 @@ impl WaterSystem {
         let fft_grad_foam =
             create_fft_image(device, allocator, budget, "water_fft_grad_foam", true)?;
         let fft_readback_bufs = [
-            GpuBuffer::new_host_visible(
+            GpuBuffer::new_readback(
                 device,
                 allocator,
                 budget,
@@ -168,7 +168,7 @@ impl WaterSystem {
                 vk::BufferUsageFlags::TRANSFER_DST,
                 VramCategory::Misc,
             )?,
-            GpuBuffer::new_host_visible(
+            GpuBuffer::new_readback(
                 device,
                 allocator,
                 budget,

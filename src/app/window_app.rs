@@ -104,15 +104,6 @@ pub fn run_windowed(
         ..EditorState::default()
     };
     let mut play_snapshot = None;
-    if start_play {
-        let (snapshot, warning) = scene.enter_play_mode();
-        play_snapshot = Some(snapshot);
-        if let Some(msg) = warning {
-            log::warn!("{msg}");
-            editor.push_log(msg);
-        }
-        editor.runtime.play_state = crate::app::editor::PlayState::Playing;
-    }
     if open_editor && open_menu {
         editor.chrome.force_open_scene_menu = true;
     }
@@ -234,6 +225,18 @@ pub fn run_windowed(
             );
             editor.chrome.selected_entity = Some(child);
         }
+    }
+    if start_play {
+        if let Some(preset) = scene.active_preset {
+            crate::scene::presets::setup_preset(&mut scene, preset);
+        }
+        let (snapshot, warning) = scene.enter_play_mode();
+        play_snapshot = Some(snapshot);
+        if let Some(msg) = warning {
+            log::warn!("{msg}");
+            editor.push_log(msg);
+        }
+        editor.runtime.play_state = crate::app::editor::PlayState::Playing;
     }
     let egui_ctx = egui::Context::default();
     apply_editor_theme(&egui_ctx);
@@ -609,6 +612,30 @@ impl ApplicationHandler for VerugengApp {
             if resp.consumed
                 && !matches!(event, WindowEvent::CloseRequested | WindowEvent::Resized(_))
             {
+                match &event {
+                    WindowEvent::KeyboardInput { event: kev, .. }
+                        if kev.state == winit::event::ElementState::Released =>
+                    {
+                        let _ = self.input.on_key(
+                            kev.physical_key,
+                            kev.state,
+                            &mut self.scene,
+                            false,
+                            false,
+                        );
+                    }
+                    WindowEvent::MouseInput {
+                        state: winit::event::ElementState::Released,
+                        button,
+                        ..
+                    } => {
+                        self.input.on_mouse_button(*button, winit::event::ElementState::Released);
+                        if *button == winit::event::MouseButton::Left {
+                            self.cloth_lmb_down = false;
+                        }
+                    }
+                    _ => {}
+                }
                 return;
             }
         }
@@ -617,6 +644,8 @@ impl ApplicationHandler for VerugengApp {
                 self.capture_validation_and_exit(event_loop);
             }
             WindowEvent::Focused(false) => {
+                self.input.clear_held_inputs();
+                self.cloth_lmb_down = false;
                 self.set_cursor_lock(false);
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -1129,7 +1158,7 @@ impl ApplicationHandler for VerugengApp {
                             editor_actions =
                                 draw_editor_ui(ui, &mut self.editor, &mut self.scene, &metrics);
                         });
-                        if self.editor.editor_mode {
+                        if self.editor.editor_mode && !self.editor.runtime.live_sim {
                             self.editor.chrome.sync_document(&self.scene);
                         }
                         ew.handle_platform_output(w, full_output.platform_output);
@@ -1138,6 +1167,10 @@ impl ApplicationHandler for VerugengApp {
                             return;
                         }
                         if editor_actions.enter_play {
+                            self.editor.runtime.gizmo_dragging_axis = None;
+                            self.editor.runtime.watchdog_paused = false;
+                            self.low_fps_streak = 0;
+                            self.cloth_lmb_down = false;
                             let (snapshot, warning) = self.scene.enter_play_mode();
                             self.play_snapshot = Some(snapshot);
                             if let Some(msg) = warning {
@@ -1153,7 +1186,11 @@ impl ApplicationHandler for VerugengApp {
                             }
                             self.editor.editor_mode = true;
                             self.editor.runtime.play_state = crate::app::editor::PlayState::Editing;
-                            self.scene.time_speed_index = 0;
+                            self.editor.runtime.live_sim = false;
+                            self.editor.runtime.gizmo_dragging_axis = None;
+                            self.editor.runtime.watchdog_paused = false;
+                            self.low_fps_streak = 0;
+                            self.cloth_lmb_down = false;
                             defer_unlock_cursor = true;
                             defer_lock_cursor = false;
                         }

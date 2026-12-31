@@ -262,13 +262,17 @@ impl CameraScript {
                 } else {
                     *progress = progress.clamp(0.0, seg_count as f32);
                 }
-                let idx = (progress.floor() as usize).min(seg_count - 1);
-                let next_idx = if *loop_mode {
-                    (idx + 1) % points.len()
+                let (idx, next_idx, frac) = if !*loop_mode && *progress >= seg_count as f32 {
+                    (points.len() - 2, points.len() - 1, 1.0)
                 } else {
-                    (idx + 1).min(points.len() - 1)
+                    let i = (progress.floor() as usize).min(seg_count - 1);
+                    let ni = if *loop_mode {
+                        (i + 1) % points.len()
+                    } else {
+                        (i + 1).min(points.len() - 1)
+                    };
+                    (i, ni, progress.fract())
                 };
-                let frac = progress.fract();
                 let next_pos = points[idx].lerp(points[next_idx], frac);
                 if next_pos.is_finite() {
                     *pos = next_pos;
@@ -361,10 +365,22 @@ impl CameraRig {
         self.nodes.push(CameraNode {
             id,
             name: name.into(),
-            position,
-            yaw_rad,
-            pitch_rad,
-            fov_y_deg: fov_y_deg.clamp(25.0, 110.0),
+            position: if position.is_finite() {
+                position
+            } else {
+                Vec3::ZERO
+            },
+            yaw_rad: if yaw_rad.is_finite() { yaw_rad } else { 0.0 },
+            pitch_rad: if pitch_rad.is_finite() {
+                pitch_rad.clamp(-1.55, 1.55)
+            } else {
+                0.0
+            },
+            fov_y_deg: if fov_y_deg.is_finite() {
+                fov_y_deg.clamp(25.0, 110.0)
+            } else {
+                60.0
+            },
             active: false,
             script,
         });
@@ -469,9 +485,14 @@ impl CameraRig {
         true
     }
 
-    /// True when an active script node owns the camera (Fly input must yield).
+    /// True when a non-Static active script node owns the camera (Fly input must yield).
     pub fn is_script_controlling(&self) -> bool {
-        self.script_playing && self.active_camera_id.is_some()
+        self.script_playing
+            && self.active_camera_id.is_some()
+            && !matches!(
+                self.active_node().map(|n| &n.script),
+                Some(CameraScript::Static) | None
+            )
     }
 
     pub fn apply_command_buffer(&mut self, buf: &mut ScriptCommandBuffer) {
@@ -870,5 +891,40 @@ mod tests {
         assert_eq!(rig.active_camera_id, Some(cam_b));
         assert_eq!(rig.nodes.iter().filter(|n| n.active).count(), 1);
         assert_eq!(rig.attach_count, attach_before + 1);
+    }
+
+    #[test]
+    fn static_script_does_not_block_fly_and_non_loop_path_ends_at_last_point() {
+        let mut rig = CameraRig::default();
+        let s_id = rig.add_camera("StaticCam", Vec3::ZERO, 0.0, 0.0, 60.0, CameraScript::Static);
+        rig.set_active(Some(s_id));
+        rig.script_playing = true;
+        assert!(!rig.is_script_controlling());
+
+        let p0 = Vec3::new(0.0, 1.0, 0.0);
+        let p1 = Vec3::new(10.0, 3.0, -4.0);
+        let p_id = rig.add_camera(
+            "OneWayPath",
+            p0,
+            0.0,
+            0.0,
+            60.0,
+            CameraScript::Path {
+                points: vec![p0, p1],
+                speed_m_s: 20.0,
+                loop_mode: false,
+                progress: 0.0,
+            },
+        );
+        rig.set_active(Some(p_id));
+        rig.script_playing = true;
+        assert!(rig.is_script_controlling());
+
+        let ctx = CameraScriptCtx { entities: &[] };
+        for _ in 0..120 {
+            let _ = rig.step(&ctx, 1.0 / 60.0);
+        }
+        let end_pos = rig.active_node().unwrap().position;
+        assert!((end_pos - p1).length() < 1e-3, "expected end at {p1:?}, got {end_pos:?}");
     }
 }

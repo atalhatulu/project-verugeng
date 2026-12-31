@@ -115,8 +115,12 @@ impl FreeCamera {
     }
 
     pub fn rotate(&mut self, delta_yaw: f32, delta_pitch: f32) {
-        self.yaw_rad += delta_yaw;
-        self.pitch_rad = (self.pitch_rad + delta_pitch).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+        if delta_yaw.is_finite() {
+            self.yaw_rad += delta_yaw;
+        }
+        if delta_pitch.is_finite() {
+            self.pitch_rad = (self.pitch_rad + delta_pitch).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+        }
     }
 
     pub fn state_label(&self) -> &'static str {

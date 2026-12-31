@@ -41,6 +41,15 @@ pub struct InputState {
 }
 
 impl InputState {
+    pub fn clear_held_inputs(&mut self) {
+        self.keys.clear();
+        self.left_mouse_down = false;
+        self.right_mouse_down = false;
+        self.pending_jump = false;
+        self.mouse_delta = (0.0, 0.0);
+        self.wheel_delta = 0.0;
+    }
+
     pub fn on_key(
         &mut self,
         key: PhysicalKey,
@@ -217,29 +226,34 @@ impl InputState {
                 );
             }
 
+            let ctrl_down = self.keys.contains(&KeyCode::ControlLeft)
+                || self.keys.contains(&KeyCode::ControlRight);
+            let suppress_editor_ctrl = !allow_interaction && ctrl_down && !self.right_mouse_down;
+
             let mut forward = 0.0;
             let mut right = 0.0;
-            if self.keys.contains(&KeyCode::KeyW) {
-                forward += 1.0;
-            }
-            if self.keys.contains(&KeyCode::KeyS) {
-                forward -= 1.0;
-            }
-            if self.keys.contains(&KeyCode::KeyD) {
-                right += 1.0;
-            }
-            if self.keys.contains(&KeyCode::KeyA) {
-                right -= 1.0;
+            if !suppress_editor_ctrl {
+                if self.keys.contains(&KeyCode::KeyW) {
+                    forward += 1.0;
+                }
+                if self.keys.contains(&KeyCode::KeyS) {
+                    forward -= 1.0;
+                }
+                if self.keys.contains(&KeyCode::KeyD) {
+                    right += 1.0;
+                }
+                if self.keys.contains(&KeyCode::KeyA) {
+                    right -= 1.0;
+                }
             }
 
-            let jump_held = self.keys.contains(&KeyCode::Space);
-            let jump_just_pressed = self.pending_jump;
+            let jump_held = !suppress_editor_ctrl && self.keys.contains(&KeyCode::Space);
+            let jump_just_pressed = !suppress_editor_ctrl && self.pending_jump;
             self.pending_jump = false;
-            let crouch_held = self.keys.contains(&KeyCode::ControlLeft)
-                || self.keys.contains(&KeyCode::ControlRight);
+            let crouch_held = !suppress_editor_ctrl && ctrl_down;
             let sprint_held =
                 self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
-            let zoom_held = self.keys.contains(&KeyCode::KeyZ);
+            let zoom_held = !suppress_editor_ctrl && self.keys.contains(&KeyCode::KeyZ);
 
             let ground_y = if scene
                 .runtime
@@ -336,5 +350,31 @@ impl InputState {
             allow_interaction && self.right_mouse_down && !scene.show_menu,
             dt_sec,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_ctrl_shortcuts_do_not_move_camera_and_clear_held_inputs_resets_state() {
+        let mut input = InputState::default();
+        let mut scene = SceneState::new(7);
+        let start_pos = scene.camera.position;
+
+        // Hold Ctrl + S / D / Z in editor mode (allow_interaction = false).
+        input.on_key(PhysicalKey::Code(KeyCode::ControlLeft), ElementState::Pressed, &mut scene, false, true);
+        input.on_key(PhysicalKey::Code(KeyCode::KeyS), ElementState::Pressed, &mut scene, false, true);
+        input.on_key(PhysicalKey::Code(KeyCode::KeyD), ElementState::Pressed, &mut scene, false, true);
+        input.on_key(PhysicalKey::Code(KeyCode::KeyZ), ElementState::Pressed, &mut scene, false, true);
+        input.apply_to_scene(&mut scene, 1.0 / 60.0, false, false);
+        assert_eq!(scene.camera.position, start_pos);
+
+        input.on_mouse_button(MouseButton::Right, ElementState::Pressed);
+        input.clear_held_inputs();
+        assert!(input.keys.is_empty());
+        assert!(!input.right_mouse_down);
+        assert!(!input.left_mouse_down);
     }
 }

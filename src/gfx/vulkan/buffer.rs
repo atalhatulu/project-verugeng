@@ -25,6 +25,51 @@ impl GpuBuffer {
         usage: vk::BufferUsageFlags,
         category: VramCategory,
     ) -> Result<Self, EngineError> {
+        Self::new_with_location(
+            device,
+            allocator,
+            budget,
+            name,
+            size_bytes,
+            usage,
+            category,
+            MemoryLocation::CpuToGpu,
+        )
+    }
+
+    /// Cached host-visible readback buffer (`GpuToCpu`) so CPU reads avoid slow WC PCIe stalls.
+    pub fn new_readback(
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        budget: &mut VramBudgetTracker,
+        name: &str,
+        size_bytes: u64,
+        usage: vk::BufferUsageFlags,
+        category: VramCategory,
+    ) -> Result<Self, EngineError> {
+        Self::new_with_location(
+            device,
+            allocator,
+            budget,
+            name,
+            size_bytes,
+            usage,
+            category,
+            MemoryLocation::GpuToCpu,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_location(
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        budget: &mut VramBudgetTracker,
+        name: &str,
+        size_bytes: u64,
+        usage: vk::BufferUsageFlags,
+        category: VramCategory,
+        location: MemoryLocation,
+    ) -> Result<Self, EngineError> {
         let info = vk::BufferCreateInfo::default()
             .size(size_bytes)
             .usage(usage)
@@ -40,7 +85,7 @@ impl GpuBuffer {
             .allocate(&AllocationCreateDesc {
                 name,
                 requirements,
-                location: MemoryLocation::CpuToGpu,
+                location,
                 linear: true,
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
             })

@@ -68,13 +68,16 @@ fn frame_camera(scene: &mut SceneState, cam_pos: glam::Vec3, target: glam::Vec3)
     scene.camera.mode = MovementMode::Flying;
 }
 
-fn clear_lab_state(scene: &mut SceneState) {
+pub(crate) fn clear_lab_state(scene: &mut SceneState) {
     scene.floating_bodies.clear();
     scene.pending_water_impulses.clear();
     scene.splash_pool = crate::scene::buoyancy::SplashPool::new();
     scene.waterfall_emitter = None;
     scene.cloth_sim = None;
+    scene.cloth_projectile_handles.clear();
     scene.fog_sim = None;
+    scene.water_debug_mode = 0;
+    scene.wireframe_mode = false;
 }
 
 /// Resets scene into a dark empty studio with zero island terrain, foliage, clouds, or water.
@@ -130,6 +133,12 @@ fn reset_water_basin(
 
     scene.show_terrain = false;
     scene.show_foliage = false;
+    scene.set_time_of_day(9.5);
+    scene.set_weather_immediate(crate::scene::world::WeatherPreset::Clear);
+    scene.tuning.fog_density_scale = 0.0;
+    if scene.elapsed_sec < 1.0 {
+        scene.elapsed_sec = 1.0;
+    }
     scene.terrain.water_level_m = water_level;
     scene.fft_water_grid.water_level_m = water_level;
     scene.terrain_heights = TerrainHeightField::from_samples(2, 8192.0, vec![bed_y; 4]);
@@ -625,5 +634,85 @@ mod tests {
         for (_, _, b) in &wf.floating_bodies {
             assert!(b.position.is_finite() && b.linear_velocity.is_finite());
         }
+    }
+
+    #[test]
+    fn island_integration_contract_matches_subsystem_constants() {
+        let c = IslandIntegrationContract::default_rx5500xt();
+        assert!(c.validate());
+        assert_eq!(c.cloth_grid, (36, 36));
+        assert_eq!(c.fog_grid, (32, 16, 32));
+        assert_eq!(c.camera_fov_range_deg, (25.0, 110.0));
+        assert!(c.single_camera_authority && c.script_command_buffer_only);
+    }
+}
+
+/// Shared wind, bounds, and RX 5500 XT frame-budget contract before Island integration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IslandIntegrationContract {
+    pub shared_wind_max_mps: f32,
+    pub cloth_grid: (usize, usize),
+    pub cloth_substeps: usize,
+    pub cloth_budget_ms: f32,
+    pub fog_grid: (usize, usize, usize),
+    pub fog_cpu_budget_ms: f32,
+    pub fog_gpu_budget_ms: f32,
+    pub water_budget_ms: f32,
+    pub camera_fov_range_deg: (f32, f32),
+    pub camera_pitch_limit_rad: f32,
+    pub single_camera_authority: bool,
+    pub script_command_buffer_only: bool,
+}
+
+impl IslandIntegrationContract {
+    pub fn default_rx5500xt() -> Self {
+        Self {
+            shared_wind_max_mps: 8.0,
+            cloth_grid: (
+                crate::scene::cloth::DEFAULT_CLOTH_W,
+                crate::scene::cloth::DEFAULT_CLOTH_H,
+            ),
+            cloth_substeps: crate::scene::cloth::DEFAULT_CLOTH_SUBSTEPS,
+            cloth_budget_ms: 2.5,
+            fog_grid: (
+                crate::scene::fog::FOG_W,
+                crate::scene::fog::FOG_H,
+                crate::scene::fog::FOG_D,
+            ),
+            fog_cpu_budget_ms: 1.5,
+            fog_gpu_budget_ms: 5.0,
+            water_budget_ms: 6.5,
+            camera_fov_range_deg: (25.0, 110.0),
+            camera_pitch_limit_rad: 1.55,
+            single_camera_authority: true,
+            script_command_buffer_only: true,
+        }
+    }
+
+    pub fn validate(&self) -> bool {
+        self.shared_wind_max_mps.is_finite()
+            && self.shared_wind_max_mps > 0.0
+            && self.cloth_grid.0 >= 8
+            && self.cloth_grid.1 >= 8
+            && self.cloth_substeps >= 1
+            && self.cloth_budget_ms.is_finite()
+            && self.cloth_budget_ms > 0.0
+            && self.fog_grid.0 >= 8
+            && self.fog_grid.1 >= 8
+            && self.fog_grid.2 >= 8
+            && self.fog_cpu_budget_ms.is_finite()
+            && self.fog_cpu_budget_ms > 0.0
+            && self.fog_gpu_budget_ms.is_finite()
+            && self.fog_gpu_budget_ms > 0.0
+            && self.water_budget_ms.is_finite()
+            && self.water_budget_ms > 0.0
+            && self.camera_fov_range_deg.0.is_finite()
+            && self.camera_fov_range_deg.1.is_finite()
+            && self.camera_fov_range_deg.0 < self.camera_fov_range_deg.1
+            && self.camera_pitch_limit_rad.is_finite()
+            && self.camera_pitch_limit_rad > 0.0
+            && self.camera_pitch_limit_rad < std::f32::consts::FRAC_PI_2
+            && self.single_camera_authority
+            && self.script_command_buffer_only
     }
 }

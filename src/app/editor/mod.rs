@@ -190,12 +190,17 @@ pub fn environment_from_scene(scene: &SceneState) -> EnvironmentSection {
 
 pub fn apply_environment_to_scene(scene: &mut SceneState, env: &EnvironmentSection) {
     scene.environment_mode = env.mode;
-    scene.set_time_of_day(env.time_hours);
+    scene.set_time_of_day(if env.time_hours.is_finite() {
+        env.time_hours
+    } else {
+        12.0
+    });
     scene.tuning.exposure_offset = env.exposure_ev;
     scene.tuning.fog_density_scale = env.fog_density;
     scene.tuning.cloud_speed_scale = env.wind_speed;
     scene.tuning.cloud_coverage_offset = env.cloud_coverage_offset;
     scene.tuning.fog_height_bias = env.fog_height_bias;
+    scene.tuning.clamp_all();
     scene.cloud_preset = env.cloud_preset;
     scene.season = env.season;
     scene.set_weather_immediate(env.weather);
@@ -275,15 +280,28 @@ pub fn apply_asset_to_scene(scene: &mut SceneState, asset: &SceneAsset) {
     scene.hovered_light = None;
     scene.held_light = None;
     scene.tree_lab_mode = false;
-    if asset.name == "water_lab" {
-        scene.attach_floating_bodies_from_runtime([-40.0, 258.0]);
-    } else {
-        scene.clear_water_lab();
+    crate::scene::presets::clear_lab_state(scene);
+    scene.clear_water_lab();
+    scene.camera_rig.clear();
+    if scene
+        .runtime
+        .has_feature(crate::scene::runtime::SceneFeature::Terrain)
+    {
+        scene.restore_base_terrain_heights();
     }
     if let Some(cam) = asset.camera.as_ref() {
-        scene.camera.position = glam::Vec3::from(cam.position);
-        scene.camera.pitch_rad = cam.rotation_deg[0].to_radians();
-        scene.camera.yaw_rad = cam.rotation_deg[1].to_radians();
+        let p = glam::Vec3::from(cam.position);
+        if p.is_finite() {
+            scene.camera.position = p;
+        }
+        let pitch = cam.rotation_deg[0];
+        if pitch.is_finite() {
+            scene.camera.pitch_rad = pitch.clamp(-88.8, 88.8).to_radians();
+        }
+        let yaw = cam.rotation_deg[1];
+        if yaw.is_finite() {
+            scene.camera.yaw_rad = yaw.to_radians();
+        }
     }
 }
 
@@ -375,6 +393,10 @@ impl EngineChromeState {
         let name = tab.name.clone();
         if let Some(asset) = draft {
             apply_asset_to_scene(scene, &asset);
+            if let Some(preset) = crate::scene::presets::ScenePreset::from_name(&name) {
+                scene.active_preset = Some(preset);
+                crate::scene::presets::setup_preset(scene, preset);
+            }
             if let Some(tab) = self.tabs.get_mut(index) {
                 tab.mode = asset
                     .environment
@@ -397,6 +419,10 @@ impl EngineChromeState {
             {
                 Ok(asset) => {
                     apply_asset_to_scene(scene, &asset);
+                    if let Some(preset) = crate::scene::presets::ScenePreset::from_name(&name) {
+                        scene.active_preset = Some(preset);
+                        crate::scene::presets::setup_preset(scene, preset);
+                    }
                     if let Some(tab) = self.tabs.get_mut(index) {
                         tab.mode = asset
                             .environment
@@ -420,7 +446,9 @@ impl EngineChromeState {
     pub fn add_empty_tab(&mut self, background: EmptyBackground, scene: &mut SceneState) {
         self.store_active_draft(scene);
         let mode = EnvironmentMode::Empty { background };
+        crate::scene::presets::clear_lab_state(scene);
         scene.clear_water_lab();
+        scene.camera_rig.clear();
         scene.runtime = RuntimeScene::default();
         scene.environment_mode = mode;
         scene.tree_lab_mode = false;
@@ -1243,5 +1271,276 @@ mod tests {
         chrome.close_tab(empty_idx, &mut scene);
         assert_eq!(chrome.tabs.len(), 1);
         assert_eq!(scene.runtime.children_of(None).len(), 1);
+    }
+
+    #[test]
+    fn lab_and_tab_switches_isolate_state_and_preserve_terrain_heights() {
+        let mut scene = SceneState::new(7);
+        let t_ent = scene
+            .runtime
+            .create_entity("Terrain", None, TransformData::default());
+        scene
+            .runtime
+            .set_feature(t_ent, Some(crate::scene::runtime::SceneFeature::Terrain));
+        let hf = crate::scene::terrain::TerrainHeightField::from_samples(
+            4,
+            100.0,
+            vec![42.0; 16],
+        );
+        scene.set_terrain_heights(hf);
+        let mut chrome = EngineChromeState::default();
+        chrome.sync_document(&scene);
+
+        chrome.load_scene_from_path("assets/scenes/water_lab.scene.ron", &mut scene);
+        assert_eq!(scene.floating_bodies.len(), 3);
+        scene.water_debug_mode = 2;
+
+        chrome.load_scene_from_path("assets/scenes/cloth_lab.scene.ron", &mut scene);
+        assert!(scene.cloth_sim.is_some());
+        assert_eq!(scene.water_debug_mode, 0);
+        assert!(scene.floating_bodies.is_empty());
+
+        chrome.load_scene_from_path("assets/scenes/fog_lab.scene.ron", &mut scene);
+        assert!(scene.fog_sim.is_some());
+        assert!(scene.cloth_sim.is_none());
+
+        chrome.add_empty_tab(EmptyBackground::Dark, &mut scene);
+        assert!(scene.fog_sim.is_none());
+        assert!(scene.cloth_sim.is_none());
+        assert!(scene.cloth_projectile_handles.is_empty());
+        assert!(scene.floating_bodies.is_empty());
+        assert!(!scene.camera_rig.script_playing);
+
+        // Return to terrain tab: original heightmap is preserved.
+        chrome.switch_tab(0, &mut scene);
+        assert!((scene.terrain_heights.sample_height_m(0.0, 0.0) - 42.0).abs() < 1e-3);
+
+        // Return to cloth_lab tab: physics simulation is restored.
+        let cloth_idx = chrome
+            .tabs
+            .iter()
+            .position(|t| t.name == "cloth_lab")
+            .expect("cloth_lab tab exists");
+        chrome.switch_tab(cloth_idx, &mut scene);
+        assert!(scene.cloth_sim.is_some());
+    }
+
+    #[test]
+    fn scene_ron_round_trip_and_nan_inf_guards() {
+        let mut scene = SceneState::new(7);
+        let mut asset = SceneAsset {
+            version: 1,
+            name: "bad_test".into(),
+            environment: Some(EnvironmentSection {
+                mode: EnvironmentMode::Procedural,
+                time_hours: f64::NAN,
+                exposure_ev: f32::INFINITY,
+                fog_density: f32::NAN,
+                wind_speed: -50.0,
+                cloud_coverage_offset: f32::NAN,
+                fog_height_bias: f32::NEG_INFINITY,
+                cloud_preset: Default::default(),
+                season: Default::default(),
+                weather: Default::default(),
+                dof_enabled: false,
+                show_terrain: true,
+                show_foliage: true,
+                point_lights_enabled: true,
+            }),
+            terrain: None,
+            camera: Some(TransformData {
+                position: [f32::NAN, 10.0, 0.0],
+                rotation_deg: [90.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+            }),
+            entities: Vec::new(),
+            exposed: Vec::new(),
+            exposed_signals: Vec::new(),
+            exposed_slots: Vec::new(),
+            sub_scenes: Vec::new(),
+            connections: Vec::new(),
+        };
+        let _ = &mut asset;
+        apply_asset_to_scene(&mut scene, &asset);
+        assert!(scene.camera.position.is_finite());
+        assert!(scene.camera.pitch_rad.abs() < std::f32::consts::FRAC_PI_2);
+        assert!(scene.camera.right().is_finite());
+        assert!(scene.tuning.fog_density_scale.is_finite());
+        assert!(scene.tuning.exposure_offset.is_finite());
+        assert!(scene.tuning.cloud_speed_scale >= 0.0);
+
+        let mut t = TuningParams {
+            fog_density_scale: f32::NAN,
+            exposure_offset: f32::INFINITY,
+            ..Default::default()
+        };
+        t.clamp_all();
+        assert!(t.fog_density_scale.is_finite());
+        assert!(t.exposure_offset.is_finite());
+
+        let mut cam = crate::scene::camera::FreeCamera::default();
+        let yaw_before = cam.yaw_rad;
+        let pitch_before = cam.pitch_rad;
+        cam.rotate(f32::NAN, f32::INFINITY);
+        assert_eq!(cam.yaw_rad, yaw_before);
+        assert_eq!(cam.pitch_rad, pitch_before);
+
+        // Double round-trip of ground-relative PointLight must keep Y constant.
+        let mut s2 = SceneState::new(7);
+        let hf = crate::scene::terrain::TerrainHeightField::from_samples(
+            2,
+            100.0,
+            vec![50.0; 4],
+        );
+        let light_asset = SceneAsset {
+            version: 1,
+            name: "light_rt".into(),
+            environment: None,
+            terrain: None,
+            camera: None,
+            entities: vec![crate::scene::asset::EntityDef {
+                id: "lantern".into(),
+                name: "Lantern".into(),
+                parent: None,
+                components: vec![
+                    crate::scene::asset::ComponentData::Transform(TransformData {
+                        position: [0.0, 2.0, 0.0],
+                        rotation_deg: [0.0; 3],
+                        scale: [1.0; 3],
+                    }),
+                    crate::scene::asset::ComponentData::PointLight {
+                        color: [1.0, 0.8, 0.5],
+                        intensity: 10.0,
+                        radius: 8.0,
+                        ground_relative_y: true,
+                    },
+                ],
+            }],
+            exposed: Vec::new(),
+            exposed_signals: Vec::new(),
+            exposed_slots: Vec::new(),
+            sub_scenes: Vec::new(),
+            connections: Vec::new(),
+        };
+        s2.runtime = RuntimeScene::from_asset(&light_asset).unwrap();
+        s2.set_terrain_heights(hf.clone());
+        let h = s2
+            .runtime
+            .handle_by_id(&crate::scene::runtime::PersistentId::new(Vec::new(), "lantern"))
+            .unwrap();
+        let y1 = s2.runtime.local_transforms[h.index as usize].position[1];
+        assert!((y1 - 52.0).abs() < 1e-3);
+
+        let rt_asset = s2.runtime.to_scene_asset("light_rt".into(), None, None);
+        s2.runtime = RuntimeScene::from_asset(&rt_asset).unwrap();
+        s2.set_terrain_heights(hf);
+        let h2 = s2
+            .runtime
+            .handle_by_id(&crate::scene::runtime::PersistentId::new(Vec::new(), "lantern"))
+            .unwrap();
+        let y2 = s2.runtime.local_transforms[h2.index as usize].position[1];
+        assert!((y2 - 52.0).abs() < 1e-3, "ground_relative_y double-added: y1={y1} y2={y2}");
+    }
+
+    #[test]
+    fn terrain_inspector_edits_persist_across_scene_asset_and_sync() {
+        let mut scene = SceneState::new(7);
+        let raw = std::fs::read_to_string("assets/scenes/terrain.scene.ron").unwrap();
+        let asset = SceneAsset::from_ron_str(&raw).unwrap();
+        apply_asset_to_scene(&mut scene, &asset);
+        scene.camera_rig.ensure_default_camera(
+            scene.camera.position,
+            scene.camera.yaw_rad,
+            scene.camera.pitch_rad,
+            scene.camera.fov_y_rad.to_degrees(),
+        );
+        let mut chrome = EngineChromeState::default();
+        chrome.sync_document(&scene);
+
+        // 1. Main Camera Transform -> SceneState::camera + CameraRig + SceneAsset.
+        let cam_h = scene
+            .runtime
+            .handle_by_id(&crate::scene::runtime::PersistentId::new(Vec::new(), "main_camera"))
+            .expect("main_camera exists");
+        inspector::apply_inspector_transform(
+            &mut scene,
+            cam_h,
+            TransformData {
+                position: [12.0, 310.0, 380.0],
+                rotation_deg: [-15.0, 25.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+        );
+        assert!((scene.camera.position - glam::Vec3::new(12.0, 310.0, 380.0)).length() < 1e-3);
+        assert!((scene.camera.yaw_rad - 25.0_f32.to_radians()).abs() < 1e-4);
+        assert!(
+            (scene.camera_rig.active_node().unwrap().position - glam::Vec3::new(12.0, 310.0, 380.0))
+                .length()
+                < 1e-3
+        );
+        chrome.sync_document(&scene);
+        assert!(chrome.active_tab().unwrap().dirty);
+
+        // 2. FFT Water Transform.Y -> terrain.water_level_m + TerrainUniforms.
+        let water_h = scene
+            .runtime
+            .handle_by_id(&crate::scene::runtime::PersistentId::new(Vec::new(), "fft_water"))
+            .expect("fft_water exists");
+        inspector::apply_inspector_transform(
+            &mut scene,
+            water_h,
+            TransformData {
+                position: [0.0, 210.0, 0.0],
+                rotation_deg: [0.0; 3],
+                scale: [1.0; 3],
+            },
+        );
+        assert!((scene.terrain.water_level_m - 210.0).abs() < 1e-3);
+        let tu = crate::gfx::gpu_types::TerrainUniforms::from_scene(&scene, 2048);
+        assert!((tu.detail_params[3] - 210.0).abs() < 1e-3);
+
+        // 3. PointLight Transform + Params -> ShadowUniforms GPU UBO + SceneAsset.
+        let light_h = scene
+            .runtime
+            .handle_by_id(&crate::scene::runtime::PersistentId::new(Vec::new(), "fg_lantern"))
+            .expect("fg_lantern exists");
+        inspector::apply_inspector_transform(
+            &mut scene,
+            light_h,
+            TransformData {
+                position: [-50.0, 120.0, 200.0],
+                rotation_deg: [0.0; 3],
+                scale: [1.0; 3],
+            },
+        );
+        inspector::apply_inspector_point_light(
+            &mut scene,
+            light_h,
+            crate::scene::runtime::PointLightState {
+                color: [0.2, 0.9, 1.5], // clamped to 1.0
+                intensity: 42.0,
+                radius: 55.0,
+                ground_offset_y: None,
+            },
+        );
+        scene.point_lights_enabled = true;
+        let su = crate::gfx::gpu_types::ShadowUniforms::from_scene(&scene, 1920, 1080);
+        assert!(su
+            .point_lights_col_int
+            .iter()
+            .any(|c| (c[3] - 42.0).abs() < 1e-3 && (c[2] - 1.0).abs() < 1e-3));
+        assert!(su
+            .point_lights_pos_rad
+            .iter()
+            .any(|p| (p[0] + 50.0).abs() < 1e-3 && (p[3] - 55.0).abs() < 1e-3));
+
+        let asset = build_scene_asset(&scene, "terrain", true);
+        assert!(asset.entities.iter().any(|e| e.id == "fg_lantern"));
+
+        // 4. Season transition under Rain converts rain to snow immediately.
+        scene.set_weather_immediate(crate::scene::world::WeatherPreset::Rain);
+        scene.set_season(crate::scene::world::Season::Winter);
+        assert_eq!(scene.rain_intensity, 0.0);
+        assert!(scene.snow_intensity > 0.0);
     }
 }

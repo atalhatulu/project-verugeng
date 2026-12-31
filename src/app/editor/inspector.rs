@@ -56,7 +56,7 @@ pub fn draw_inspector_panel(
                                 .color(TEXT_MUTED),
                         );
                         ui.add_space(SPACE_XS);
-                        draw_scene_environment(ui, scene);
+                        draw_scene_environment(ui, editor, scene);
                     }
                 });
         });
@@ -92,6 +92,87 @@ fn draw_vec3_row(ui: &mut egui::Ui, label: &str, v: &mut [f32; 3], speed: f32) -
     changed
 }
 
+pub fn apply_inspector_transform(
+    scene: &mut SceneState,
+    handle: EntityHandle,
+    mut tr: TransformData,
+) {
+    if !scene.runtime.is_alive(handle) {
+        return;
+    }
+    for v in &mut tr.position {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    for v in &mut tr.rotation_deg {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    tr.rotation_deg[0] = tr.rotation_deg[0].clamp(-88.8, 88.8);
+    for v in &mut tr.scale {
+        if !v.is_finite() {
+            *v = 1.0;
+        } else if v.abs() < 0.01 {
+            *v = 0.01 * if *v < 0.0 { -1.0 } else { 1.0 };
+        }
+    }
+    scene.runtime.set_local_transform(handle, tr);
+    scene.sync_floating_body_from_runtime(handle);
+
+    match scene.runtime.features.get(handle.index as usize).copied().flatten() {
+        Some(SceneFeature::Camera) => {
+            let pos = scene
+                .runtime
+                .world_position(handle)
+                .unwrap_or_else(|| glam::Vec3::from(tr.position));
+            let pitch = tr.rotation_deg[0].clamp(-88.8, 88.8).to_radians();
+            let yaw = tr.rotation_deg[1].to_radians();
+            if pos.is_finite() && pitch.is_finite() && yaw.is_finite() {
+                scene.camera.position = pos;
+                scene.camera.pitch_rad = pitch;
+                scene.camera.yaw_rad = yaw;
+                if let Some(node) = scene.camera_rig.active_node_mut() {
+                    node.position = pos;
+                    node.pitch_rad = pitch;
+                    node.yaw_rad = yaw;
+                }
+            }
+        }
+        Some(SceneFeature::Water) => {
+            let wl = tr.position[1].clamp(-20.0, 260.0);
+            scene.terrain.water_level_m = wl;
+            scene.fft_water_grid.water_level_m = wl;
+        }
+        _ => {}
+    }
+}
+
+pub fn apply_inspector_point_light(
+    scene: &mut SceneState,
+    handle: EntityHandle,
+    mut light: PointLightState,
+) {
+    if !scene.runtime.is_alive(handle) {
+        return;
+    }
+    for c in &mut light.color {
+        *c = if c.is_finite() { c.clamp(0.0, 1.0) } else { 1.0 };
+    }
+    light.intensity = if light.intensity.is_finite() {
+        light.intensity.clamp(0.0, 80.0)
+    } else {
+        0.0
+    };
+    light.radius = if light.radius.is_finite() {
+        light.radius.clamp(1.0, 100.0)
+    } else {
+        1.0
+    };
+    scene.runtime.set_point_light(handle, Some(light));
+}
+
 fn draw_sun_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
     card_frame().show(ui, |ui| {
         section_block(ui, id, "Sun & Sky", |ui| {
@@ -114,7 +195,7 @@ fn draw_sun_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if action_button(ui, scene.season.label(), false, 92.0).clicked() {
-                        scene.season = scene.season.next();
+                        scene.set_season(scene.season.next());
                     }
                 });
             });
@@ -191,18 +272,34 @@ fn draw_fog_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
 fn draw_water_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
     card_frame().show(ui, |ui| {
         section_block(ui, id, "FFT Water", |ui| {
-            slider_row_float(
+            if slider_row_float(
                 ui,
                 "Water Level (m)",
                 &mut scene.terrain.water_level_m,
-                120.0..=260.0,
+                -20.0..=260.0,
                 1,
-            );
+            ) {
+                let wl = scene.terrain.water_level_m.clamp(-20.0, 260.0);
+                scene.terrain.water_level_m = wl;
+                scene.fft_water_grid.water_level_m = wl;
+                let mut changed = false;
+                for i in 0..scene.runtime.ids.len() {
+                    if scene.runtime.alive[i]
+                        && scene.runtime.features[i] == Some(SceneFeature::Water)
+                    {
+                        scene.runtime.local_transforms[i].position[1] = wl;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = scene.runtime.compute_world_transforms();
+                }
+            }
         });
     });
 }
 
-fn draw_scene_environment(ui: &mut egui::Ui, scene: &mut SceneState) {
+fn draw_scene_environment(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut SceneState) {
     egui::ScrollArea::vertical()
         .id_salt("scene_env_scroll")
         .auto_shrink([false, false])
@@ -226,6 +323,9 @@ fn draw_scene_environment(ui: &mut egui::Ui, scene: &mut SceneState) {
                     ui.checkbox(&mut scene.show_crosshair, "Crosshair");
                 });
             });
+            super::workbench::draw_workbench_inspector(ui, editor, scene);
+            super::workbench::draw_cloth_lab_panel(ui, scene);
+            super::workbench::draw_camera_script_panel(ui, scene);
         });
 }
 
@@ -298,7 +398,23 @@ fn draw_entity_inspector(
                         changed |= draw_vec3_row(ui, "Rotation", &mut tr.rotation_deg, 0.5);
                         changed |= draw_vec3_row(ui, "Scale", &mut tr.scale, 0.02);
                         if changed {
-                            scene.runtime.set_local_transform(handle, tr);
+                            apply_inspector_transform(scene, handle, tr);
+                        }
+                        if matches!(
+                            scene.runtime.features[idx],
+                            Some(
+                                SceneFeature::SunAndSky
+                                    | SceneFeature::Clouds
+                                    | SceneFeature::VolumetricFog
+                                    | SceneFeature::Terrain
+                                    | SceneFeature::Foliage
+                            )
+                        ) {
+                            ui.label(
+                                egui::RichText::new("Global procedural system — edit parameters below.")
+                                    .size(10.0)
+                                    .color(TEXT_MUTED),
+                            );
                         }
                         let mut reset = false;
                         let mut drop_to_ground = false;
@@ -318,9 +434,7 @@ fn draw_entity_inspector(
                             }
                         });
                         if reset {
-                            scene
-                                .runtime
-                                .set_local_transform(handle, TransformData::default());
+                            apply_inspector_transform(scene, handle, TransformData::default());
                             editor.push_log("Reset transform.");
                         }
                         if drop_to_ground
@@ -331,6 +445,9 @@ fn draw_entity_inspector(
                                 handle,
                                 glam::Vec3::new(0.0, ground - pos.y, 0.0),
                             );
+                            if let Some(updated) = scene.runtime.local_transform(handle) {
+                                apply_inspector_transform(scene, handle, updated);
+                            }
                         }
                         if let Some(world_pos) = scene.runtime.world_position(handle) {
                             ui.label(
@@ -408,6 +525,7 @@ fn draw_entity_inspector(
             if let Some(mut light) = scene.runtime.lights[idx] {
                 card_frame().show(ui, |ui| {
                     section_block(ui, "ent_light", "Point Light", |ui| {
+                        ui.checkbox(&mut scene.point_lights_enabled, "Lights Enabled");
                         let mut changed = false;
                         changed |= ui.color_edit_button_rgb(&mut light.color).changed();
                         changed |=
@@ -415,7 +533,7 @@ fn draw_entity_inspector(
                         changed |=
                             slider_row_float(ui, "Radius", &mut light.radius, 1.0..=100.0, 1);
                         if changed {
-                            scene.runtime.set_point_light(handle, Some(light));
+                            apply_inspector_point_light(scene, handle, light);
                         }
                     });
                 });

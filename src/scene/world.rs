@@ -216,14 +216,22 @@ impl Default for TuningParams {
 
 impl TuningParams {
     pub fn clamp_all(&mut self) {
-        self.fog_density_scale = self.fog_density_scale.clamp(0.0, 3.0);
-        self.fog_height_bias = self.fog_height_bias.clamp(-60.0, 80.0);
-        self.fog_blur_scale = self.fog_blur_scale.clamp(0.0, 2.0);
-        self.cloud_coverage_offset = self.cloud_coverage_offset.clamp(-0.4, 0.5);
-        self.cloud_speed_scale = self.cloud_speed_scale.clamp(0.0, 4.0);
-        self.water_ripple_scale = self.water_ripple_scale.clamp(0.2, 2.5);
-        self.water_refl_scale = self.water_refl_scale.clamp(0.2, 1.8);
-        self.exposure_offset = self.exposure_offset.clamp(-2.0, 2.0);
+        let s = |v: f32, def: f32, lo: f32, hi: f32| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                def
+            }
+        };
+        let d = Self::default();
+        self.fog_density_scale = s(self.fog_density_scale, d.fog_density_scale, 0.0, 3.0);
+        self.fog_height_bias = s(self.fog_height_bias, d.fog_height_bias, -60.0, 80.0);
+        self.fog_blur_scale = s(self.fog_blur_scale, d.fog_blur_scale, 0.0, 2.0);
+        self.cloud_coverage_offset = s(self.cloud_coverage_offset, d.cloud_coverage_offset, -0.4, 0.5);
+        self.cloud_speed_scale = s(self.cloud_speed_scale, d.cloud_speed_scale, 0.0, 4.0);
+        self.water_ripple_scale = s(self.water_ripple_scale, d.water_ripple_scale, 0.2, 2.5);
+        self.water_refl_scale = s(self.water_refl_scale, d.water_refl_scale, 0.2, 1.8);
+        self.exposure_offset = s(self.exposure_offset, d.exposure_offset, -2.0, 2.0);
     }
 
     pub fn to_cfg_string(&self) -> String {
@@ -506,6 +514,7 @@ pub struct SceneState {
     pub cloth_projectile_handles: Vec<crate::scene::runtime::EntityHandle>,
     pub fog_sim: Option<crate::scene::fog::FogSim>,
     pub camera_rig: crate::scene::camera_script::CameraRig,
+    pub base_terrain_heights: Option<TerrainHeightField>,
     pub in_play_mode: bool,
     pub tree_lab_mode: bool,
     pub lab: LabInspectorState,
@@ -587,6 +596,7 @@ impl SceneState {
                 rig
             },
             in_play_mode: false,
+            base_terrain_heights: None,
             tree_lab_mode: false,
             lab: LabInspectorState::default(),
             dof_enabled: false,
@@ -1005,6 +1015,9 @@ impl SceneState {
     }
 
     pub fn set_terrain_heights(&mut self, heights: TerrainHeightField) {
+        if heights.raw_samples().len() > 4 {
+            self.base_terrain_heights = Some(heights.clone());
+        }
         self.terrain_heights = heights;
         let hf = &self.terrain_heights;
         self.runtime
@@ -1026,10 +1039,17 @@ impl SceneState {
         }
     }
 
+    pub fn restore_base_terrain_heights(&mut self) {
+        if let Some(base) = self.base_terrain_heights.as_ref() {
+            self.terrain_heights = base.clone();
+        }
+    }
+
     pub fn enter_play_mode(&mut self) -> (SceneState, Option<String>) {
         let snapshot = self.clone();
         self.in_play_mode = true;
         let warning = if let Some((_h, pos, yaw)) = self.runtime.find_player_start() {
+            self.camera_rig.script_playing = false;
             self.camera.position = pos;
             self.camera.yaw_rad = yaw;
             self.camera.pitch_rad = 0.0;
@@ -1112,6 +1132,8 @@ impl SceneState {
             self.lab.yaw_rad += 0.45 * dt_f;
         }
         if self.water_sim_enabled && !self.floating_bodies.is_empty() {
+            self.floating_bodies
+                .retain(|(h, _, _)| self.runtime.is_alive(*h));
             self.fft_water_grid.water_level_m = self.terrain.water_level_m;
             self.pending_water_impulses.clear();
             let hf = &self.terrain_heights;
@@ -1519,5 +1541,27 @@ mod tests {
                 item.label()
             );
         }
+    }
+
+    #[test]
+    fn deleted_floating_body_is_pruned_and_player_start_disables_camera_script() {
+        let mut scene = SceneState::new(7);
+        crate::scene::presets::setup_preset(&mut scene, crate::scene::presets::ScenePreset::WaterLab);
+        assert_eq!(scene.floating_bodies.len(), 3);
+        let victim = scene.floating_bodies[0].0;
+        assert!(scene.runtime.delete_entity(victim));
+        scene.step_fixed(1.0 / 60.0);
+        assert_eq!(scene.floating_bodies.len(), 2);
+
+        // PlayerStart takes single authority over CameraScript on enter_play_mode.
+        let mut s2 = SceneState::new(7);
+        let ps = s2.runtime.create_entity("Spawn", None, crate::scene::asset::TransformData::default());
+        s2.runtime.set_feature(ps, Some(crate::scene::runtime::SceneFeature::PlayerStart));
+        s2.camera_rig.script_playing = true;
+        let (snap, _warn) = s2.enter_play_mode();
+        assert!(!s2.camera_rig.script_playing);
+        assert_eq!(s2.camera.mode, crate::scene::camera::MovementMode::Walking);
+        s2.exit_play_mode(snap);
+        assert!(s2.camera_rig.script_playing);
     }
 }
