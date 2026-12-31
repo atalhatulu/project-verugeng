@@ -117,7 +117,7 @@ pub fn draw_bottom_panel(
                                 let t = metrics.gpu_timings;
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = SPACE_SM;
-                                    ui.label(format!("Mode {}", scene.camera.mode.label()));
+                                    ui.label(format!("Mode {}", scene.camera.state_label()));
                                     ui.label(format!(
                                         "Sun {:.1}°",
                                         scene.sun.elevation_rad.to_degrees()

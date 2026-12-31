@@ -226,12 +226,17 @@ impl InputState {
                 0.0
             };
 
+            let water_level = scene
+                .runtime
+                .has_feature(crate::scene::runtime::SceneFeature::Water)
+                .then_some(scene.terrain.water_level_m);
+
             let old_feet = glam::Vec3::new(
                 scene.camera.position.x,
                 scene.camera.position.y - scene.camera.current_eye_height,
                 scene.camera.position.z,
             );
-            scene.camera.step_movement(
+            scene.camera.step_movement_with_water(
                 MovementInput {
                     forward,
                     right,
@@ -242,6 +247,7 @@ impl InputState {
                     zoom_held,
                 },
                 ground_y,
+                water_level,
                 dt_sec,
             );
             if enable_mesh_collision
@@ -265,8 +271,17 @@ impl InputState {
                     scene.camera.position.z = resolved.z;
                     scene.camera.position.y = resolved.y + scene.camera.current_eye_height;
                     if landed {
-                        scene.camera.is_grounded = true;
-                        scene.camera.vertical_velocity = 0.0;
+                        let shallow_or_dry = water_level.is_none_or(|wl| {
+                            wl - resolved.y < crate::scene::camera::SWIM_EXIT_DEPTH_M
+                        });
+                        if !scene.camera.is_swimming || shallow_or_dry {
+                            scene.camera.is_swimming = false;
+                            scene.camera.is_grounded = true;
+                            scene.camera.vertical_velocity = 0.0;
+                        } else {
+                            scene.camera.vertical_velocity =
+                                scene.camera.vertical_velocity.max(0.0);
+                        }
                     }
                 }
             }
