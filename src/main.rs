@@ -40,7 +40,10 @@ fn main() -> ExitCode {
     let no_lights = args.iter().any(|a| a == "--no-lights");
     let open_menu = args.iter().any(|a| a == "--menu" || a == "--open-menu");
     let open_editor = args.iter().any(|a| a == "--editor");
+    let start_play = args.iter().any(|a| a == "--play" || a == "--game");
     let debug_view = parse_debug_view(&args);
+    let raw_materials = args.iter().any(|a| a == "--raw-materials");
+    let fix_triplanar = args.iter().any(|a| a == "--fix-triplanar");
     let initial_season = parse_season(&args);
     let initial_weather = parse_weather(&args);
     let dump_heightmap_path = parse_dump_heightmap_path(&args);
@@ -58,7 +61,10 @@ fn main() -> ExitCode {
         no_lights,
         open_menu,
         open_editor,
+        start_play,
         debug_view,
+        raw_materials,
+        fix_triplanar,
         initial_season,
         initial_weather,
         dump_heightmap_path,

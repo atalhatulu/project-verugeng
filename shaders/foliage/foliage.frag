@@ -27,10 +27,32 @@ layout(set = 0, binding = 15) uniform sampler2D u_impostor_tex;
 layout(set = 0, binding = 16) uniform sampler2D u_rock_tex;
 layout(set = 0, binding = 17) uniform sampler2DArray u_pbr_albedo;
 layout(set = 0, binding = 18) uniform sampler2DArray u_pbr_norm_orm;
+layout(std430, set = 0, binding = 19) readonly buffer SkyShBuffer {
+    vec4 c[9];
+} u_sky_sh;
+
+vec3 eval_sky_sh(vec3 d) {
+    vec3 res = u_sky_sh.c[0].rgb * 0.282095;
+    res += u_sky_sh.c[1].rgb * (0.488603 * d.y);
+    res += u_sky_sh.c[2].rgb * (0.488603 * d.z);
+    res += u_sky_sh.c[3].rgb * (0.488603 * d.x);
+    res += u_sky_sh.c[4].rgb * (1.092548 * d.x * d.y);
+    res += u_sky_sh.c[5].rgb * (1.092548 * d.y * d.z);
+    res += u_sky_sh.c[6].rgb * (0.315392 * (3.0 * d.y * d.y - 1.0));
+    res += u_sky_sh.c[7].rgb * (1.092548 * d.x * d.z);
+    res += u_sky_sh.c[8].rgb * (0.546274 * (d.x * d.x - d.z * d.z));
+    return max(res, vec3(0.0));
+}
 
 const float FROXEL_NEAR = 1.0;
 const float FROXEL_FAR = 1200.0;
 const float WATER_LEVEL = 195.0;
+
+vec3 srgb_to_linear(vec3 c) {
+    bvec3 lo = lessThanEqual(c, vec3(0.04045));
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(hi, c / 12.92, lo);
+}
 
 vec2 sky_view_uv(vec3 rd) {
     float azimuth = atan(rd.z, rd.x);
@@ -357,43 +379,18 @@ void main() {
         vec3 tri_pert = vec3(0.0, nx2.y, nx2.x) * tw.x
             + vec3(ny2.x, 0.0, ny2.y) * tw.y
             + vec3(nz2.x, nz2.y, 0.0) * tw.z;
-        // Clean, natural fine-grained Nordic granite (zero dark curved crack/web lines).
-        vec3 wp = v_local_pos;
-        float g_macro = noise2d(wp.xz * 2.4 + wp.y * 1.2) * 0.55 + noise2d(wp.xy * 2.6 - wp.z * 1.1) * 0.45;
-        float g_strata = noise2d(vec2(wp.x * 1.8 + wp.z * 1.4, wp.y * 6.5));
-        float g_18 = noise2d(wp.xz * 18.0 + wp.y * 9.0) * 0.5 + noise2d(wp.xy * 18.0 - wp.z * 11.0) * 0.5;
-        float g_48 = noise2d(wp.xz * 48.0 + wp.y * 27.0) * 0.5 + noise2d(wp.yz * 48.0 - wp.x * 31.0) * 0.5;
-        float g_110 = hash21(floor((wp.xz + wp.y * 0.73) * 110.0));
-
-        // Screen-space derivative bump mapping for crisp fine mineral grain & soft strata.
-        float bump_h = g_strata * 0.28 + g_18 * 0.34 + g_48 * 0.26 + g_110 * 0.12;
-        vec3 dpos_dx = dFdx(v_world_pos);
-        vec3 dpos_dy = dFdy(v_world_pos);
-        float db_dx = dFdx(bump_h);
-        float db_dy = dFdy(bump_h);
-        vec3 r1 = cross(dpos_dy, n);
-        vec3 r2 = cross(n, dpos_dx);
-        float det = dot(dpos_dx, r1);
-        if (abs(det) > 1e-6) {
-            vec3 grad = (r1 * db_dx + r2 * db_dy) / det;
-            n = normalize(n - grad * 0.16);
-        }
-
-        // Gentle ambient crevice shading (no dark drawn lines).
-        float rock_ao = clamp(mix(0.58, 1.0, g_macro * 0.50 + g_strata * 0.30 + g_18 * 0.20), 0.38, 1.0);
-
-        // Natural weathered Nordic granite palette: cool slate grey, subtle charcoal, fine quartz flecks.
-        vec3 g_dark = vec3(0.105, 0.112, 0.120);
-        vec3 g_mid = vec3(0.190, 0.195, 0.202);
-        vec3 g_light = vec3(0.295, 0.298, 0.294);
-        vec3 rk_proc = mix(g_dark, g_mid, smoothstep(0.24, 0.74, g_macro * 0.5 + g_strata * 0.5));
-        rk_proc = mix(rk_proc, g_light, smoothstep(0.58, 0.90, g_48) * 0.45);
-        rk_proc *= mix(0.88, 1.14, smoothstep(0.32, 0.90, g_110));
+        // Apply real 2K Poly Haven triplanar normal map & albedo (no floor() derivative bump).
+        n = normalize(n + tri_pert * 0.95);
+        float rock_ao = clamp(no.b, 0.25, 1.0);
+        float g_48 = noise2d(v_local_pos.xz * 24.0 + v_local_pos.y * 13.0);
+        vec3 rk_lin = srgb_to_linear(rk);
+        float rk_luma = dot(rk_lin, vec3(0.2126, 0.7152, 0.0722));
+        rk_lin = mix(rk_lin, vec3(rk_luma), 0.40) * vec3(0.92, 0.96, 1.04);
 
         // Subtle damp moisture darkening near base & sheltered pockets.
-        float damp_pockets = smoothstep(0.76, 0.38, rock_ao) * (0.45 + 0.55 * g_18);
-        vec3 rock_col = rk_proc * mix(0.58, 1.05, rock_ao) * v_color * 1.10;
-        rock_col *= mix(1.0, 0.76, damp_pockets * 0.55);
+        float damp_pockets = smoothstep(0.76, 0.38, rock_ao);
+        vec3 rock_col = rk_lin * mix(0.60, 1.08, rock_ao) * v_color;
+        rock_col *= mix(1.0, 0.76, damp_pockets * 0.45);
         float base_ground = 1.0 - smoothstep(-0.30, 0.32, v_local_pos.y);
         rock_col = mix(rock_col, vec3(0.028, 0.044, 0.016), base_ground * 0.58);
         rock_col *= mix(0.36, 1.0, smoothstep(-0.28, 0.44, v_local_pos.y));
@@ -494,7 +491,7 @@ void main() {
             vec3 papery = mix(vec3(0.88, 0.86, 0.82), vec3(0.14, 0.12, 0.11), band * 0.78);
             base_color = mix(papery, vec3(0.16, 0.14, 0.12), base_rough * 0.86) * mix(0.72, 1.05, bark_ao);
         } else {
-            base_color = bt * mix(0.32, 1.0, bark_ao) * mix(0.65, 1.05, v_crown_ao);
+            base_color = srgb_to_linear(bt) * mix(0.32, 1.0, bark_ao) * mix(0.65, 1.05, v_crown_ao);
             float moss = smoothstep(2.4, 0.25, v_local_pos.y) * smoothstep(0.22, 0.58, bark_ao);
             base_color = mix(base_color, vec3(0.028, 0.056, 0.018), moss * 0.60);
         }
@@ -537,17 +534,21 @@ void main() {
     float sun_above = smoothstep(-0.02, 0.03, l.y);
     vec3 sun_rad = sun_t * 6.0 * shadow * sun_above;
 
-    float ndl = max(dot(n, l), 0.0);
     float is_rock = (abs(v_archetype - 6.0) < 0.2) ? 1.0 : 0.0;
     float is_leaf = 1.0 - is_rock;
-    // Crown-AO-weighted subsurface translucency for thin outer branch tips, shrubs & grass blades.
+    // Two-sided normal orientation for thin leaves/needles.
+    vec3 n_shade = (is_leaf > 0.5 && !gl_FrontFacing) ? -n : n;
+    float ndl = max(dot(n_shade, l), 0.0);
+    // Barré-Brisebois & Bouchard (2011) view-dependent backlighting SSS.
     float tip_mask = smoothstep(0.26, 0.90, v_tip_weight);
-    float sss_view = pow(clamp(dot(-v, l), 0.0, 1.0), 2.8);
-    float back_lit = sss_view * 0.62 * is_leaf * tip_mask * (0.45 + 0.55 * v_crown_ao);
+    float thickness = mix(0.22, 0.62, tip_mask) * (0.45 + 0.55 * v_crown_ao);
+    vec3 l_dist = l + n_shade * 0.2;
+    float v_dot_l = clamp(dot(v, -l_dist), 0.0, 1.0);
+    float back_lit = pow(v_dot_l, 4.0) * thickness * is_leaf;
     if (v_archetype > 7.5) {
-        back_lit *= 1.65;
+        back_lit *= 1.45;
     } else if (v_archetype > 6.5) {
-        back_lit *= 1.25;
+        back_lit *= 1.15;
     }
 
     float season_f = u_atmo.weather_and_season.x;
@@ -572,14 +573,38 @@ void main() {
         base_color *= mix(1.0, 0.68, wet_f * (1.0 - snow_cap));
     }
 
+    // Ground-contact darkening and subtle terrain-to-foliage root blending.
+    if (!is_tree_lab && is_rock < 0.5 && v_local_pos.y < 1.2) {
+        float h_blend = clamp(v_local_pos.y / 0.75, 0.0, 1.0);
+        base_color = mix(vec3(0.075, 0.095, 0.045), base_color, mix(0.45, 1.0, h_blend));
+        base_color *= mix(0.68, 1.0, clamp(v_local_pos.y / 1.1, 0.0, 1.0));
+    }
+    if (is_leaf > 0.5 && !is_tree_lab) {
+        float fl_luma = dot(base_color, vec3(0.2126, 0.7152, 0.0722));
+        base_color = mix(base_color, vec3(fl_luma), 0.22) * vec3(0.86, 0.92, 0.84);
+    }
+
+    float precip_lit = clamp(max(u_atmo.weather_and_season.y, u_atmo.weather_and_season.z), 0.0, 1.0);
+    float ao_term = v_crown_ao;
+    if (precip_lit > 0.01) {
+        // Deepen under-canopy/base AO under cold overcast diffuse light for grounded depth.
+        float overcast_ao = pow(clamp(v_crown_ao, 0.0, 1.0), mix(1.0, 1.48, precip_lit));
+        ao_term = mix(v_crown_ao, overcast_ao, smoothstep(0.01, 0.25, precip_lit));
+    }
     vec3 h = normalize(l + v);
-    float ndh = max(dot(n, h), 0.0);
+    float ndh = max(dot(n_shade, h), 0.0);
+    float n_dot_v = max(dot(n_shade, v), 1e-4);
+    float leaf_rough = mix(mix(0.58, 0.72, is_rock), 0.24, max(rock_wet, wet_f * 0.65));
+    float spec_occ = clamp(pow(n_dot_v + ao_term, exp2(-16.0 * leaf_rough - 1.0)) - 1.0 + ao_term, 0.0, 1.0);
     float spec_pow = mix(mix(36.0, 18.0, is_rock), 72.0, rock_wet);
     float spec_str = mix(mix(0.018, 0.024, is_rock), 0.24, rock_wet);
-    float spec_term = pow(ndh, spec_pow) * spec_str * above_water;
-    float leaf_ndl = (v_archetype > 7.5) ? (ndl * 0.68 + 0.32) : (is_broadleaf ? (ndl * 0.55 + 0.45) : mix(ndl, ndl * 0.78 + 0.22, is_leaf * 0.45));
+    float spec_term = pow(ndh, spec_pow) * spec_str * above_water * spec_occ;
+    // Wrap diffuse (wrap = 0.5) for translucent foliage/needles.
+    float i_wrap = max(0.0, dot(n_shade, l) + 0.5) / 2.25;
+    float leaf_ndl = (v_archetype > 7.5 || is_broadleaf)
+        ? mix(ndl, i_wrap * 1.45, 0.65)
+        : mix(ndl, i_wrap * 1.25, is_leaf * 0.45);
     vec3 sss_tint = mix(vec3(1.0), vec3(0.88, 1.18, 0.65), is_leaf * 0.55);
-    float precip_lit = clamp(max(u_atmo.weather_and_season.y, u_atmo.weather_and_season.z), 0.0, 1.0);
     if (is_leaf > 0.5 && precip_lit > 0.01) {
         float dist_desat = smoothstep(75.0, 290.0, dist) * precip_lit * 0.48;
         float leaf_luma = dot(base_color, vec3(0.2126, 0.7152, 0.0722));
@@ -587,31 +612,20 @@ void main() {
     }
     vec3 direct = (base_color * INV_PI * (leaf_ndl + back_lit * sss_tint) + vec3(spec_term) * ndl) * sun_rad * uw_sun_atten;
 
-    // 5-point upper-hemisphere sky irradiance + cool twilight shadow fill matched to terrain.
+    // Sky-View L2 Spherical Harmonics irradiance matched to terrain.
     float low_sun = smoothstep(0.35, 0.02, l.y) * sun_above;
     vec3 sky_up = sample_sky(vec3(0.0, 0.96, 0.0));
     vec3 sky_mid_sun = sample_sky(normalize(vec3(l.x, 0.40, l.z)));
-    vec3 sky_mid_opp = sample_sky(normalize(vec3(-l.x, 0.40, -l.z)));
-    vec3 sky_left = sample_sky(normalize(vec3(-l.z, 0.36, l.x)));
-    vec3 sky_right = sample_sky(normalize(vec3(l.z, 0.36, -l.x)));
-    float sun_facing = clamp(dot(normalize(vec3(n.x, 0.0, n.z) + vec3(1e-4)), normalize(vec3(l.x, 0.0, l.z))) * 0.5 + 0.5, 0.0, 1.0);
-    vec3 sky_hemi = sky_up * 0.34 + sky_mid_sun * 0.22 + sky_mid_opp * 0.18 + (sky_left + sky_right) * 0.13;
-    vec3 sky_horiz = mix(sky_mid_opp, sky_mid_sun, sun_facing);
-    vec3 sky_irrad = mix(sky_horiz, sky_up, clamp(n.y * 0.65 + 0.22, 0.0, 1.0)) * 0.55 + sky_hemi * 0.45;
+    vec3 sky_n = normalize(mix(n_shade, vec3(0.0, 1.0, 0.0), 0.35 * is_leaf));
+    vec3 sky_irrad = eval_sky_sh(sky_n) * INV_PI;
     direct *= mix(1.0, 0.20, precip_lit);
-    sky_irrad += (sky_up * 0.55 + vec3(0.018, 0.032, 0.068)) * (low_sun * clamp(n.y * 0.5 + 0.5, 0.25, 1.0));
+    sky_irrad += (sky_up * 0.55 + vec3(0.018, 0.032, 0.068)) * (low_sun * clamp(sky_n.y * 0.5 + 0.5, 0.25, 1.0));
     if (precip_lit > 0.001) {
         float day_k = smoothstep(-0.08, 0.22, l.y);
         sky_irrad = mix(sky_irrad, vec3(0.38, 0.42, 0.46) * day_k, precip_lit * 0.78);
     }
-    vec3 ground_bounce = (sky_mid_sun * 0.08 + sun_t * 0.06 * max(l.y, 0.04)) * clamp(1.0 - n.y * 0.6, 0.25, 1.0) * sun_above;
-    float ao_term = v_crown_ao;
-    if (precip_lit > 0.01) {
-        // Deepen under-canopy/base AO under cold overcast diffuse light for grounded depth.
-        float overcast_ao = pow(clamp(v_crown_ao, 0.0, 1.0), mix(1.0, 1.48, precip_lit));
-        ao_term = mix(v_crown_ao, overcast_ao, smoothstep(0.01, 0.25, precip_lit));
-    }
-    vec3 ambient = base_color * (sky_irrad * 1.42 + ground_bounce) * INV_PI * gtao_multi_bounce(ao_term, base_color);
+    vec3 ground_bounce = (sky_mid_sun * 0.08 + sun_t * 0.06 * max(l.y, 0.04)) * clamp(1.0 - n_shade.y * 0.6, 0.25, 1.0) * sun_above;
+    vec3 ambient = base_color * (sky_irrad * 1.22 + ground_bounce) * INV_PI * gtao_multi_bounce(ao_term, base_color);
     if (v_archetype > 7.5) {
         ambient *= 1.65;
     }
@@ -686,7 +700,7 @@ void main() {
         color = mix(color, horizon, far_fade);
     }
 
-    int dbg = int(u_atmo.radii_km.z + 0.5);
+    int dbg = int(u_atmo.radii_km.z + 0.5) & 255;
     if (dbg == 1) {
         color = base_color;
     } else if (dbg == 2) {

@@ -334,6 +334,7 @@ impl VulkanRenderer {
             sky.transmittance_view(),
             sky.sky_view_view(),
             sky.sampler(),
+            sky.sky_sh_buffer(),
             shadows.csm_map.view,
             shadows.sampler,
             post.froxel_integrated.view,

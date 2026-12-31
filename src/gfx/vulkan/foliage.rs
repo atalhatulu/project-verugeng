@@ -130,6 +130,7 @@ impl FoliageSystem {
         transmittance_view: vk::ImageView,
         sky_view_view: vk::ImageView,
         sky_sampler: vk::Sampler,
+        sky_sh_buffer: vk::Buffer,
         csm_view: vk::ImageView,
         csm_sampler: vk::Sampler,
         froxel_view: vk::ImageView,
@@ -750,7 +751,7 @@ impl FoliageSystem {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 12,
+                descriptor_count: 16,
             },
         ];
         let pool = unsafe {
@@ -810,6 +811,7 @@ impl FoliageSystem {
                 b_desc(16, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
                 b_desc(17, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
                 b_desc(18, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
+                b_desc(19, vk::DescriptorType::STORAGE_BUFFER, f),
             ],
         )?;
         let draw_pipe_layout = create_pipe_layout(device, draw_layout, &[])?;
@@ -876,6 +878,7 @@ impl FoliageSystem {
         let impostor_info = [img_info(branch_sampler, impostor_tex.view)];
         let pbr_albedo_info = [img_info(pbr_sampler, pbr_albedo_view)];
         let pbr_norm_orm_info = [img_info(pbr_sampler, pbr_norm_orm_view)];
+        let sky_sh_info = [buf_info(sky_sh_buffer)];
         let depth_info = [vk::DescriptorImageInfo {
             sampler: depth_sampler,
             image_view: depth_view,
@@ -912,6 +915,7 @@ impl FoliageSystem {
                 w_samp(draw_sets[i], 16, &rock_info),
                 w_samp(draw_sets[i], 17, &pbr_albedo_info),
                 w_samp(draw_sets[i], 18, &pbr_norm_orm_info),
+                w_ssbo(draw_sets[i], 19, &sky_sh_info),
             ];
             unsafe { device.update_descriptor_sets(&sw, &[]) };
         }

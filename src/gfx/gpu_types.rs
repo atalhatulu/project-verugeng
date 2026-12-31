@@ -168,7 +168,9 @@ impl AtmosphereUniforms {
             radii_km: [
                 a.planet_radius_km,
                 a.atmosphere_radius_km,
-                scene.debug_view as u32 as f32,
+                ((scene.debug_view as u32)
+                    | if scene.raw_materials { 256 } else { 0 }
+                    | if scene.fix_triplanar { 512 } else { 0 }) as f32,
                 (scene.cloud_preset.coverage_boost() + scene.weather.cloud_boost())
                     .clamp(-0.20, 0.72),
             ],

@@ -268,7 +268,10 @@ void main() {
         float froxel_z = clamp(log(max(scene_dist, 1.0)) / log(1200.0), 0.0, 1.0);
         vec4 fog_vol = texture(u_froxel_fog, vec3(v_uv, froxel_z));
         float fog_opacity = clamp(1.0 - fog_vol.a, 0.0, 1.0);
-        float fog_blur = smoothstep(0.10, 0.72, fog_opacity) * smoothstep(22.0, 75.0, scene_dist);
+        float precip_blur = clamp(max(u_atmo.weather_and_season.y, u_atmo.weather_and_season.z), 0.0, 1.0);
+        float fog_blur = smoothstep(0.38, 0.82, fog_opacity)
+                       * smoothstep(22.0, 75.0, scene_dist)
+                       * max(precip_blur, smoothstep(0.45, 0.85, fog_opacity));
         if (fog_blur > 0.005) {
             vec3 ro_fog = u_frame.camera_pos_and_near.xyz;
             vec2 ndc_fog = v_uv * 2.0 - 1.0;
@@ -304,8 +307,6 @@ void main() {
             vec3 local_mean = blur_sum / max(w_sum, 1e-4);
             float blur_w = fog_blur_eff * 0.34 * (1.0 - smoothstep(0.65, 0.95, fog_opacity) * 0.55);
             hdr = mix(hdr, local_mean, blur_w);
-            // Gentle micro-contrast softening + subtle fog-color shadow lift (keeps mountain faces sculpted).
-            hdr = mix(hdr, local_mean, fog_blur_eff * 0.28);
             hdr = mix(hdr, max(hdr, fog_vol.rgb), fog_blur_eff * 0.12);
         }
 

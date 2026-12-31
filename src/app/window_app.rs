@@ -41,7 +41,10 @@ pub fn run_windowed(
     no_lights: bool,
     open_menu: bool,
     open_editor: bool,
+    start_play: bool,
     debug_view: Option<crate::scene::world::DebugViewMode>,
+    raw_materials: bool,
+    fix_triplanar: bool,
     initial_season: Option<crate::scene::world::Season>,
     initial_weather: Option<crate::scene::world::WeatherPreset>,
     dump_heightmap_path: Option<PathBuf>,
@@ -86,6 +89,8 @@ pub fn run_windowed(
     if let Some(dv) = debug_view {
         scene.debug_view = dv;
     }
+    scene.raw_materials = raw_materials;
+    scene.fix_triplanar = fix_triplanar;
     if let Some(season) = initial_season {
         scene.set_season(season);
     }
@@ -93,9 +98,19 @@ pub fn run_windowed(
         scene.set_weather_immediate(weather);
     }
     let mut editor = EditorState {
-        editor_mode: open_editor || (smoke_frames.is_none() && !no_hud),
+        editor_mode: !start_play && (open_editor || (smoke_frames.is_none() && !no_hud)),
         ..EditorState::default()
     };
+    let mut play_snapshot = None;
+    if start_play {
+        let (snapshot, warning) = scene.enter_play_mode();
+        play_snapshot = Some(snapshot);
+        if let Some(msg) = warning {
+            log::warn!("{msg}");
+            editor.push_log(msg);
+        }
+        editor.runtime.play_state = crate::app::editor::PlayState::Playing;
+    }
     if open_editor && open_menu {
         editor.chrome.force_open_scene_menu = true;
     }
@@ -181,7 +196,7 @@ pub fn run_windowed(
         window: None,
         renderer: None,
         scene,
-        play_snapshot: None,
+        play_snapshot,
         editor,
         egui_ctx,
         egui_winit: None,
@@ -794,7 +809,7 @@ impl ApplicationHandler for VerugengApp {
                     let hud_metrics = HudMetrics {
                         fps: self.smoothed_fps,
                         frame_ms: self.smoothed_frame_ms,
-                        mode_label: self.scene.camera.mode.label(),
+                        mode_label: self.scene.camera.state_label(),
                         is_crouching: self.scene.camera.is_crouching,
                         pos: self.scene.camera.position.to_array(),
                         sun_el_deg: self.scene.sun.elevation_rad.to_degrees(),
