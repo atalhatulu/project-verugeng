@@ -4,6 +4,7 @@ pub mod buffer;
 pub mod clouds;
 pub mod context;
 pub mod foliage;
+pub mod gltf_mesh;
 pub mod hot_reload;
 pub mod hud;
 pub mod image;
@@ -41,6 +42,7 @@ use crate::gfx::vulkan::buffer::GpuBuffer;
 use crate::gfx::vulkan::clouds::CloudSystem;
 use crate::gfx::vulkan::context::VulkanContext;
 use crate::gfx::vulkan::foliage::FoliageSystem;
+use crate::gfx::vulkan::gltf_mesh::{GltfBenchConfig, GltfMeshSystem};
 use crate::gfx::vulkan::hot_reload::compile_glsl_to_spv;
 use crate::gfx::vulkan::hud::{GpuPassTimings, HudMetrics, HudSystem};
 use crate::gfx::vulkan::image::GpuImage;
@@ -84,6 +86,7 @@ pub struct VulkanRenderer {
     clouds: CloudSystem,
     water: WaterSystem,
     foliage: FoliageSystem,
+    gltf_mesh: GltfMeshSystem,
     meshes: PrimitiveMeshSystem,
     physics: PhysicsSystem,
     post: PostProcessSystem,
@@ -364,6 +367,27 @@ impl VulkanRenderer {
 
         let physics = PhysicsSystem::new(&context.device, &mut context.allocator, &mut budget)?;
 
+        let gltf_cfg = parse_gltf_bench_config_from_env();
+        let gltf_mesh = GltfMeshSystem::new(
+            &context.device,
+            context.graphics_queue,
+            sync.frames[0].command_pool,
+            &mut context.allocator,
+            &mut budget,
+            context.hdr_format,
+            vk::Format::D32_SFLOAT,
+            &[frame_ubos[0].buffer, frame_ubos[1].buffer],
+            atmo_ubos[0].buffer,
+            shadow_ubos[0].buffer,
+            sky.transmittance_view(),
+            sky.sky_view_view(),
+            sky.sampler(),
+            shadows.csm_map.view,
+            shadows.sampler,
+            sky.sky_sh_buffer(),
+            &gltf_cfg,
+        )?;
+
         sky.attach_post_outputs(
             &context.device,
             post.taa_history[0].view,
@@ -450,6 +474,7 @@ impl VulkanRenderer {
             clouds,
             water,
             foliage,
+            gltf_mesh,
             meshes,
             physics,
             post,
@@ -906,7 +931,7 @@ impl VulkanRenderer {
 
         let sc_image = self.swapchain.images[image_index as usize];
         let sc_view = self.swapchain.views[image_index as usize];
-        let has_procedural = scene.runtime.has_any_procedural_feature();
+        let has_procedural = scene.tree_lab_mode || scene.runtime.has_any_procedural_feature();
         if !has_procedural {
             let rgb = match scene.environment_mode {
                 crate::scene::asset::EnvironmentMode::Empty { background } => {
@@ -983,9 +1008,10 @@ impl VulkanRenderer {
             let has_terrain = scene
                 .runtime
                 .has_feature(crate::scene::runtime::SceneFeature::Terrain);
-            let has_sky = scene
-                .runtime
-                .has_feature(crate::scene::runtime::SceneFeature::SunAndSky);
+            let has_sky = scene.tree_lab_mode
+                || scene
+                    .runtime
+                    .has_feature(crate::scene::runtime::SceneFeature::SunAndSky);
             let has_clouds = scene
                 .runtime
                 .has_feature(crate::scene::runtime::SceneFeature::Clouds);
@@ -1081,7 +1107,30 @@ impl VulkanRenderer {
             // 4b. GPU foliage scatter / tree_lab + foliage CSM shadow pass.
             write_ts(10);
             if scene.tree_lab_mode {
-                self.foliage.record_tree_lab(device, cmd, scene.lab.item);
+                let sbs = self.gltf_mesh.is_active();
+                let lineup = self.gltf_mesh.is_lineup();
+                if !lineup {
+                    self.foliage.record_tree_lab(device, cmd, scene.lab.item, sbs);
+                }
+                if sbs {
+                    let cp = scene.camera.position;
+                    self.gltf_mesh.update_instances([cp.x, cp.y, cp.z]);
+                    if !lineup {
+                        self.foliage.record_shadows(
+                            device,
+                            cmd,
+                            frame_idx,
+                            &self.shadows.csm_map,
+                            updated_csm,
+                        );
+                    }
+                    self.gltf_mesh.record_shadows(
+                        device,
+                        cmd,
+                        frame_idx,
+                        &self.shadows.csm_map,
+                    );
+                }
             } else if has_terrain && has_foliage && scene.show_terrain && scene.show_foliage {
                 let ground_y = scene
                     .terrain_heights
@@ -1160,14 +1209,25 @@ impl VulkanRenderer {
                     vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
                         | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
                 );
-                self.foliage.record_foliage(
-                    device,
-                    cmd,
-                    frame_idx,
-                    &self.hdr_color,
-                    &self.depth,
-                    scene.wireframe_mode,
-                );
+                if !(scene.tree_lab_mode && self.gltf_mesh.is_lineup()) {
+                    self.foliage.record_foliage(
+                        device,
+                        cmd,
+                        frame_idx,
+                        &self.hdr_color,
+                        &self.depth,
+                        scene.wireframe_mode,
+                    );
+                }
+                if scene.tree_lab_mode && self.gltf_mesh.is_active() {
+                    self.gltf_mesh.record_draw(
+                        device,
+                        cmd,
+                        frame_idx,
+                        &self.hdr_color,
+                        &self.depth,
+                    );
+                }
                 cmd_image_barrier(
                     device,
                     cmd,
@@ -1623,6 +1683,11 @@ impl Drop for VulkanRenderer {
             &mut self.context.allocator,
             &mut self.budget,
         );
+        self.gltf_mesh.destroy(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+        );
         self.materials.destroy(
             &self.context.device,
             &mut self.context.allocator,
@@ -1665,6 +1730,36 @@ fn create_render_targets(
         VramCategory::HdrTargets,
     )?;
     Ok((hdr_color, depth))
+}
+
+fn parse_gltf_bench_config_from_env() -> GltfBenchConfig {
+    let mut raw_path = None;
+    let mut use_lod = false;
+    let mut lineup = false;
+    let mut force_lod = None;
+    let mut count = 1usize;
+    for arg in std::env::args().skip(1) {
+        if let Some(v) = arg.strip_prefix("--gltf-test=") {
+            raw_path = Some(std::path::PathBuf::from(v));
+        } else if arg == "--gltf-lod" {
+            use_lod = true;
+        } else if arg == "--gltf-lineup" {
+            lineup = true;
+        } else if let Some(v) = arg.strip_prefix("--gltf-lod-force=") {
+            force_lod = v.parse::<u32>().ok();
+        } else if let Some(v) = arg.strip_prefix("--gltf-count=") {
+            if let Ok(n) = v.parse::<usize>() {
+                count = n.max(1);
+            }
+        }
+    }
+    GltfBenchConfig {
+        raw_path,
+        use_lod,
+        lineup,
+        force_lod,
+        count,
+    }
 }
 
 fn create_ubos(

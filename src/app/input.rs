@@ -177,11 +177,15 @@ impl InputState {
             if dx != 0.0 || dy != 0.0 {
                 scene.lab.yaw_rad -= dx * 0.008;
                 scene.lab.pitch_rad = (scene.lab.pitch_rad + dy * 0.006).clamp(-1.1, 1.25);
+                scene.lab.camera_locked = false;
             }
             if wheel != 0.0 {
                 scene.lab.distance = (scene.lab.distance - wheel * 0.8).clamp(1.2, 28.0);
+                scene.lab.camera_locked = false;
             }
-            scene.lab.sync_camera(&mut scene.camera);
+            if !scene.lab.camera_locked {
+                scene.lab.sync_camera(&mut scene.camera);
+            }
         } else {
             if dx != 0.0 || dy != 0.0 {
                 let zoom_sens = 1.0 - 0.65 * scene.camera.zoom_factor.clamp(0.0, 1.0);

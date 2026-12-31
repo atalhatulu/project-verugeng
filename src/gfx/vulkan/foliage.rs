@@ -1090,6 +1090,7 @@ impl FoliageSystem {
         device: &ash::Device,
         cmd: vk::CommandBuffer,
         lab_item: crate::scene::world::LabItem,
+        side_by_side: bool,
     ) {
         use crate::scene::world::LabItem;
         let mut cmds = self.base_cmds;
@@ -1105,7 +1106,9 @@ impl FoliageSystem {
             match lab_item {
                 LabItem::SpruceLod0 => {
                     cmds[0].instance_count = 1;
-                    (0, [0.0, 0.0, 0.0, 1.0, 0.4, 0.0, 0.18, 0.0])
+                    cmds[11].instance_count = 1;
+                    let x = if side_by_side { -4.5 } else { 0.0 };
+                    (0, [x, 0.0, 0.0, 1.0, 0.4, 0.0, 0.18, 0.0])
                 }
                 LabItem::SpruceLod1 => {
                     cmds[4].instance_count = 1;

@@ -2,6 +2,7 @@
 
 pub mod budget;
 pub mod frame;
+pub mod gltf_loader;
 pub mod gpu_types;
 pub mod png_writer;
 pub mod shader_manifest;

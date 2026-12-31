@@ -6,3 +6,5 @@
 *.swo
 # Downloaded via scripts/fetch_materials.py (Poly Haven CC0 2K PBR sets)
 /assets/materials/
+# Downloaded glTF bench models (Poly Haven CC0)
+/assets/models/
