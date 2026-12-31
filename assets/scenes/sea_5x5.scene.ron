@@ -1,0 +1,53 @@
+(
+    version: 1,
+    name: "sea_5x5",
+    environment: Some((
+        mode: Procedural,
+        time_hours: 9.5,
+        exposure_ev: 0.0,
+        fog_density: 0.0,
+        wind_speed: 1.0,
+    )),
+    terrain: Some((
+        seed: 20261229,
+        clipmap_rings: 6,
+        ring_grid_size: 128,
+        base_cell_size_m: 1.0,
+        max_elevation_m: 1200.0,
+        water_level_m: 0.0,
+        static_erosion_iterations: 64,
+    )),
+    camera: Some((
+        position: (0.0, 12.0, 3024.0),
+        rotation_deg: (-25.0, 0.0, 0.0),
+        scale: (1.0, 1.0, 1.0),
+    )),
+    entities: [
+        (
+            id: "sun_and_sky",
+            name: "Sun & Sky",
+            parent: None,
+            components: [
+                Transform((
+                    position: (0.0, 0.0, 0.0),
+                    rotation_deg: (0.0, 0.0, 0.0),
+                    scale: (1.0, 1.0, 1.0),
+                )),
+                SunAndSky,
+            ],
+        ),
+        (
+            id: "fft_water",
+            name: "FFT Water",
+            parent: None,
+            components: [
+                Transform((
+                    position: (0.0, 0.0, 0.0),
+                    rotation_deg: (0.0, 0.0, 0.0),
+                    scale: (1.0, 1.0, 1.0),
+                )),
+                Water,
+            ],
+        ),
+    ],
+)

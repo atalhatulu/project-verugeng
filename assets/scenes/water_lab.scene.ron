@@ -3,9 +3,9 @@
     name: "water_lab",
     environment: Some((
         mode: Procedural,
-        time_hours: 7.55,
+        time_hours: 9.5,
         exposure_ev: 0.0,
-        fog_density: 1.0,
+        fog_density: 0.0,
         wind_speed: 1.0,
     )),
     terrain: Some((
@@ -14,11 +14,11 @@
         ring_grid_size: 128,
         base_cell_size_m: 1.0,
         max_elevation_m: 1200.0,
-        water_level_m: 195.0,
+        water_level_m: 0.0,
         static_erosion_iterations: 64,
     )),
     camera: Some((
-        position: (-40.0, 200.5, 274.0),
+        position: (0.0, 5.5, 3016.0),
         rotation_deg: (-17.3, 0.0, 0.0),
         scale: (1.0, 1.0, 1.0),
     )),
@@ -37,123 +37,17 @@
             ],
         ),
         (
-            id: "volumetric_clouds",
-            name: "Volumetric Clouds",
-            parent: None,
-            components: [
-                Transform((
-                    position: (0.0, 0.0, 0.0),
-                    rotation_deg: (0.0, 0.0, 0.0),
-                    scale: (1.0, 1.0, 1.0),
-                )),
-                Clouds,
-            ],
-        ),
-        (
-            id: "volumetric_fog",
-            name: "Volumetric Fog",
-            parent: None,
-            components: [
-                Transform((
-                    position: (0.0, 0.0, 0.0),
-                    rotation_deg: (0.0, 0.0, 0.0),
-                    scale: (1.0, 1.0, 1.0),
-                )),
-                VolumetricFog,
-            ],
-        ),
-        (
             id: "fft_water",
             name: "FFT Water",
             parent: None,
             components: [
                 Transform((
-                    position: (0.0, 195.0, 0.0),
+                    position: (0.0, 0.0, 0.0),
                     rotation_deg: (0.0, 0.0, 0.0),
                     scale: (1.0, 1.0, 1.0),
                 )),
                 Water,
             ],
         ),
-        (
-            id: "terrain_erosion",
-            name: "Terrain & Erosion",
-            parent: None,
-            components: [
-                Transform((
-                    position: (0.0, 0.0, 0.0),
-                    rotation_deg: (0.0, 0.0, 0.0),
-                    scale: (1.0, 1.0, 1.0),
-                )),
-                Terrain,
-            ],
-        ),
-        (
-            id: "foliage",
-            name: "Foliage",
-            parent: None,
-            components: [
-                Transform((
-                    position: (0.0, 0.0, 0.0),
-                    rotation_deg: (0.0, 0.0, 0.0),
-                    scale: (1.0, 1.0, 1.0),
-                )),
-                Foliage,
-            ],
-        ),
-        (
-            id: "main_camera",
-            name: "Main Camera",
-            parent: None,
-            components: [
-                Transform((
-                    position: (-40.0, 200.5, 274.0),
-                    rotation_deg: (-17.3, 0.0, 0.0),
-                    scale: (1.0, 1.0, 1.0),
-                )),
-                Camera,
-            ],
-        ),
-        (
-            id: "wood_log",
-            name: "Wood Log (600 kg/m3)",
-            parent: None,
-            components: [
-                Transform((
-                    position: (-44.0, 197.4, 258.0),
-                    rotation_deg: (0.0, 0.0, 0.0),
-                    scale: (4.0, 0.7, 0.7),
-                )),
-                Mesh(Cube),
-            ],
-        ),
-        (
-            id: "hollow_crate",
-            name: "Hollow Crate (320 kg/m3)",
-            parent: None,
-            components: [
-                Transform((
-                    position: (-40.0, 196.8, 256.5),
-                    rotation_deg: (0.0, 0.0, 0.0),
-                    scale: (1.2, 1.2, 1.2),
-                )),
-                Mesh(Cube),
-            ],
-        ),
-        (
-            id: "granite_rock",
-            name: "Granite Rock (2400 kg/m3)",
-            parent: None,
-            components: [
-                Transform((
-                    position: (-36.0, 197.0, 258.0),
-                    rotation_deg: (0.0, 0.0, 0.0),
-                    scale: (0.9, 0.9, 0.9),
-                )),
-                Mesh(Cube),
-            ],
-        ),
     ],
-    sub_scenes: [],
-    connections: [],
 )

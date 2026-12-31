@@ -50,6 +50,7 @@ void main() {
     bool white_bg = (flags & 2u) != 0u;
     bool wireframe = (flags & 4u) != 0u;
     bool output_srgb = (flags & 8u) != 0u;
+    bool is_cloth = (flags & 16u) != 0u;
 
     if (wireframe) {
         vec3 wcol = white_bg ? vec3(0.012, 0.014, 0.018) : vec3(0.82, 0.84, 0.86);
@@ -63,9 +64,14 @@ void main() {
     }
     vec3 v = normalize(u_frame.camera_pos_and_near.xyz - v_world_pos);
     vec3 albedo = vec3(0.58, 0.60, 0.63);
+    if (is_cloth) {
+        vec2 wp = floor(v_world_pos.xy * 4.0);
+        float chk = mod(wp.x + wp.y, 2.0);
+        albedo = mix(vec3(0.76, 0.28, 0.20), vec3(0.62, 0.20, 0.14), chk * 0.45);
+    }
     // Darken and gloss rigid bodies around/below the waterline for clear water-contact readability.
     float wet_band = 0.0;
-    if (u_frame.resolution_and_time.w < 0.5) {
+    if (!use_editor_light && !is_cloth && u_frame.resolution_and_time.w < 0.5) {
         wet_band = 1.0 - smoothstep(194.85, 195.65, v_world_pos.y);
         albedo *= mix(1.0, 0.42, wet_band);
     }
@@ -87,6 +93,9 @@ void main() {
         vec3 sun_col = vec3(1.0, 0.95, 0.86) * 2.2;
         vec3 sky_amb = mix(vec3(0.10, 0.11, 0.13), vec3(0.34, 0.44, 0.58), n.y * 0.5 + 0.5);
         color = albedo * (sky_amb + sun_col * ndl * shadow) + vec3(spec);
+    }
+    if (is_cloth) {
+        color += vec3(0.14, 0.08, 0.06) * pow(1.0 - max(dot(n, v), 0.0), 2.5);
     }
 
     for (int i = 0; i < MAX_POINT_LIGHTS; i++) {

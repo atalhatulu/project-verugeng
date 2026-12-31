@@ -649,6 +649,10 @@ impl EngineChromeState {
             .map(|e| e.mode)
             .unwrap_or(EnvironmentMode::Procedural);
         apply_asset_to_scene(scene, &asset);
+        if let Some(preset) = crate::scene::presets::ScenePreset::from_name(&asset.name) {
+            scene.active_preset = Some(preset);
+            crate::scene::presets::setup_preset(scene, preset);
+        }
         self.selected_entity = None;
         let mut tab = SceneTab::new(asset.name.clone(), Some(path.to_string()), mode);
         let doc = capture_doc_asset(scene, &asset.name);

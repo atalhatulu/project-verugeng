@@ -134,6 +134,7 @@ pub fn run_windowed(
     };
     if let Some(preset) = preset_cli {
         scene.active_preset = Some(preset);
+        scene.terrain.static_erosion_iterations = 0;
         match preset {
             crate::scene::presets::ScenePreset::WaterLab
             | crate::scene::presets::ScenePreset::Sea5x5
@@ -1134,16 +1135,19 @@ impl ApplicationHandler for VerugengApp {
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if self.smoke_frames.is_none()
-            && self.editor.editor_mode
+        let target = if self.smoke_frames.is_some() {
+            std::time::Duration::from_millis(4)
+        } else if self.editor.editor_mode
             && self.editor.runtime.play_state != crate::app::editor::PlayState::Playing
             && !self.editor.runtime.live_sim
         {
-            let target = std::time::Duration::from_micros(33_333);
-            let elapsed = self.last_frame.elapsed();
-            if elapsed < target {
-                std::thread::sleep(target - elapsed);
-            }
+            std::time::Duration::from_micros(33_333)
+        } else {
+            std::time::Duration::from_micros(16_667)
+        };
+        let elapsed = self.last_frame.elapsed();
+        if elapsed < target {
+            std::thread::sleep(target - elapsed);
         }
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();

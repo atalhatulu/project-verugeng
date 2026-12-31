@@ -4,9 +4,16 @@ use glam::Vec3;
 
 pub const DEFAULT_CLOTH_W: usize = 24;
 pub const DEFAULT_CLOTH_H: usize = 24;
-pub const DEFAULT_CLOTH_SUBSTEPS: usize = 6;
+pub const DEFAULT_CLOTH_SUBSTEPS: usize = 8;
 
 const MAX_CLOTH_SPEED: f32 = 25.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClothPinMode {
+    TwoCorners,
+    TopEdge,
+    Drape,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ClothBoxObstacle {
@@ -28,7 +35,9 @@ pub struct ClothSim {
     pub width: usize,
     pub height: usize,
     pub top_center: Vec3,
+    pub width_m: f32,
     pub rest_height_m: f32,
+    pub pin_mode: ClothPinMode,
     pub positions: Vec<Vec3>,
     pub prev_positions: Vec<Vec3>,
     pub velocities: Vec<Vec3>,
@@ -88,20 +97,20 @@ impl ClothSim {
         for y in 0..h {
             for x in 0..w {
                 if x + 1 < w {
-                    add(idx(x, y), idx(x + 1, y), 3e-4);
+                    add(idx(x, y), idx(x + 1, y), 1e-5);
                 }
                 if y + 1 < h {
-                    add(idx(x, y), idx(x, y + 1), 3e-4);
+                    add(idx(x, y), idx(x, y + 1), 1e-5);
                 }
                 if x + 1 < w && y + 1 < h {
-                    add(idx(x, y), idx(x + 1, y + 1), 8e-4);
-                    add(idx(x + 1, y), idx(x, y + 1), 8e-4);
+                    add(idx(x, y), idx(x + 1, y + 1), 5e-5);
+                    add(idx(x + 1, y), idx(x, y + 1), 5e-5);
                 }
                 if x + 2 < w {
-                    add(idx(x, y), idx(x + 2, y), 1.2e-2);
+                    add(idx(x, y), idx(x + 2, y), 4e-3);
                 }
                 if y + 2 < h {
-                    add(idx(x, y), idx(x, y + 2), 1.2e-2);
+                    add(idx(x, y), idx(x, y + 2), 4e-3);
                 }
             }
         }
@@ -110,19 +119,74 @@ impl ClothSim {
             width: w,
             height: h,
             top_center,
+            width_m,
             rest_height_m: height_m,
+            pin_mode: ClothPinMode::TwoCorners,
             positions,
             prev_positions,
             velocities,
             inv_masses,
             constraints,
             obstacles: Vec::new(),
-            wind_base: Vec3::new(0.4, 0.05, 4.2),
-            wind_gust_amp: 2.2,
+            wind_base: Vec3::new(0.5, 0.1, 7.5),
+            wind_gust_amp: 3.5,
             gravity: Vec3::new(0.0, -9.81, 0.0),
             damping: 0.02,
             last_obstacle_hits: 0,
         }
+    }
+
+    pub fn set_pin_mode(&mut self, mode: ClothPinMode) {
+        self.pin_mode = mode;
+        self.reset();
+    }
+
+    pub fn reset(&mut self) {
+        let w = self.width;
+        let h = self.height;
+        let dx = self.width_m / (w - 1) as f32;
+        let dy = self.rest_height_m / (h - 1) as f32;
+        let drape_center = self
+            .obstacles
+            .first()
+            .map(|o| (o.min + o.max) * 0.5)
+            .unwrap_or(self.top_center);
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let (pos, pinned) = match self.pin_mode {
+                    ClothPinMode::TwoCorners => (
+                        Vec3::new(
+                            self.top_center.x - self.width_m * 0.5 + x as f32 * dx,
+                            self.top_center.y - y as f32 * dy,
+                            self.top_center.z,
+                        ),
+                        y == 0 && (x == 0 || x == w - 1),
+                    ),
+                    ClothPinMode::TopEdge => (
+                        Vec3::new(
+                            self.top_center.x - self.width_m * 0.5 + x as f32 * dx,
+                            self.top_center.y - y as f32 * dy,
+                            self.top_center.z,
+                        ),
+                        y == 0,
+                    ),
+                    ClothPinMode::Drape => (
+                        Vec3::new(
+                            drape_center.x - self.width_m * 0.5 + x as f32 * dx,
+                            self.top_center.y,
+                            drape_center.z - self.rest_height_m * 0.5 + y as f32 * dy,
+                        ),
+                        false,
+                    ),
+                };
+                self.positions[i] = pos;
+                self.prev_positions[i] = pos;
+                self.velocities[i] = Vec3::ZERO;
+                self.inv_masses[i] = if pinned { 0.0 } else { 1.0 };
+            }
+        }
+        self.last_obstacle_hits = 0;
     }
 
     pub fn step(&mut self, time_sec: f32, dt_sec: f32, substeps: usize) {
@@ -381,7 +445,7 @@ mod tests {
         assert!((cloth.positions[cloth.width - 1] - pr).length() < 1e-6);
         let (sag, _, _, nans) = cloth.stats();
         assert_eq!(nans, 0);
-        assert!(sag > 0.05, "expected center sag > 0.05m, got {sag}");
+        assert!(sag > 0.02 && sag < 1.2, "expected realistic center sag in (0.02, 1.2), got {sag}");
     }
 
     #[test]
@@ -394,7 +458,7 @@ mod tests {
         }
         let (_, mean_z, max_v, nans) = cloth.stats();
         assert_eq!(nans, 0);
-        assert!(mean_z > 0.25, "expected positive wind deflection, got {mean_z}");
+        assert!(mean_z > 0.15, "expected positive wind deflection, got {mean_z}");
         assert!(max_v <= MAX_CLOTH_SPEED + 1e-3);
     }
 

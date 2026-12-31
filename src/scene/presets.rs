@@ -1,8 +1,10 @@
-//! Modular scene preset skeletons (`water_lab`, `sea_5x5`, `cloth_lab`, `waterfall_lab`).
+//! Isolated physics lab scene presets (`water_lab`, `sea_5x5`, `cloth_lab`, `waterfall_lab`).
 
-use crate::scene::asset::{PrimitiveKind, TransformData};
+use crate::scene::asset::{EmptyBackground, EnvironmentMode, PrimitiveKind, TransformData};
 use crate::scene::buoyancy::FloatingBody;
 use crate::scene::camera::MovementMode;
+use crate::scene::runtime::{RuntimeScene, SceneFeature};
+use crate::scene::terrain::TerrainHeightField;
 use crate::scene::world::SceneState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,19 +54,6 @@ impl ScenePreset {
     }
 }
 
-fn find_water_center(scene: &SceneState, min_depth: f32, max_depth: f32, fallback: [f32; 2]) -> [f32; 2] {
-    let wl = scene.terrain.water_level_m;
-    for z in (220..=380).step_by(8) {
-        for x in (-60..=60).step_by(8) {
-            let d = wl - scene.terrain_heights.sample_height_m(x as f32, z as f32);
-            if d >= min_depth && d <= max_depth {
-                return [x as f32, z as f32];
-            }
-        }
-    }
-    fallback
-}
-
 fn frame_camera(scene: &mut SceneState, cam_pos: glam::Vec3, target: glam::Vec3) {
     let dir = (target - cam_pos).normalize_or(glam::Vec3::NEG_Z);
     scene.camera.position = cam_pos;
@@ -73,22 +62,135 @@ fn frame_camera(scene: &mut SceneState, cam_pos: glam::Vec3, target: glam::Vec3)
     scene.camera.mode = MovementMode::Flying;
 }
 
+fn clear_lab_state(scene: &mut SceneState) {
+    scene.floating_bodies.clear();
+    scene.pending_water_impulses.clear();
+    scene.splash_pool = crate::scene::buoyancy::SplashPool::new();
+    scene.waterfall_emitter = None;
+    scene.cloth_sim = None;
+}
+
+/// Resets scene into a dark empty studio with zero island terrain, foliage, clouds, or water.
+fn reset_empty_studio(scene: &mut SceneState) {
+    clear_lab_state(scene);
+    scene.environment_mode = EnvironmentMode::Empty {
+        background: EmptyBackground::Dark,
+    };
+    scene.runtime = RuntimeScene::default();
+    scene.show_terrain = false;
+    scene.show_foliage = false;
+    scene.water_sim_enabled = false;
+    scene.water_lab_mode = false;
+    scene.water_lab_spawned = true;
+}
+
+/// Resets scene into an isolated water basin (SunAndSky + Water only; no terrain/foliage/clouds).
+fn reset_water_basin(
+    scene: &mut SceneState,
+    center: [f32; 2],
+    water_level: f32,
+    bed_y: f32,
+    spawn_floor: bool,
+) {
+    clear_lab_state(scene);
+    scene.environment_mode = EnvironmentMode::Procedural;
+    scene.runtime = RuntimeScene::default();
+    let sky = scene.runtime.create_entity("Sun & Sky", None, TransformData::default());
+    scene.runtime.set_feature(sky, Some(SceneFeature::SunAndSky));
+    let water = scene.runtime.create_entity(
+        "FFT Water",
+        None,
+        TransformData {
+            position: [0.0, water_level, 0.0],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+        },
+    );
+    scene.runtime.set_feature(water, Some(SceneFeature::Water));
+
+    if spawn_floor {
+        let floor = scene.runtime.create_entity(
+            "basin_floor",
+            None,
+            TransformData {
+                position: [center[0], bed_y, center[1]],
+                rotation_deg: [0.0; 3],
+                scale: [40.0, 1.0, 40.0],
+            },
+        );
+        scene.runtime.set_mesh(floor, Some(PrimitiveKind::Plane));
+    }
+
+    scene.show_terrain = false;
+    scene.show_foliage = false;
+    scene.terrain.water_level_m = water_level;
+    scene.fft_water_grid.water_level_m = water_level;
+    scene.terrain_heights = TerrainHeightField::from_samples(2, 8192.0, vec![bed_y; 4]);
+    scene.swe_origin_xz = center;
+    scene.water_sim_enabled = true;
+    scene.water_lab_mode = true;
+    scene.water_lab_spawned = true;
+}
+
 pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
     scene.preset_spawned = true;
-    match preset {
-        ScenePreset::WaterLab => scene.setup_water_lab(),
-        ScenePreset::Sea5x5 => {
-            scene.water_lab_spawned = true;
-            let wl = scene.terrain.water_level_m;
-            scene.fft_water_grid.water_level_m = wl;
-            let center = find_water_center(scene, 6.0, 40.0, [0.0, 295.0]);
-            scene.swe_origin_xz = center;
-            scene.floating_bodies.clear();
+    // Z = 3000 places water basins cleanly outside the island heightmap so shore_damp = 1.0.
+    let basin_center = [0.0_f32, 3000.0_f32];
+    let wl = 0.0_f32;
 
+    match preset {
+        ScenePreset::WaterLab => {
+            reset_water_basin(scene, basin_center, wl, -12.0, true);
+            for (name, body) in [
+                (
+                    "wood_log",
+                    FloatingBody::wood_log(
+                        glam::Vec3::new(basin_center[0] - 4.0, wl + 2.4, basin_center[1]),
+                        4.0,
+                        0.35,
+                    ),
+                ),
+                (
+                    "hollow_crate",
+                    FloatingBody::hollow_crate(
+                        glam::Vec3::new(basin_center[0], wl + 1.8, basin_center[1] - 1.5),
+                        glam::Vec3::splat(0.6),
+                    ),
+                ),
+                (
+                    "granite_rock",
+                    FloatingBody::granite_rock(
+                        glam::Vec3::new(basin_center[0] + 4.0, wl + 2.0, basin_center[1]),
+                        glam::Vec3::splat(0.45),
+                    ),
+                ),
+            ] {
+                let t = TransformData {
+                    position: body.position.to_array(),
+                    rotation_deg: [0.0; 3],
+                    scale: (body.half_extents * 2.0).to_array(),
+                };
+                let h = scene.runtime.create_entity(name, None, t);
+                scene.runtime.set_mesh(h, Some(PrimitiveKind::Cube));
+                scene.floating_bodies.push((h, name.to_string(), body));
+            }
+            frame_camera(
+                scene,
+                glam::Vec3::new(basin_center[0], wl + 5.5, basin_center[1] + 16.0),
+                glam::Vec3::new(basin_center[0], wl + 0.5, basin_center[1]),
+            );
+            log::info!(
+                "water_lab (isolated basin) initialized at ({:.1}, {:.1})",
+                basin_center[0],
+                basin_center[1]
+            );
+        }
+        ScenePreset::Sea5x5 => {
+            reset_water_basin(scene, basin_center, wl, -20.0, false);
             for gz in 0..5 {
                 for gx in 0..5 {
-                    let wx = center[0] + (gx as f32 - 2.0) * 4.0;
-                    let wz = center[1] + (gz as f32 - 2.0) * 4.0;
+                    let wx = basin_center[0] + (gx as f32 - 2.0) * 4.0;
+                    let wz = basin_center[1] + (gz as f32 - 2.0) * 4.0;
                     let pos = glam::Vec3::new(wx, wl + 1.5, wz);
                     let is_log = (gx + gz) % 2 == 0;
                     let (name, body) = if is_log {
@@ -112,24 +214,33 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
                     scene.floating_bodies.push((h, name, body));
                 }
             }
-
             frame_camera(
                 scene,
-                glam::Vec3::new(center[0], wl + 12.0, center[1] + 24.0),
-                glam::Vec3::new(center[0], wl + 0.5, center[1]),
+                glam::Vec3::new(basin_center[0], wl + 12.0, basin_center[1] + 24.0),
+                glam::Vec3::new(basin_center[0], wl + 0.5, basin_center[1]),
             );
-            log::info!("sea_5x5 initialized at ({:.1}, {:.1}) with 25 bodies", center[0], center[1]);
+            log::info!(
+                "sea_5x5 (isolated basin) initialized at ({:.1}, {:.1}) with 25 bodies",
+                basin_center[0],
+                basin_center[1]
+            );
         }
         ScenePreset::ClothLab => {
-            scene.water_sim_enabled = false;
-            scene.water_lab_spawned = true;
-            let ground_y = scene
-                .terrain_heights
-                .sample_height_m(0.0, 260.0)
-                .max(scene.terrain.water_level_m + 2.0);
-            let base = glam::Vec3::new(0.0, ground_y, 260.0);
-            let obs_center = base + glam::Vec3::new(0.0, 2.2, 0.85);
-            let obs_half = glam::Vec3::splat(0.425);
+            reset_empty_studio(scene);
+            let base = glam::Vec3::ZERO;
+            let obs_center = base + glam::Vec3::new(0.0, 2.55, 0.45);
+            let obs_half = glam::Vec3::splat(0.45);
+
+            let floor = scene.runtime.create_entity(
+                "studio_floor",
+                None,
+                TransformData {
+                    position: [0.0, 0.0, 0.0],
+                    rotation_deg: [0.0; 3],
+                    scale: [14.0, 1.0, 14.0],
+                },
+            );
+            scene.runtime.set_mesh(floor, Some(PrimitiveKind::Plane));
 
             for (name, pos, scale) in [
                 ("cloth_post_left", base + glam::Vec3::new(-2.2, 2.0, 0.0), [0.25, 4.0, 0.25]),
@@ -162,41 +273,60 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
             scene.cloth_sim = Some(cloth);
             frame_camera(
                 scene,
-                base + glam::Vec3::new(4.2, 3.2, 6.2),
-                base + glam::Vec3::new(0.0, 2.4, 0.4),
+                base + glam::Vec3::new(3.8, 3.0, 5.6),
+                base + glam::Vec3::new(0.0, 2.4, 0.3),
             );
-            log::info!("cloth_lab initialized at ({:.1}, {:.1}, {:.1}) with 24x24 XPBD cloth", base.x, base.y, base.z);
+            log::info!("cloth_lab (empty studio) initialized with 24x24 XPBD cloth");
         }
         ScenePreset::WaterfallLab => {
-            scene.water_sim_enabled = true;
-            scene.water_lab_spawned = true;
-            let wl = scene.terrain.water_level_m;
-            scene.fft_water_grid.water_level_m = wl;
-            let center = find_water_center(scene, 4.0, 22.0, [0.0, 295.0]);
-            scene.swe_origin_xz = center;
+            reset_water_basin(scene, basin_center, wl, -10.0, true);
+            let plunge_xz = [basin_center[0], basin_center[1] - 2.6];
 
-            let ledge_pos = glam::Vec3::new(center[0], wl + 5.0, center[1] - 6.0);
-            let ledge_h = scene.runtime.create_entity(
-                "waterfall_ledge",
-                None,
-                TransformData {
-                    position: ledge_pos.to_array(),
-                    rotation_deg: [0.0; 3],
-                    scale: [8.0, 1.5, 4.0],
-                },
-            );
-            scene.runtime.set_mesh(ledge_h, Some(PrimitiveKind::Cube));
+            for (name, pos, rot, scale) in [
+                (
+                    "waterfall_ledge",
+                    [basin_center[0], wl + 5.0, basin_center[1] - 6.0],
+                    [0.0; 3],
+                    [8.0, 1.5, 4.0],
+                ),
+                (
+                    "waterfall_cliff",
+                    [basin_center[0], wl + 1.5, basin_center[1] - 7.5],
+                    [0.0; 3],
+                    [9.5, 8.5, 3.0],
+                ),
+                (
+                    "waterfall_stream",
+                    [basin_center[0], wl + 2.5, basin_center[1] - 3.2],
+                    [13.0, 0.0, 0.0],
+                    [4.2, 5.4, 0.25],
+                ),
+            ] {
+                let h = scene.runtime.create_entity(
+                    name,
+                    None,
+                    TransformData {
+                        position: pos,
+                        rotation_deg: rot,
+                        scale,
+                    },
+                );
+                scene.runtime.set_mesh(h, Some(PrimitiveKind::Cube));
+            }
 
-            scene.floating_bodies.clear();
             for (name, body) in [
                 (
                     "waterfall_log",
-                    FloatingBody::wood_log(glam::Vec3::new(center[0] - 2.0, wl + 2.2, center[1]), 3.5, 0.32),
+                    FloatingBody::wood_log(
+                        glam::Vec3::new(basin_center[0] - 1.4, wl + 1.8, basin_center[1] - 0.5),
+                        3.5,
+                        0.32,
+                    ),
                 ),
                 (
                     "waterfall_rock",
                     FloatingBody::granite_rock(
-                        glam::Vec3::new(center[0] + 2.0, wl + 3.0, center[1] - 1.0),
+                        glam::Vec3::new(basin_center[0] + 1.8, wl + 2.4, basin_center[1] - 1.2),
                         glam::Vec3::splat(0.5),
                     ),
                 ),
@@ -210,12 +340,25 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
                 scene.runtime.set_mesh(h, Some(PrimitiveKind::Cube));
                 scene.floating_bodies.push((h, name.to_string(), body));
             }
+            scene.waterfall_emitter = Some(crate::scene::world::WaterfallEmitter {
+                plunge_xz,
+                width_m: 4.5,
+                flow_speed: 3.4,
+                plunge_radius_m: 10.0,
+                tick_counter: 0,
+            });
             frame_camera(
                 scene,
-                glam::Vec3::new(center[0] + 8.0, wl + 7.5, center[1] + 14.0),
-                glam::Vec3::new(center[0], wl + 2.0, center[1] - 2.0),
+                glam::Vec3::new(basin_center[0] + 8.0, wl + 7.5, basin_center[1] + 14.0),
+                glam::Vec3::new(basin_center[0], wl + 2.0, basin_center[1] - 2.0),
             );
-            log::info!("waterfall_lab initialized at ({:.1}, {:.1})", center[0], center[1]);
+            log::info!(
+                "waterfall_lab (isolated basin) initialized at ({:.1}, {:.1}) plunge=({:.1}, {:.1})",
+                basin_center[0],
+                basin_center[1],
+                plunge_xz[0],
+                plunge_xz[1]
+            );
         }
     }
 }
@@ -244,20 +387,55 @@ mod tests {
 
     #[test]
     fn setup_preset_populates_each_lab_skeleton_cleanly() {
+        let mut wl = SceneState::new(7);
+        setup_preset(&mut wl, ScenePreset::WaterLab);
+        assert_eq!(wl.floating_bodies.len(), 3);
+        assert!(!wl.runtime.has_feature(SceneFeature::Terrain));
+        assert!(!wl.runtime.has_feature(SceneFeature::Foliage));
+
         let mut sea = SceneState::new(7);
         setup_preset(&mut sea, ScenePreset::Sea5x5);
         assert_eq!(sea.floating_bodies.len(), 25);
         assert!(sea.preset_spawned);
+        assert!(!sea.runtime.has_feature(SceneFeature::Terrain));
 
         let mut cloth = SceneState::new(7);
         setup_preset(&mut cloth, ScenePreset::ClothLab);
         assert!(!cloth.water_sim_enabled);
         assert!(cloth.cloth_sim.is_some());
-        assert!(cloth.runtime.children_of(None).len() >= 3);
+        assert!(matches!(cloth.environment_mode, EnvironmentMode::Empty { .. }));
+        assert!(!cloth.runtime.has_feature(SceneFeature::Terrain));
 
         let mut wf = SceneState::new(7);
         setup_preset(&mut wf, ScenePreset::WaterfallLab);
         assert!(wf.water_sim_enabled);
+        assert!(wf.waterfall_emitter.is_some());
         assert_eq!(wf.floating_bodies.len(), 2);
+        assert!(!wf.runtime.has_feature(SceneFeature::Terrain));
+    }
+
+    #[test]
+    fn waterfall_emitter_pushes_log_and_keeps_splash_bounded() {
+        let mut wf = SceneState::new(7);
+        setup_preset(&mut wf, ScenePreset::WaterfallLab);
+        let plunge_z = wf.waterfall_emitter.unwrap().plunge_xz[1];
+        let start_z = wf.floating_bodies[0].2.position.z;
+        for _ in 0..120 {
+            wf.step_fixed(1.0 / 60.0);
+        }
+        assert!(wf.total_water_impulses > 0);
+        assert!(
+            wf.splash_pool.active_splash_count() < crate::scene::buoyancy::MAX_SPLASH_PARTICLES,
+            "splash pool saturated: {}",
+            wf.splash_pool.active_splash_count()
+        );
+        let end_z = wf.floating_bodies[0].2.position.z;
+        assert!(
+            end_z > start_z && end_z > plunge_z,
+            "expected waterfall outflow to push log in +Z: start={start_z} end={end_z} plunge={plunge_z}"
+        );
+        for (_, _, b) in &wf.floating_bodies {
+            assert!(b.position.is_finite() && b.linear_velocity.is_finite());
+        }
     }
 }

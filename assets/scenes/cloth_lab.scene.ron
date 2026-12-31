@@ -1,0 +1,18 @@
+(
+    version: 1,
+    name: "cloth_lab",
+    environment: Some((
+        mode: Empty(background: Dark),
+        time_hours: 12.0,
+        exposure_ev: 0.0,
+        fog_density: 0.0,
+        wind_speed: 1.0,
+    )),
+    terrain: None,
+    camera: Some((
+        position: (4.2, 3.2, 6.2),
+        rotation_deg: (-10.0, -34.0, 0.0),
+        scale: (1.0, 1.0, 1.0),
+    )),
+    entities: [],
+)

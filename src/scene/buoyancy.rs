@@ -450,7 +450,9 @@ impl FloatingBody {
 
     pub fn wood_log(position: Vec3, length_m: f32, radius_m: f32) -> Self {
         let he = Vec3::new(length_m * 0.5, radius_m, radius_m);
-        Self::from_box_preset(position, he, 600.0, 0.85, 0.25, 0.22)
+        let mut body = Self::from_box_preset(position, he, 600.0, 0.85, 0.25, 0.22);
+        body.righting_stiffness = 0.45;
+        body
     }
 
     pub fn hollow_crate(position: Vec3, half_extents: Vec3) -> Self {

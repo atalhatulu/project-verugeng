@@ -71,7 +71,7 @@ void main() {
     h_next = clamp(h_next, -0.35, 0.35) * sponge;
     vx = clamp(vx * sponge, -6.0, 6.0);
     vz = clamp(vz * sponge, -6.0, 6.0);
-    float foam = clamp(c.w * 0.92 + abs(h_next) * 0.04 * wind.w, 0.0, 1.0);
+    float foam = clamp(c.w * 0.90 + abs(h_next) * 0.06 * wind.w, 0.0, 1.0);
 
     imageStore(o_next_swe, coord, vec4(h_next, vx, vz, foam));
 }

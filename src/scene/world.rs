@@ -446,6 +446,15 @@ impl LabInspectorState {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct WaterfallEmitter {
+    pub plunge_xz: [f32; 2],
+    pub width_m: f32,
+    pub flow_speed: f32,
+    pub plunge_radius_m: f32,
+    pub tick_counter: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct WaterWorkbenchState {
     pub seed_locked: bool,
@@ -485,6 +494,7 @@ pub struct SceneState {
     pub total_water_impulses: usize,
     pub pending_water_impulses: Vec<crate::scene::buoyancy::WaterImpulse>,
     pub splash_pool: crate::scene::buoyancy::SplashPool,
+    pub waterfall_emitter: Option<WaterfallEmitter>,
     pub workbench: WaterWorkbenchState,
     pub floating_bodies: Vec<(
         crate::scene::runtime::EntityHandle,
@@ -553,6 +563,7 @@ impl SceneState {
             total_water_impulses: 0,
             pending_water_impulses: Vec::new(),
             splash_pool: crate::scene::buoyancy::SplashPool::new(),
+            waterfall_emitter: None,
             workbench: WaterWorkbenchState::default(),
             floating_bodies: Vec::new(),
             fft_water_grid: crate::scene::buoyancy::FftDisplacementGrid::new_flat(
@@ -863,6 +874,7 @@ impl SceneState {
         self.floating_bodies.clear();
         self.pending_water_impulses.clear();
         self.splash_pool = crate::scene::buoyancy::SplashPool::new();
+        self.waterfall_emitter = None;
     }
 
     pub fn setup_water_lab(&mut self) {
@@ -1106,6 +1118,62 @@ impl SceneState {
                 }
                 self.total_water_impulses += imps.len();
                 self.pending_water_impulses.extend(imps);
+            }
+            if let Some(em) = self.waterfall_emitter.as_mut() {
+                em.tick_counter = em.tick_counter.wrapping_add(1);
+                let gain = self.workbench.swe_impulse_gain;
+                if em.tick_counter.is_multiple_of(3) {
+                    let dh = (-0.11 * (0.85 + 0.15 * (t * 7.0).sin()) * gain).clamp(-0.18, 0.18);
+                    for sign in [-1.0_f32, 1.0_f32] {
+                        self.pending_water_impulses.push(
+                            crate::scene::buoyancy::WaterImpulse {
+                                world_xz: [
+                                    em.plunge_xz[0] + sign * em.width_m * 0.28,
+                                    em.plunge_xz[1],
+                                ],
+                                radius_m: 1.35,
+                                delta_h: dh,
+                            },
+                        );
+                    }
+                    self.total_water_impulses += 2;
+                }
+                if em.tick_counter.is_multiple_of(4) {
+                    for sign in [-1.0_f32, 1.0_f32] {
+                        self.splash_pool.spawn_burst(
+                            glam::Vec3::new(
+                                em.plunge_xz[0] + sign * em.width_m * 0.22,
+                                wl + 0.05,
+                                em.plunge_xz[1],
+                            ),
+                            2.8,
+                            2,
+                            em.tick_counter.wrapping_add(if sign < 0.0 { 17 } else { 53 }),
+                        );
+                    }
+                }
+                for (_h, _label, body) in &mut self.floating_bodies {
+                    if body.sleeping {
+                        continue;
+                    }
+                    let dx = body.position.x - em.plunge_xz[0];
+                    let dz = body.position.z - em.plunge_xz[1];
+                    let dist = (dx * dx + dz * dz).sqrt();
+                    if dist < em.plunge_radius_m && body.position.y <= wl + 1.2 {
+                        let dir = if dist > 0.25 {
+                            glam::Vec3::new(dx / dist, 0.0, dz / dist)
+                        } else {
+                            glam::Vec3::Z
+                        };
+                        let atten = 1.0 / (1.0 + dist * 0.45);
+                        let weight = if body.density_kg_m3 >= crate::scene::buoyancy::WATER_DENSITY_KG_M3 {
+                            0.25
+                        } else {
+                            1.0
+                        };
+                        body.linear_velocity += dir * (em.flow_speed * atten * weight * dt_f);
+                    }
+                }
             }
             if self.floating_bodies.len() >= 2 {
                 let mut bodies: Vec<crate::scene::buoyancy::FloatingBody> =

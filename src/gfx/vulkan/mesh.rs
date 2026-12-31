@@ -716,9 +716,10 @@ impl PrimitiveMeshSystem {
                 device.cmd_draw_indexed(cmd, bufs.index_count, 1, 0, 0, 0);
             }
             if self.cloth_index_count > 0 {
+                let cloth_flags = flags | 16u32;
                 let push = MeshPush {
                     model: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                    normal_col0: [1.0, 0.0, 0.0, flags as f32],
+                    normal_col0: [1.0, 0.0, 0.0, cloth_flags as f32],
                     normal_col1: [0.0, 1.0, 0.0, 0.0],
                     normal_col2: [0.0, 0.0, 1.0, 0.0],
                 };

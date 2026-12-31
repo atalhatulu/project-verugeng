@@ -395,3 +395,43 @@ pub fn draw_workbench_overlays(
             });
     }
 }
+
+pub fn draw_cloth_lab_panel(ui: &mut egui::Ui, scene: &mut SceneState) {
+    let Some(cloth) = scene.cloth_sim.as_mut() else {
+        return;
+    };
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Cloth Lab")
+            .size(11.5)
+            .color(TEXT_PRIMARY),
+    )
+    .default_open(true)
+    .show(ui, |ui| {
+        ui.add(egui::Slider::new(&mut cloth.wind_base.z, -10.0..=15.0).text("Wind Z"));
+        ui.add(egui::Slider::new(&mut cloth.wind_gust_amp, 0.0..=8.0).text("Wind Gust"));
+        ui.add(egui::Slider::new(&mut cloth.damping, 0.0..=0.2).text("Damping"));
+        ui.horizontal_wrapped(|ui| {
+            for (mode, lbl) in [
+                (crate::scene::cloth::ClothPinMode::TwoCorners, "Two Corners"),
+                (crate::scene::cloth::ClothPinMode::TopEdge, "Top Edge"),
+                (crate::scene::cloth::ClothPinMode::Drape, "Drape"),
+            ] {
+                if ui.selectable_label(cloth.pin_mode == mode, lbl).clicked() {
+                    cloth.set_pin_mode(mode);
+                }
+            }
+        });
+        if ui.small_button("Reset Cloth").clicked() {
+            cloth.reset();
+        }
+        let (sag, wind_z, max_v, _) = cloth.stats();
+        ui.label(
+            egui::RichText::new(format!(
+                "sag {sag:.2}m | wind_z {wind_z:.2}m | hits {} | max_v {max_v:.1}",
+                cloth.last_obstacle_hits
+            ))
+            .size(10.5)
+            .color(TEXT_MUTED),
+        );
+    });
+}
