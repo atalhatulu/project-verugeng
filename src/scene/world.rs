@@ -1273,7 +1273,7 @@ impl SceneState {
                 .unwrap_or(fog.wind_vel * self.tuning.cloud_speed_scale.max(0.2));
             fog.step(self.elapsed_sec as f32, dt_f, ext_wind);
         }
-        if self.camera_rig.script_playing && self.camera_rig.active_camera_id.is_some() {
+        if self.in_play_mode && self.camera_rig.is_script_controlling() {
             let mut entities: Vec<(String, glam::Vec3)> = self
                 .floating_bodies
                 .iter()
@@ -1288,7 +1288,10 @@ impl SceneState {
                 entities: &entities,
             };
             if let Some((pos, yaw, pitch, fov_rad)) = self.camera_rig.step(&ctx, dt_f)
-                && self.in_play_mode
+                && pos.is_finite()
+                && yaw.is_finite()
+                && pitch.is_finite()
+                && fov_rad.is_finite()
             {
                 self.camera.position = pos;
                 self.camera.yaw_rad = yaw;

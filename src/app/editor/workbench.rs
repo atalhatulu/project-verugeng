@@ -553,6 +553,14 @@ pub fn draw_camera_script_panel(ui: &mut egui::Ui, scene: &mut SceneState) {
             if ui.small_button(play_lbl).clicked() {
                 scene.camera_rig.script_playing = !scene.camera_rig.script_playing;
             }
+            if let Some(active_id) = scene.camera_rig.active_camera_id {
+                if ui.small_button("Detach Script").clicked() {
+                    scene.camera_rig.detach_script(active_id);
+                }
+                if ui.small_button("Delete Cam").clicked() {
+                    scene.camera_rig.remove_camera(active_id);
+                }
+            }
             ui.checkbox(&mut scene.camera_rig.auto_make_main, "Auto Main");
         });
 
@@ -576,13 +584,20 @@ pub fn draw_camera_script_panel(ui: &mut egui::Ui, scene: &mut SceneState) {
             scene.camera_rig.set_active(next_active);
         }
 
+        let mut pending_script: Option<(u32, CameraScript)> = None;
         if let Some(node) = scene.camera_rig.active_node_mut() {
+            if !node.fov_y_deg.is_finite() {
+                node.fov_y_deg = 60.0;
+            }
             ui.add(egui::Slider::new(&mut node.fov_y_deg, 25.0..=110.0).text("FOV"));
+            node.fov_y_deg = node.fov_y_deg.clamp(25.0, 110.0);
+            let node_id = node.id;
+            let node_pos = node.position;
             let cur_lbl = node.script.label();
             ui.horizontal_wrapped(|ui| {
                 for lbl in ["Static", "Orbit", "FollowBody", "Path"] {
                     if ui.selectable_label(cur_lbl == lbl, lbl).clicked() && cur_lbl != lbl {
-                        node.script = match lbl {
+                        let next = match lbl {
                             "Orbit" => CameraScript::Orbit {
                                 target: glam::Vec3::new(0.0, 0.8, 0.0),
                                 radius: 7.0,
@@ -597,9 +612,9 @@ pub fn draw_camera_script_panel(ui: &mut egui::Ui, scene: &mut SceneState) {
                             },
                             "Path" => CameraScript::Path {
                                 points: vec![
-                                    node.position,
-                                    node.position + glam::Vec3::new(6.0, 0.0, 0.0),
-                                    node.position + glam::Vec3::new(6.0, 2.0, -6.0),
+                                    node_pos,
+                                    node_pos + glam::Vec3::new(6.0, 0.0, 0.0),
+                                    node_pos + glam::Vec3::new(6.0, 2.0, -6.0),
                                 ],
                                 speed_m_s: 2.5,
                                 loop_mode: true,
@@ -607,6 +622,7 @@ pub fn draw_camera_script_panel(ui: &mut egui::Ui, scene: &mut SceneState) {
                             },
                             _ => CameraScript::Static,
                         };
+                        pending_script = Some((node_id, next));
                     }
                 }
             });
@@ -639,6 +655,10 @@ pub fn draw_camera_script_panel(ui: &mut egui::Ui, scene: &mut SceneState) {
                 }
                 CameraScript::Static => {}
             }
+        }
+        if let Some((node_id, next_script)) = pending_script {
+            let ctx = crate::scene::camera_script::CameraScriptCtx { entities: &[] };
+            scene.camera_rig.attach_script(node_id, next_script, &ctx);
         }
     });
 }

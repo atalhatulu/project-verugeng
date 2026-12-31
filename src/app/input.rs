@@ -205,6 +205,9 @@ impl InputState {
             if !scene.lab.camera_locked {
                 scene.lab.sync_camera(&mut scene.camera);
             }
+        } else if scene.in_play_mode && scene.camera_rig.is_script_controlling() {
+            // Single-authority handoff: Fly camera input yields while a CameraScript owns the view.
+            self.pending_jump = false;
         } else {
             if dx != 0.0 || dy != 0.0 {
                 let zoom_sens = 1.0 - 0.65 * scene.camera.zoom_factor.clamp(0.0, 1.0);

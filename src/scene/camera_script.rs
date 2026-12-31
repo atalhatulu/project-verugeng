@@ -3,6 +3,48 @@
 use glam::Vec3;
 
 #[derive(Debug, Clone)]
+pub enum ScriptCommand {
+    SetCameraTransform {
+        camera_id: u32,
+        position: Vec3,
+        yaw_rad: f32,
+        pitch_rad: f32,
+        fov_y_deg: f32,
+    },
+    SetActiveCamera(Option<u32>),
+    LogEvent(String),
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ScriptCommandBuffer {
+    commands: Vec<ScriptCommand>,
+}
+
+impl ScriptCommandBuffer {
+    pub fn new() -> Self {
+        Self {
+            commands: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, cmd: ScriptCommand) {
+        self.commands.push(cmd);
+    }
+
+    pub fn drain(&mut self) -> impl Iterator<Item = ScriptCommand> + '_ {
+        self.commands.drain(..)
+    }
+
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum CameraScript {
     Static,
     Orbit {
@@ -32,6 +74,121 @@ impl CameraScript {
             Self::Orbit { .. } => "Orbit",
             Self::FollowBody { .. } => "FollowBody",
             Self::Path { .. } => "Path",
+        }
+    }
+
+    pub fn on_attach(
+        &mut self,
+        camera_id: u32,
+        _node_pos: Vec3,
+        _ctx: &CameraScriptCtx<'_>,
+        cmd: &mut ScriptCommandBuffer,
+    ) {
+        match self {
+            Self::Static => {}
+            Self::Orbit {
+                target,
+                radius,
+                height,
+                speed_rad_s,
+                angle_rad,
+            } => {
+                if !target.is_finite() {
+                    *target = Vec3::ZERO;
+                }
+                *radius = if radius.is_finite() {
+                    radius.clamp(0.5, 200.0)
+                } else {
+                    6.0
+                };
+                *height = if height.is_finite() {
+                    height.clamp(-50.0, 100.0)
+                } else {
+                    2.0
+                };
+                *speed_rad_s = if speed_rad_s.is_finite() {
+                    speed_rad_s.clamp(-10.0, 10.0)
+                } else {
+                    0.5
+                };
+                if !angle_rad.is_finite() {
+                    *angle_rad = 0.0;
+                }
+            }
+            Self::FollowBody {
+                offset, smoothing, ..
+            } => {
+                if !offset.is_finite() {
+                    *offset = Vec3::new(0.0, 2.0, 5.0);
+                }
+                *smoothing = if smoothing.is_finite() {
+                    smoothing.clamp(0.5, 20.0)
+                } else {
+                    5.0
+                };
+            }
+            Self::Path {
+                points,
+                speed_m_s,
+                progress,
+                ..
+            } => {
+                points.retain(|p| p.is_finite());
+                *speed_m_s = if speed_m_s.is_finite() {
+                    speed_m_s.clamp(0.0, 50.0)
+                } else {
+                    2.0
+                };
+                if !progress.is_finite() {
+                    *progress = 0.0;
+                }
+            }
+        }
+        cmd.push(ScriptCommand::LogEvent(format!(
+            "attach:{camera_id}:{}",
+            self.label()
+        )));
+    }
+
+    pub fn on_detach(&mut self, camera_id: u32, cmd: &mut ScriptCommandBuffer) {
+        cmd.push(ScriptCommand::LogEvent(format!(
+            "detach:{camera_id}:{}",
+            self.label()
+        )));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_update_queued(
+        &mut self,
+        camera_id: u32,
+        pos: Vec3,
+        yaw_rad: f32,
+        pitch_rad: f32,
+        fov_y_deg: f32,
+        ctx: &CameraScriptCtx<'_>,
+        dt_sec: f32,
+        cmd: &mut ScriptCommandBuffer,
+    ) {
+        if !dt_sec.is_finite() || dt_sec < 0.0 {
+            return;
+        }
+        let mut next_pos = pos;
+        let mut next_yaw = yaw_rad;
+        let mut next_pitch = pitch_rad;
+        self.on_update(&mut next_pos, &mut next_yaw, &mut next_pitch, ctx, dt_sec);
+        let safe_fov = if fov_y_deg.is_finite() {
+            fov_y_deg.clamp(25.0, 110.0)
+        } else {
+            60.0
+        };
+        if next_pos.is_finite() && next_yaw.is_finite() && next_pitch.is_finite() {
+            cmd.push(ScriptCommand::SetCameraTransform {
+                camera_id,
+                position: next_pos,
+                yaw_rad: next_yaw,
+                pitch_rad: next_pitch,
+                fov_y_deg: safe_fov,
+            });
         }
     }
 
@@ -164,6 +321,8 @@ pub struct CameraRig {
     pub active_camera_id: Option<u32>,
     pub script_playing: bool,
     pub auto_make_main: bool,
+    pub attach_count: u32,
+    pub detach_count: u32,
     next_id: u32,
 }
 
@@ -174,6 +333,8 @@ impl Default for CameraRig {
             active_camera_id: None,
             script_playing: false,
             auto_make_main: true,
+            attach_count: 0,
+            detach_count: 0,
             next_id: 1,
         }
     }
@@ -259,18 +420,116 @@ impl CameraRig {
         self.nodes.iter_mut().find(|n| n.id == id)
     }
 
+    pub fn remove_camera(&mut self, id: u32) -> bool {
+        let Some(pos) = self.nodes.iter().position(|n| n.id == id) else {
+            return false;
+        };
+        let mut buf = ScriptCommandBuffer::new();
+        self.nodes[pos].script.on_detach(id, &mut buf);
+        self.nodes.remove(pos);
+        self.apply_command_buffer(&mut buf);
+        if self.active_camera_id == Some(id) {
+            let next = self.nodes.first().map(|n| n.id);
+            self.set_active(next);
+            if next.is_none() {
+                self.script_playing = false;
+            }
+        }
+        true
+    }
+
+    pub fn attach_script(
+        &mut self,
+        id: u32,
+        mut script: CameraScript,
+        ctx: &CameraScriptCtx<'_>,
+    ) -> bool {
+        let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) else {
+            return false;
+        };
+        let mut buf = ScriptCommandBuffer::new();
+        node.script.on_detach(id, &mut buf);
+        script.on_attach(id, node.position, ctx, &mut buf);
+        node.script = script;
+        self.apply_command_buffer(&mut buf);
+        true
+    }
+
+    pub fn detach_script(&mut self, id: u32) -> bool {
+        let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) else {
+            return false;
+        };
+        let mut buf = ScriptCommandBuffer::new();
+        node.script.on_detach(id, &mut buf);
+        node.script = CameraScript::Static;
+        self.apply_command_buffer(&mut buf);
+        if self.active_camera_id == Some(id) {
+            self.script_playing = false;
+        }
+        true
+    }
+
+    /// True when an active script node owns the camera (Fly input must yield).
+    pub fn is_script_controlling(&self) -> bool {
+        self.script_playing && self.active_camera_id.is_some()
+    }
+
+    pub fn apply_command_buffer(&mut self, buf: &mut ScriptCommandBuffer) {
+        for cmd in buf.drain() {
+            match cmd {
+                ScriptCommand::SetCameraTransform {
+                    camera_id,
+                    position,
+                    yaw_rad,
+                    pitch_rad,
+                    fov_y_deg,
+                } => {
+                    if !position.is_finite() || !yaw_rad.is_finite() || !pitch_rad.is_finite() {
+                        continue;
+                    }
+                    if let Some(node) = self.nodes.iter_mut().find(|n| n.id == camera_id) {
+                        node.position = position;
+                        node.yaw_rad = yaw_rad;
+                        node.pitch_rad = pitch_rad;
+                        node.fov_y_deg = if fov_y_deg.is_finite() {
+                            fov_y_deg.clamp(25.0, 110.0)
+                        } else {
+                            60.0
+                        };
+                    }
+                }
+                ScriptCommand::SetActiveCamera(id) => {
+                    self.set_active(id);
+                }
+                ScriptCommand::LogEvent(ev) => {
+                    if ev.starts_with("attach:") {
+                        self.attach_count = self.attach_count.saturating_add(1);
+                    } else if ev.starts_with("detach:") {
+                        self.detach_count = self.detach_count.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn step(
         &mut self,
         ctx: &CameraScriptCtx<'_>,
         dt_sec: f32,
     ) -> Option<(Vec3, f32, f32, f32)> {
-        if !self.script_playing {
+        if !self.is_script_controlling() {
             return None;
         }
         let id = self.active_camera_id?;
-        let node = self.nodes.iter_mut().find(|n| n.id == id)?;
-        node.script
-            .on_update(&mut node.position, &mut node.yaw_rad, &mut node.pitch_rad, ctx, dt_sec);
+        let mut buf = ScriptCommandBuffer::new();
+        {
+            let node = self.nodes.iter_mut().find(|n| n.id == id)?;
+            let (pos, yaw, pitch, fov) = (node.position, node.yaw_rad, node.pitch_rad, node.fov_y_deg);
+            node.script
+                .on_update_queued(id, pos, yaw, pitch, fov, ctx, dt_sec, &mut buf);
+        }
+        self.apply_command_buffer(&mut buf);
+        let node = self.active_node()?;
         if !node.position.is_finite() || !node.yaw_rad.is_finite() || !node.pitch_rad.is_finite() {
             return None;
         }
@@ -396,5 +655,92 @@ mod tests {
         rig.auto_make_main = false;
         let _cam3 = rig.add_camera("Cam 3", Vec3::new(-4.0, 2.0, 4.0), 0.0, 0.0, 50.0, CameraScript::Static);
         assert_eq!(rig.active_camera_id, Some(cam2));
+    }
+
+    #[test]
+    fn orbit_and_waypoints_advance_via_command_buffer_with_lifecycle_hooks() {
+        let mut rig = CameraRig::default();
+        let id = rig.add_camera("ScriptCam", Vec3::new(0.0, 2.0, 6.0), 0.0, 0.0, 180.0, CameraScript::Static);
+        let ctx = CameraScriptCtx { entities: &[] };
+
+        assert!(rig.attach_script(
+            id,
+            CameraScript::Orbit {
+                target: Vec3::ZERO,
+                radius: 6.0,
+                height: 2.0,
+                speed_rad_s: 1.0,
+                angle_rad: 0.0,
+            },
+            &ctx,
+        ));
+        assert_eq!(rig.attach_count, 1);
+        assert_eq!(rig.detach_count, 1);
+
+        rig.script_playing = true;
+        // NaN dt must be ignored safely.
+        assert!(rig.step(&ctx, f32::NAN).is_some());
+        let p0 = rig.active_node().unwrap().position;
+        for _ in 0..20 {
+            let (p, yaw, pitch, fov_rad) = rig.step(&ctx, 1.0 / 60.0).unwrap();
+            assert!(p.is_finite() && yaw.is_finite() && pitch.is_finite());
+            assert!(fov_rad.to_degrees() <= 110.0 && fov_rad.to_degrees() >= 25.0);
+        }
+        assert!((rig.active_node().unwrap().position - p0).length() > 0.2);
+
+        assert!(rig.attach_script(
+            id,
+            CameraScript::Path {
+                points: vec![Vec3::new(0.0, 1.0, 0.0), Vec3::new(8.0, 1.0, 0.0)],
+                speed_m_s: 4.0,
+                loop_mode: false,
+                progress: 0.0,
+            },
+            &ctx,
+        ));
+        assert_eq!(rig.attach_count, 2);
+        assert_eq!(rig.detach_count, 2);
+        for _ in 0..30 {
+            let _ = rig.step(&ctx, 1.0 / 60.0);
+        }
+        assert!(rig.active_node().unwrap().position.x > 1.0);
+
+        assert!(rig.detach_script(id));
+        assert_eq!(rig.detach_count, 3);
+        assert!(!rig.is_script_controlling());
+    }
+
+    #[test]
+    fn fly_mode_handoff_and_remove_camera_preserve_single_authority() {
+        let mut rig = CameraRig::default();
+        let a = rig.add_camera("CamA", Vec3::new(0.0, 2.0, 5.0), 0.1, -0.1, 60.0, CameraScript::Static);
+        let b = rig.add_camera(
+            "CamB",
+            Vec3::new(4.0, 2.0, 5.0),
+            0.0,
+            0.0,
+            60.0,
+            CameraScript::Orbit {
+                target: Vec3::ZERO,
+                radius: 5.0,
+                height: 2.0,
+                speed_rad_s: 0.8,
+                angle_rad: 0.0,
+            },
+        );
+        rig.set_active(Some(b));
+        rig.script_playing = true;
+        assert!(rig.is_script_controlling());
+
+        let before = rig.active_node().unwrap().position;
+        assert!(rig.detach_script(b));
+        // Handoff to Fly preserves pose without snapping or jitter.
+        assert_eq!(rig.active_node().unwrap().position, before);
+        assert!(!rig.is_script_controlling());
+
+        // Removing active camera falls back cleanly to remaining camera.
+        assert!(rig.remove_camera(b));
+        assert_eq!(rig.active_camera_id, Some(a));
+        assert_eq!(rig.nodes.iter().filter(|n| n.active).count(), 1);
     }
 }
