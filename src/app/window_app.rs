@@ -386,13 +386,14 @@ impl VerugengApp {
             if let Some(cloth) = self.scene.cloth_sim.as_ref() {
                 let (sag, mean_z, max_v, nans) = cloth.stats();
                 log::info!(
-                    "cloth_lab telemetry: nodes={}x{} sag={:.3}m wind_z={:.3}m hits={} torn={} max_vel={:.2}m/s nan={}",
+                    "cloth_lab telemetry: nodes={}x{} sag={:.3}m wind_z={:.3}m hits={} torn={} cloth_ms={:.2}ms max_vel={:.2}m/s nan={}",
                     cloth.width,
                     cloth.height,
                     sag,
                     mean_z,
                     cloth.last_obstacle_hits,
                     cloth.torn_count,
+                    cloth.last_step_ms,
                     max_v,
                     nans
                 );

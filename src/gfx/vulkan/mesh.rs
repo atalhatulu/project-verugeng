@@ -12,7 +12,7 @@ use crate::gfx::vulkan::image::GpuImage;
 use crate::gfx::vulkan::pipeline::create_shader_module;
 use crate::gfx::vulkan::sync::{FRAMES_IN_FLIGHT, cmd_image_barrier_range};
 use crate::scene::asset::PrimitiveKind;
-use crate::scene::cloth::{ClothSim, DEFAULT_CLOTH_H, DEFAULT_CLOTH_W};
+use crate::scene::cloth::{ClothSim, MAX_CLOTH_DIM};
 use crate::scene::runtime::RuntimeScene;
 
 const PRIMITIVE_VERT_SPV: &[u8] =
@@ -110,6 +110,7 @@ pub struct PrimitiveMeshSystem {
     cloth_index_count: u32,
     cloth_frame_index_count: [u32; FRAMES_IN_FLIGHT],
     cloth_last_torn: [usize; FRAMES_IN_FLIGHT],
+    cloth_last_dims: [(usize, usize); FRAMES_IN_FLIGHT],
     cloth_max_index_count: u32,
     pool: vk::DescriptorPool,
     set_layout: vk::DescriptorSetLayout,
@@ -336,7 +337,7 @@ impl PrimitiveMeshSystem {
         let shadow_pipeline =
             create_shadow_mesh_pipeline(device, shadow_pipeline_layout, depth_format)?;
 
-        let max_cloth_verts = (2 * DEFAULT_CLOTH_W * DEFAULT_CLOTH_H) as u64;
+        let max_cloth_verts = (2 * MAX_CLOTH_DIM * MAX_CLOTH_DIM) as u64;
         let cloth_vb = [
             GpuBuffer::new_host_visible(
                 device,
@@ -357,7 +358,7 @@ impl PrimitiveMeshSystem {
                 VramCategory::Misc,
             )?,
         ];
-        let cloth_indices = ClothSim::build_double_sided_indices(DEFAULT_CLOTH_W, DEFAULT_CLOTH_H);
+        let cloth_indices = ClothSim::build_double_sided_indices(MAX_CLOTH_DIM, MAX_CLOTH_DIM);
         let mut cloth_ib_0 = GpuBuffer::new_host_visible(
             device,
             allocator,
@@ -389,6 +390,7 @@ impl PrimitiveMeshSystem {
             cloth_index_count: 0,
             cloth_frame_index_count: [cloth_max_index_count; FRAMES_IN_FLIGHT],
             cloth_last_torn: [usize::MAX; FRAMES_IN_FLIGHT],
+            cloth_last_dims: [(0, 0); FRAMES_IN_FLIGHT],
             cloth_max_index_count,
             pool,
             set_layout,
@@ -410,7 +412,7 @@ impl PrimitiveMeshSystem {
             self.cloth_index_count = 0;
             return;
         };
-        if sim.width != DEFAULT_CLOTH_W || sim.height != DEFAULT_CLOTH_H {
+        if sim.width > MAX_CLOTH_DIM || sim.height > MAX_CLOTH_DIM {
             self.cloth_index_count = 0;
             return;
         }
@@ -420,7 +422,9 @@ impl PrimitiveMeshSystem {
             .map(|(pos, normal)| MeshVertex { pos, normal })
             .collect();
         if self.cloth_vb[frame_idx].write_slice(&verts).is_ok() {
-            if self.cloth_last_torn[frame_idx] != sim.torn_count {
+            if self.cloth_last_torn[frame_idx] != sim.torn_count
+                || self.cloth_last_dims[frame_idx] != (sim.width, sim.height)
+            {
                 let active = sim.build_active_double_sided_indices();
                 if active.is_empty() {
                     self.cloth_frame_index_count[frame_idx] = 0;
@@ -428,6 +432,7 @@ impl PrimitiveMeshSystem {
                     self.cloth_frame_index_count[frame_idx] = active.len() as u32;
                 }
                 self.cloth_last_torn[frame_idx] = sim.torn_count;
+                self.cloth_last_dims[frame_idx] = (sim.width, sim.height);
             }
             self.cloth_index_count = self.cloth_frame_index_count[frame_idx]
                 .min(self.cloth_max_index_count);

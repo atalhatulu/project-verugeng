@@ -2,8 +2,9 @@
 
 use glam::Vec3;
 
-pub const DEFAULT_CLOTH_W: usize = 24;
-pub const DEFAULT_CLOTH_H: usize = 24;
+pub const DEFAULT_CLOTH_W: usize = 36;
+pub const DEFAULT_CLOTH_H: usize = 36;
+pub const MAX_CLOTH_DIM: usize = 48;
 pub const DEFAULT_CLOTH_SUBSTEPS: usize = 8;
 
 const MAX_CLOTH_SPEED: f32 = 25.0;
@@ -73,6 +74,7 @@ pub struct ClothSim {
     pub gravity: Vec3,
     pub damping: f32,
     pub last_obstacle_hits: usize,
+    pub last_step_ms: f32,
     pub active_tool: ClothTool,
     pub projectiles: Vec<ClothProjectile>,
     pub grabbed: Option<(usize, f32, Vec3)>,
@@ -122,24 +124,38 @@ impl ClothSim {
             }
         };
 
+        // Scale compliance and node inverse mass with resolution so total cloth mass & stiffness stay constant.
+        let scale = (w.max(h) as f32 / 24.0).max(1.0);
+        let inv_s2 = 1.0 / (scale * scale);
+        let node_inv_mass = scale * scale;
+        for im in &mut inv_masses {
+            if *im > 0.0 {
+                *im = node_inv_mass;
+            }
+        }
+        let c_struct = 1e-5 * inv_s2;
+        let c_shear = 5e-5 * inv_s2;
+        let c_bend = 4e-3 * inv_s2;
+        let max_tears = ((6.0 * scale).round() as usize).clamp(6, 14);
+
         // Structural (stretch), shear (diagonal), and skip-1 bending constraints.
         for y in 0..h {
             for x in 0..w {
                 if x + 1 < w {
-                    add(idx(x, y), idx(x + 1, y), 1e-5, true);
+                    add(idx(x, y), idx(x + 1, y), c_struct, true);
                 }
                 if y + 1 < h {
-                    add(idx(x, y), idx(x, y + 1), 1e-5, true);
+                    add(idx(x, y), idx(x, y + 1), c_struct, true);
                 }
                 if x + 1 < w && y + 1 < h {
-                    add(idx(x, y), idx(x + 1, y + 1), 5e-5, true);
-                    add(idx(x + 1, y), idx(x, y + 1), 5e-5, true);
+                    add(idx(x, y), idx(x + 1, y + 1), c_shear, true);
+                    add(idx(x + 1, y), idx(x, y + 1), c_shear, true);
                 }
                 if x + 2 < w {
-                    add(idx(x, y), idx(x + 2, y), 4e-3, false);
+                    add(idx(x, y), idx(x + 2, y), c_bend, false);
                 }
                 if y + 2 < h {
-                    add(idx(x, y), idx(x, y + 2), 4e-3, false);
+                    add(idx(x, y), idx(x, y + 2), c_bend, false);
                 }
             }
         }
@@ -164,14 +180,26 @@ impl ClothSim {
             wind_gust_amp: 3.5,
             wind_turbulence: 1.0,
             tear_ratio: 1.65,
-            max_tears_per_step: 6,
+            max_tears_per_step: max_tears,
             torn_count: 0,
             gravity: Vec3::new(0.0, -9.81, 0.0),
             damping: 0.02,
             last_obstacle_hits: 0,
+            last_step_ms: 0.0,
             active_tool: ClothTool::GrabPull,
             projectiles: Vec::new(),
             grabbed: None,
+        }
+    }
+
+    pub fn recommended_substeps(&self) -> usize {
+        let m = self.width.max(self.height);
+        if m >= 44 {
+            12
+        } else if m >= 32 {
+            10
+        } else {
+            8
         }
     }
 
@@ -222,7 +250,8 @@ impl ClothSim {
                 self.positions[i] = pos;
                 self.prev_positions[i] = pos;
                 self.velocities[i] = Vec3::ZERO;
-                self.inv_masses[i] = if pinned { 0.0 } else { 1.0 };
+                let scale = (w.max(h) as f32 / 24.0).max(1.0);
+                self.inv_masses[i] = if pinned { 0.0 } else { scale * scale };
             }
         }
         for c in &mut self.constraints {
@@ -430,6 +459,7 @@ impl ClothSim {
     }
 
     pub fn step(&mut self, time_sec: f32, dt_sec: f32, substeps: usize) {
+        let t_start = std::time::Instant::now();
         let dt_clamped = dt_sec.clamp(1e-5, 0.05);
         let steps = substeps.max(1);
         let h = dt_clamped / steps as f32;
@@ -707,6 +737,7 @@ impl ClothSim {
             }
         }
         self.projectiles.retain(|p| p.age < 6.0 && p.pos.is_finite());
+        self.last_step_ms = t_start.elapsed().as_secs_f32() * 1000.0;
     }
 
     pub fn write_double_sided_vertices(&self) -> Vec<([f32; 3], [f32; 3])> {
@@ -1056,5 +1087,20 @@ mod tests {
         assert_eq!(cloth.torn_count, 0, "grab pull should not accidentally tear adjacent constraints");
         assert!(cloth.positions[mid].z >= start_z - 0.5);
         assert_eq!(cloth.stats().3, 0);
+    }
+
+    #[test]
+    fn high_res_36x36_and_48x48_stay_stiff_and_finite() {
+        for res in [36usize, 48usize] {
+            let mut cloth = ClothSim::new(res, res, Vec3::new(0.0, 3.85, 0.0), 4.2, 2.4);
+            let sub = cloth.recommended_substeps();
+            for i in 0..60 {
+                cloth.step(i as f32 / 60.0, 1.0 / 60.0, sub);
+            }
+            let (sag, _, max_v, nans) = cloth.stats();
+            assert_eq!(nans, 0, "NaN detected at {res}x{res}");
+            assert!(sag < 0.8, "excessive sag {sag} at {res}x{res}");
+            assert!(max_v.is_finite() && max_v <= MAX_CLOTH_SPEED + 1e-3);
+        }
     }
 }

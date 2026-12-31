@@ -1229,11 +1229,8 @@ impl SceneState {
             }
         }
         if let Some(cloth) = self.cloth_sim.as_mut() {
-            cloth.step(
-                self.elapsed_sec as f32,
-                dt_f,
-                crate::scene::cloth::DEFAULT_CLOTH_SUBSTEPS,
-            );
+            let substeps = cloth.recommended_substeps();
+            cloth.step(self.elapsed_sec as f32, dt_f, substeps);
             let want = cloth.projectiles.len();
             while self.cloth_projectile_handles.len() > want {
                 if let Some(h) = self.cloth_projectile_handles.pop() {

@@ -317,9 +317,14 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
                 );
                 scene.runtime.set_mesh(h, Some(PrimitiveKind::Cube));
             }
+            let res = match std::env::var("VERUGENG_CLOTH_RES").ok().as_deref() {
+                Some("24") => 24,
+                Some("48") => 48,
+                _ => crate::scene::cloth::DEFAULT_CLOTH_W,
+            };
             let mut cloth = crate::scene::cloth::ClothSim::new(
-                crate::scene::cloth::DEFAULT_CLOTH_W,
-                crate::scene::cloth::DEFAULT_CLOTH_H,
+                res,
+                res,
                 base + glam::Vec3::new(0.0, 3.85, 0.0),
                 4.2,
                 2.4,
@@ -337,12 +342,19 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
                 }
                 Some("tear") => {
                     cloth.tear_ratio = 1.45;
+                    let cut_r = if res >= 44 {
+                        0.15
+                    } else if res >= 32 {
+                        0.18
+                    } else {
+                        0.22
+                    };
                     for s in 0..=8 {
                         let x = -1.2 + (s as f32 / 8.0) * 2.4;
                         let _ = cloth.cut_near_ray(
                             obs_center + glam::Vec3::new(x, 0.55, 3.0),
                             glam::Vec3::NEG_Z,
-                            0.24,
+                            cut_r,
                         );
                     }
                 }
@@ -354,7 +366,7 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
                 base + glam::Vec3::new(3.8, 3.0, 5.6),
                 base + glam::Vec3::new(0.0, 2.4, 0.3),
             );
-            log::info!("cloth_lab (empty studio) initialized with 24x24 XPBD cloth");
+            log::info!("cloth_lab (empty studio) initialized with {res}x{res} XPBD cloth");
         }
         ScenePreset::WaterfallLab => {
             reset_water_basin(scene, basin_center, wl, -10.0, true);
