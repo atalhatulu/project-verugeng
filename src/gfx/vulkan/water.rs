@@ -31,6 +31,8 @@ const FFT_PASS_SPV: &[u8] =
 const WATER_GRID_CELLS: i32 = 256;
 const FFT_SIZE: u32 = 128;
 const FFT_CASCADES: u32 = 3;
+const FFT_LAYER_BYTES: u64 = (FFT_SIZE as u64) * (FFT_SIZE as u64) * 8;
+const FFT_READBACK_BYTES: u64 = FFT_LAYER_BYTES * (FFT_CASCADES as u64);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -38,6 +40,11 @@ struct WaterPush {
     water_origin_xz: [f32; 2],
     cell_size: f32,
     water_level_m: f32,
+    swe_origin_xz: [f32; 2],
+    swe_world_size_m: f32,
+    swe_strength: f32,
+    debug_mode: u32,
+    _pad: [u32; 3],
 }
 
 pub struct WaterSystem {
@@ -49,6 +56,8 @@ pub struct WaterSystem {
     fft_temp: [GpuImage; 4],
     fft_disp: GpuImage,
     fft_grad_foam: GpuImage,
+    fft_readback_bufs: [GpuBuffer; FRAMES_IN_FLIGHT],
+    fft_readback_ready: [Cell<bool>; FRAMES_IN_FLIGHT],
     fft_initialized: Cell<bool>,
     fft_init_layout: vk::DescriptorSetLayout,
     fft_init_pipe_layout: vk::PipelineLayout,
@@ -149,6 +158,26 @@ impl WaterSystem {
         let fft_disp = create_fft_image(device, allocator, budget, "water_fft_disp", true)?;
         let fft_grad_foam =
             create_fft_image(device, allocator, budget, "water_fft_grad_foam", true)?;
+        let fft_readback_bufs = [
+            GpuBuffer::new_host_visible(
+                device,
+                allocator,
+                budget,
+                "water_fft_readback_0",
+                FFT_READBACK_BYTES,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                VramCategory::Misc,
+            )?,
+            GpuBuffer::new_host_visible(
+                device,
+                allocator,
+                budget,
+                "water_fft_readback_1",
+                FFT_READBACK_BYTES,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                VramCategory::Misc,
+            )?,
+        ];
 
         let (verts, indices) = build_water_grid(WATER_GRID_CELLS);
         let mut vertex_buffer = GpuBuffer::new_host_visible(
@@ -214,6 +243,7 @@ impl WaterSystem {
             b_desc(11, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vf),
             b_desc(12, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vf),
             b_desc(13, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, f),
+            b_desc(14, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vf),
         ];
         let set_layout = unsafe {
             device.create_descriptor_set_layout(
@@ -304,7 +334,7 @@ impl WaterSystem {
 
         let layouts = [set_layout];
         let push_ranges = [vk::PushConstantRange {
-            stage_flags: vk::ShaderStageFlags::VERTEX,
+            stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
             offset: 0,
             size: std::mem::size_of::<WaterPush>() as u32,
         }];
@@ -376,6 +406,8 @@ impl WaterSystem {
             fft_temp,
             fft_disp,
             fft_grad_foam,
+            fft_readback_bufs,
+            fft_readback_ready: [Cell::new(false), Cell::new(false)],
             fft_initialized: Cell::new(false),
             fft_init_layout,
             fft_init_pipe_layout,
@@ -581,6 +613,38 @@ impl WaterSystem {
         Ok(())
     }
 
+    pub fn attach_swe_state(
+        &self,
+        device: &ash::Device,
+        swe_view: vk::ImageView,
+        swe_sampler: vk::Sampler,
+    ) {
+        let info = [vk::DescriptorImageInfo::default()
+            .sampler(swe_sampler)
+            .image_view(swe_view)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        unsafe {
+            device.update_descriptor_sets(
+                &[
+                    w_samp(self.sets[0], 14, &info),
+                    w_samp(self.sets[1], 14, &info),
+                ],
+                &[],
+            );
+        }
+    }
+
+    pub fn try_read_cascade_bytes(&self, frame_idx: usize) -> Option<&[u8]> {
+        if !self.fft_readback_ready[frame_idx].get() {
+            return None;
+        }
+        let n = FFT_READBACK_BYTES as usize;
+        self.fft_readback_bufs[frame_idx]
+            .mapped_bytes()
+            .filter(|m| m.len() >= n)
+            .map(|m| &m[..n])
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_water(
         &self,
@@ -591,6 +655,11 @@ impl WaterSystem {
         depth_image: &GpuImage,
         water_level_m: f32,
         wireframe: bool,
+        readback_enabled: bool,
+        swe_origin_xz: [f32; 2],
+        swe_world_size_m: f32,
+        swe_strength: f32,
+        debug_mode: u32,
     ) {
         // 3-cascade 128x128 GPU FFT spectrum init (first frame) + time step + 2D IFFT.
         let first_frame = !self.fft_initialized.get();
@@ -780,6 +849,53 @@ impl WaterSystem {
             vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
             vk::AccessFlags2::SHADER_SAMPLED_READ,
         );
+        // Zero-stall async GPU->CPU copy of cascade 0 (128x128 RGBA16F) into per-frame staging buffer.
+        if readback_enabled {
+            cmd_fft_barrier(
+                device,
+                cmd,
+                self.fft_disp.image,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+            );
+            let region = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: FFT_CASCADES,
+                })
+                .image_extent(vk::Extent3D {
+                    width: FFT_SIZE,
+                    height: FFT_SIZE,
+                    depth: 1,
+                })];
+            unsafe {
+                device.cmd_copy_image_to_buffer(
+                    cmd,
+                    self.fft_disp.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    self.fft_readback_bufs[frame_idx].buffer,
+                    &region,
+                );
+            }
+            cmd_fft_barrier(
+                device,
+                cmd,
+                self.fft_disp.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+                vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            );
+            self.fft_readback_ready[frame_idx].set(true);
+        }
         cmd_fft_barrier(
             device,
             cmd,
@@ -905,6 +1021,11 @@ impl WaterSystem {
             water_origin_xz: [0.0, 0.0],
             cell_size,
             water_level_m,
+            swe_origin_xz,
+            swe_world_size_m,
+            swe_strength,
+            debug_mode,
+            _pad: [0; 3],
         };
 
         unsafe {
@@ -928,7 +1049,7 @@ impl WaterSystem {
             device.cmd_push_constants(
                 cmd,
                 self.pipeline_layout,
-                vk::ShaderStageFlags::VERTEX,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                 0,
                 bytemuck::bytes_of(&push),
             );
@@ -996,6 +1117,9 @@ impl WaterSystem {
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_sampler(self.fft_sampler, None);
             device.destroy_sampler(self.sampler, None);
+        }
+        for rb in &mut self.fft_readback_bufs {
+            rb.destroy(device, allocator, budget);
         }
         self.fft_grad_foam.destroy(device, allocator, budget);
         self.fft_disp.destroy(device, allocator, budget);
@@ -1183,7 +1307,7 @@ fn create_fft_image(
 ) -> Result<GpuImage, EngineError> {
     let mut usage = vk::ImageUsageFlags::STORAGE;
     if sampled {
-        usage |= vk::ImageUsageFlags::SAMPLED;
+        usage |= vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
     }
     GpuImage::new_2d_array(
         device,

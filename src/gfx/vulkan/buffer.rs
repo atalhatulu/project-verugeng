@@ -91,6 +91,10 @@ impl GpuBuffer {
         Ok(())
     }
 
+    pub fn mapped_bytes(&self) -> Option<&[u8]> {
+        self.allocation.as_ref()?.mapped_slice()
+    }
+
     pub fn read_slice_f32(&self, count: usize) -> Result<Vec<f32>, EngineError> {
         let allocation = self
             .allocation

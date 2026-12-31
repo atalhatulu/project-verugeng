@@ -366,6 +366,7 @@ impl VulkanRenderer {
         )?;
 
         let physics = PhysicsSystem::new(&context.device, &mut context.allocator, &mut budget)?;
+        water.attach_swe_state(&context.device, physics.swe_state[0].view, physics.sampler);
 
         let gltf_cfg = parse_gltf_bench_config_from_env();
         let gltf_mesh = GltfMeshSystem::new(
@@ -761,7 +762,7 @@ impl VulkanRenderer {
 
     pub fn render_frame(
         &mut self,
-        scene: &SceneState,
+        scene: &mut SceneState,
         hud_metrics: HudMetrics<'_>,
         egui_data: Option<EguiFrameData>,
         screenshot_target: Option<ScreenshotTarget<'_>>,
@@ -772,6 +773,14 @@ impl VulkanRenderer {
 
         self.sync.wait_for_current_frame(&self.context.device)?;
         let frame_idx = self.sync.current_frame;
+        if scene.water_sim_enabled
+            && let Some(bytes) = self.water.try_read_cascade_bytes(frame_idx)
+        {
+            let precip = scene.rain_intensity.max(scene.snow_intensity).clamp(0.0, 1.0);
+            scene.fft_water_grid.weather_boost =
+                (1.0 + 0.45 * precip) * scene.tuning.water_ripple_scale.clamp(0.2, 2.5);
+            scene.fft_water_grid.update_from_rgba16f_cascades(bytes, 1.0 / 60.0);
+        }
         if !self.pending_egui_free[frame_idx].is_empty()
             && let Some(egui_r) = self.egui_renderer.as_mut()
         {
@@ -922,7 +931,17 @@ impl VulkanRenderer {
         // 1. Sky LUTs + optional Phase 3 GPU physics step.
         write_ts(0);
         self.sky.record_luts(device, cmd, frame_idx);
-        if scene.enable_physics_sim {
+        self.physics.ensure_swe_ready(device, cmd);
+        if scene.water_sim_enabled {
+            self.physics.upload_impulses(
+                scene.swe_origin_xz,
+                128.0,
+                &scene.pending_water_impulses,
+            );
+            let gust_boost = if scene.wind_storm_mode { 2.4 } else { 1.0 };
+            self.physics
+                .record_step(device, cmd, scene.elapsed_sec as f32, dt_sec, gust_boost);
+        } else if scene.enable_physics_sim {
             let gust_boost = if scene.wind_storm_mode { 2.4 } else { 1.0 };
             self.physics
                 .record_step(device, cmd, scene.elapsed_sec as f32, dt_sec, gust_boost);
@@ -1311,6 +1330,11 @@ impl VulkanRenderer {
                     &self.depth,
                     scene.terrain.water_level_m,
                     scene.wireframe_mode,
+                    scene.water_sim_enabled,
+                    scene.swe_origin_xz,
+                    128.0,
+                    if scene.water_sim_enabled { 1.0 } else { 0.0 },
+                    scene.water_debug_mode,
                 );
             }
             write_ts(21);

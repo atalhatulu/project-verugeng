@@ -1127,9 +1127,9 @@ mod tests {
         }
     }
 
-    const DOOR_RON: &str = include_str!("../../assets/scenes/door.scene.ron");
-    const BUTTON_RON: &str = include_str!("../../assets/scenes/button.scene.ron");
-    const ROOM_RON: &str = include_str!("../../assets/scenes/room.scene.ron");
+    const DOOR_RON: &str = include_str!("../../tests/fixtures/door.scene.ron");
+    const BUTTON_RON: &str = include_str!("../../tests/fixtures/button.scene.ron");
+    const ROOM_RON: &str = include_str!("../../tests/fixtures/room.scene.ron");
 
     #[test]
     fn loads_nested_scenes_without_id_collisions_and_keeps_environment_separate() {

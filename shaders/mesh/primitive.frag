@@ -63,6 +63,12 @@ void main() {
     }
     vec3 v = normalize(u_frame.camera_pos_and_near.xyz - v_world_pos);
     vec3 albedo = vec3(0.58, 0.60, 0.63);
+    // Darken and gloss rigid bodies around/below the waterline for clear water-contact readability.
+    float wet_band = 0.0;
+    if (u_frame.resolution_and_time.w < 0.5) {
+        wet_band = 1.0 - smoothstep(194.85, 195.65, v_world_pos.y);
+        albedo *= mix(1.0, 0.42, wet_band);
+    }
 
     vec3 color = vec3(0.0);
     if (use_editor_light) {

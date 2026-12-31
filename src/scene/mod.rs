@@ -2,6 +2,7 @@
 
 pub mod asset;
 pub mod atmosphere;
+pub mod buoyancy;
 pub mod camera;
 pub mod collision;
 pub mod runtime;

@@ -194,12 +194,40 @@ fn draw_empty_scene_canvas(ctx: &egui::Context, scene: &SceneState) {
         });
 }
 
+fn point_to_segment_dist(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq <= 1e-6 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+fn brighten_color(c: egui::Color32, amount: f32) -> egui::Color32 {
+    let t = amount.clamp(0.0, 1.0);
+    let mix = |ch: u8| -> u8 { ((ch as f32) + (255.0 - ch as f32) * t).round().clamp(0.0, 255.0) as u8 };
+    egui::Color32::from_rgba_unmultiplied(mix(c.r()), mix(c.g()), mix(c.b()), c.a())
+}
+
+fn axis_orthonormal_basis(axis: glam::Vec3) -> (glam::Vec3, glam::Vec3) {
+    let ref_vec = if axis.y.abs() < 0.9 {
+        glam::Vec3::Y
+    } else {
+        glam::Vec3::X
+    };
+    let u = axis.cross(ref_vec).normalize_or_zero();
+    let v = axis.cross(u).normalize_or_zero();
+    (u, v)
+}
+
 fn draw_translation_gizmo(
     ctx: &egui::Context,
     runtime: &mut RuntimeOverlayState,
     scene: &mut SceneState,
     selected: Option<crate::scene::runtime::EntityHandle>,
 ) {
+    runtime.gizmo_hovered = false;
     let Some(handle) = selected.filter(|&h| scene.runtime.is_alive(h)) else {
         runtime.gizmo_dragging_axis = None;
         return;
@@ -208,6 +236,8 @@ fn draw_translation_gizmo(
         runtime.gizmo_dragging_axis = None;
         return;
     };
+    let mode = runtime.gizmo_mode;
+    let snap = runtime.gizmo_snap;
     let screen = ctx.content_rect();
     let vp_rect = egui::Rect::from_min_max(
         egui::pos2(screen.left() + 240.0, screen.top() + 36.0),
@@ -216,12 +246,13 @@ fn draw_translation_gizmo(
     if vp_rect.width() < 20.0 || vp_rect.height() < 20.0 {
         return;
     }
-    let center = vp_rect.center();
+    // Vulkan renders the 3D scene to the full window rect; vp_rect is only the clip mask.
+    let center = screen.center();
     let cam_pos = scene.camera.position;
     let fwd = scene.camera.forward();
     let right = scene.camera.right();
     let up = right.cross(fwd).normalize_or_zero();
-    let focal = (vp_rect.height() * 0.5) / (scene.camera.fov_y_rad * 0.5).tan().max(0.01);
+    let focal = (screen.height() * 0.5) / (scene.camera.fov_y_rad * 0.5).tan().max(0.01);
     let Some(p0) = project_world(origin, cam_pos, fwd, right, up, focal, center) else {
         return;
     };
@@ -233,64 +264,315 @@ fn draw_translation_gizmo(
         (2usize, glam::Vec3::Z, AXIS_Z),
     ];
 
-    egui::Area::new(egui::Id::new("viewport_translation_gizmo"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(vp_rect.min)
-        .fade_in(false)
-        .interactable(true)
-        .show(ctx, |ui| {
-            let p = ui.painter().with_clip_rect(vp_rect);
-            let mut active_any = false;
-            for (axis_idx, dir, col) in axes {
-                let tip_world = origin + dir * axis_len;
-                let Some(p1) = project_world(tip_world, cam_pos, fwd, right, up, focal, center)
-                else {
-                    continue;
-                };
-                let is_dragging = runtime.gizmo_dragging_axis == Some(axis_idx);
-                let stroke_col = if is_dragging { ACCENT } else { col };
+    let (pointer_pos, primary_pressed, primary_down, pointer_delta) = ctx.input(|i| {
+        (
+            i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.delta(),
+        )
+    });
+
+    let show_move = matches!(mode, super::GizmoMode::All | super::GizmoMode::Translate);
+    let show_rotate = matches!(mode, super::GizmoMode::All | super::GizmoMode::Rotate);
+    let show_scale = matches!(mode, super::GizmoMode::All | super::GizmoMode::Scale);
+
+    let p1s: [Option<egui::Pos2>; 3] = std::array::from_fn(|i| {
+        project_world(origin + axes[i].1 * axis_len, cam_pos, fwd, right, up, focal, center)
+    });
+    let scale_factor = if matches!(mode, super::GizmoMode::All) {
+        0.56
+    } else {
+        1.0
+    };
+    let p_scales: [Option<egui::Pos2>; 3] = std::array::from_fn(|i| {
+        project_world(
+            origin + axes[i].1 * (axis_len * scale_factor),
+            cam_pos,
+            fwd,
+            right,
+            up,
+            focal,
+            center,
+        )
+    });
+    let ring_radius = if matches!(mode, super::GizmoMode::All) {
+        axis_len * 0.72
+    } else {
+        axis_len * 0.85
+    };
+    const RING_SEGS: usize = 32;
+    let rings: [Vec<Option<egui::Pos2>>; 3] = std::array::from_fn(|i| {
+        if !show_rotate {
+            return Vec::new();
+        }
+        let (u, v) = axis_orthonormal_basis(axes[i].1);
+        (0..=RING_SEGS)
+            .map(|s| {
+                let a = (s as f32 / RING_SEGS as f32) * std::f32::consts::TAU;
+                let world_pt = origin + (u * a.cos() + v * a.sin()) * ring_radius;
+                project_world(world_pt, cam_pos, fwd, right, up, focal, center)
+            })
+            .collect()
+    });
+
+    // Hit-testing across all visible handles
+    let mut hovered: Option<(super::GizmoMode, usize)> = None;
+    if let Some(mp) = pointer_pos
+        && vp_rect.contains(mp)
+        && runtime.gizmo_dragging_axis.is_none()
+    {
+        let mut best_score = f32::MAX;
+        let mut consider = |op: super::GizmoMode, axis_idx: usize, score: f32| {
+            if score < best_score {
+                best_score = score;
+                hovered = Some((op, axis_idx));
+            }
+        };
+
+        for (axis_idx, _dir, _col) in axes {
+            if show_move && let Some(p1) = p1s[axis_idx] {
+                let tip_d = mp.distance(p1);
+                if tip_d <= 16.0 {
+                    consider(super::GizmoMode::Translate, axis_idx, tip_d * 0.7);
+                } else if mp.distance(p0) > 10.0 {
+                    let shaft_d = point_to_segment_dist(mp, p0, p1);
+                    if shaft_d <= 9.0 {
+                        consider(super::GizmoMode::Translate, axis_idx, shaft_d);
+                    }
+                }
+            }
+            if show_scale && let Some(ps) = p_scales[axis_idx] {
+                let cube_d = mp.distance(ps);
+                if cube_d <= 12.0 {
+                    consider(super::GizmoMode::Scale, axis_idx, cube_d * 0.75);
+                } else if !show_move && mp.distance(p0) > 10.0 {
+                    let shaft_d = point_to_segment_dist(mp, p0, ps);
+                    if shaft_d <= 9.0 {
+                        consider(super::GizmoMode::Scale, axis_idx, shaft_d);
+                    }
+                }
+            }
+            if show_rotate {
+                let ring = &rings[axis_idx];
+                let mut min_ring_d = f32::MAX;
+                for seg in ring.windows(2) {
+                    if let (Some(a), Some(b)) = (seg[0], seg[1]) {
+                        min_ring_d = min_ring_d.min(point_to_segment_dist(mp, a, b));
+                    }
+                }
+                if min_ring_d <= 9.0 {
+                    consider(super::GizmoMode::Rotate, axis_idx, min_ring_d);
+                }
+            }
+        }
+    }
+
+    // Drag state machine
+    if let Some(drag_axis) = runtime.gizmo_dragging_axis {
+        if !primary_down {
+            runtime.gizmo_dragging_axis = None;
+            runtime.gizmo_drag_start = None;
+            runtime.gizmo_drag_world_origin = None;
+        } else {
+            runtime.gizmo_hovered = true;
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            let dir = axes[drag_axis].1;
+            let op = runtime.gizmo_active_op;
+            if let Some(p1) = p1s[drag_axis]
+                && let Some(mut start) = runtime.gizmo_drag_start
+            {
                 let screen_vec = p1 - p0;
                 let screen_len = screen_vec.length().max(1.0);
                 let sdir = screen_vec / screen_len;
                 let perp = egui::vec2(-sdir.y, sdir.x);
-                let head_base = p1 - sdir * 10.0;
-                p.line_segment([p0, p1], egui::Stroke::new(2.8, stroke_col));
-                p.add(egui::Shape::convex_polygon(
-                    vec![
-                        p1 + sdir * 3.0,
-                        head_base + perp * 5.0,
-                        head_base - perp * 5.0,
-                    ],
-                    stroke_col,
-                    egui::Stroke::NONE,
-                ));
+                match op {
+                    super::GizmoMode::All | super::GizmoMode::Translate => {
+                        let drag_px = pointer_delta.dot(sdir);
+                        runtime.gizmo_drag_accum += drag_px;
+                        let world_dist = runtime.gizmo_drag_accum * (axis_len / screen_len);
+                        let start_origin = runtime.gizmo_drag_world_origin.unwrap_or(origin);
+                        let cur = scene.runtime.world_position(handle).unwrap_or(origin);
+                        let mut target = start_origin + dir * world_dist;
+                        if snap {
+                            let along = target.dot(dir);
+                            let snapped = (along / 0.5).round() * 0.5;
+                            target += dir * (snapped - along);
+                        }
+                        scene.runtime.translate_world_delta(handle, target - cur);
+                        scene.sync_floating_body_from_runtime(handle);
+                    }
+                    super::GizmoMode::Scale => {
+                        let drag_px = pointer_delta.dot(sdir);
+                        runtime.gizmo_drag_accum += drag_px;
+                        let factor = (1.0 + runtime.gizmo_drag_accum * 0.01).max(0.05);
+                        let mut value = (start.scale[drag_axis] * factor).max(0.05);
+                        if snap {
+                            value = ((value / 0.1).round() * 0.1).max(0.1);
+                        }
+                        start.scale[drag_axis] = value;
+                        scene.runtime.set_local_transform(handle, start);
+                        scene.sync_floating_body_from_runtime(handle);
+                    }
+                    super::GizmoMode::Rotate => {
+                        let tangent = if let Some(mp) = pointer_pos {
+                            let r = mp - p0;
+                            if r.length() > 4.0 {
+                                let t = egui::vec2(-r.y, r.x).normalized();
+                                if dir.dot(fwd) > 0.0 { -t } else { t }
+                            } else {
+                                perp
+                            }
+                        } else {
+                            perp
+                        };
+                        runtime.gizmo_drag_accum += pointer_delta.dot(tangent);
+                        let mut angle = start.rotation_deg[drag_axis] + runtime.gizmo_drag_accum * 0.5;
+                        if snap {
+                            angle = (angle / 15.0).round() * 15.0;
+                        }
+                        start.rotation_deg[drag_axis] = angle;
+                        scene.runtime.set_local_transform(handle, start);
+                        scene.sync_floating_body_from_runtime(handle);
+                    }
+                }
+            }
+        }
+    } else if let Some((hit_op, hit_axis)) = hovered {
+        runtime.gizmo_hovered = true;
+        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+        if primary_pressed {
+            runtime.gizmo_dragging_axis = Some(hit_axis);
+            runtime.gizmo_active_op = hit_op;
+            runtime.gizmo_drag_start = scene.runtime.local_transform(handle);
+            runtime.gizmo_drag_world_origin = scene.runtime.world_position(handle);
+            runtime.gizmo_drag_accum = 0.0;
+        }
+    }
 
-                let handle_rect = egui::Rect::from_center_size(p1, egui::vec2(22.0, 22.0));
-                let resp = ui.interact(
-                    handle_rect,
-                    egui::Id::new(("gizmo_axis_handle", axis_idx)),
-                    egui::Sense::drag(),
+    // Only capture pointer events while actually hovering or dragging a gizmo handle.
+    if (runtime.gizmo_hovered || runtime.gizmo_dragging_axis.is_some())
+        && let Some(mp) = pointer_pos
+    {
+        egui::Area::new(egui::Id::new("viewport_gizmo_capture"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(mp - egui::vec2(28.0, 28.0))
+            .interactable(true)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                let _ = ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::click_and_drag());
+            });
+    }
+
+    // Render all visible gizmo handles with subtle hover enlargement
+    let p = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("viewport_translation_gizmo_paint"),
+        ))
+        .with_clip_rect(vp_rect);
+
+    if show_rotate {
+        for (axis_idx, _dir, col) in axes {
+            let is_active = runtime.gizmo_dragging_axis == Some(axis_idx)
+                && runtime.gizmo_active_op == super::GizmoMode::Rotate;
+            let is_hot = is_active || hovered == Some((super::GizmoMode::Rotate, axis_idx));
+            let base_alpha = if matches!(mode, super::GizmoMode::All) { 190 } else { 235 };
+            let ring_col = if is_active {
+                ACCENT
+            } else if is_hot {
+                brighten_color(
+                    egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 255),
+                    0.35,
+                )
+            } else {
+                egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), base_alpha)
+            };
+            let stroke_w = if is_hot { 3.2 } else { 1.8 };
+            let ring = &rings[axis_idx];
+            let mut closest_pt: Option<(f32, egui::Pos2)> = None;
+            for seg in ring.windows(2) {
+                if let (Some(a), Some(b)) = (seg[0], seg[1]) {
+                    p.line_segment([a, b], egui::Stroke::new(stroke_w, ring_col));
+                    if is_hot && let Some(mp) = pointer_pos {
+                        let d = mp.distance(a);
+                        if closest_pt.is_none_or(|(best, _)| d < best) {
+                            closest_pt = Some((d, a));
+                        }
+                    }
+                }
+            }
+            if is_hot && let Some((_, pt)) = closest_pt {
+                p.circle_filled(pt, 4.5, ring_col);
+            }
+        }
+    }
+
+    for (axis_idx, _dir, col) in axes {
+        if show_move && let Some(p1) = p1s[axis_idx] {
+            let is_active = runtime.gizmo_dragging_axis == Some(axis_idx)
+                && matches!(
+                    runtime.gizmo_active_op,
+                    super::GizmoMode::All | super::GizmoMode::Translate
                 );
-                if resp.drag_started() {
-                    runtime.gizmo_dragging_axis = Some(axis_idx);
-                }
-                if resp.dragged() && runtime.gizmo_dragging_axis == Some(axis_idx) {
-                    active_any = true;
-                    let drag_px = resp.drag_delta().dot(sdir);
-                    let world_dist = drag_px * (axis_len / screen_len);
-                    scene
-                        .runtime
-                        .translate_world_delta(handle, dir * world_dist);
-                }
-                if resp.drag_stopped() && runtime.gizmo_dragging_axis == Some(axis_idx) {
-                    runtime.gizmo_dragging_axis = None;
-                }
+            let is_hot = is_active || hovered == Some((super::GizmoMode::Translate, axis_idx));
+            let stroke_col = if is_active {
+                ACCENT
+            } else if is_hot {
+                brighten_color(col, 0.35)
+            } else {
+                col
+            };
+            let screen_vec = p1 - p0;
+            let screen_len = screen_vec.length().max(1.0);
+            let sdir = screen_vec / screen_len;
+            let perp = egui::vec2(-sdir.y, sdir.x);
+            let shaft_w = if is_hot { 3.6 } else { 2.6 };
+            let head_len = if is_hot { 14.0 } else { 10.0 };
+            let tip_ext = if is_hot { 5.5 } else { 3.0 };
+            let half_w = if is_hot { 7.2 } else { 5.0 };
+            p.line_segment([p0, p1], egui::Stroke::new(shaft_w, stroke_col));
+            let head_base = p1 - sdir * head_len;
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    p1 + sdir * tip_ext,
+                    head_base + perp * half_w,
+                    head_base - perp * half_w,
+                ],
+                stroke_col,
+                egui::Stroke::NONE,
+            ));
+        }
+
+        if show_scale && let Some(ps) = p_scales[axis_idx] {
+            let is_active = runtime.gizmo_dragging_axis == Some(axis_idx)
+                && runtime.gizmo_active_op == super::GizmoMode::Scale;
+            let is_hot = is_active || hovered == Some((super::GizmoMode::Scale, axis_idx));
+            let stroke_col = if is_active {
+                ACCENT
+            } else if is_hot {
+                brighten_color(col, 0.35)
+            } else {
+                col
+            };
+            if !show_move {
+                let shaft_w = if is_hot { 3.6 } else { 2.6 };
+                p.line_segment([p0, ps], egui::Stroke::new(shaft_w, stroke_col));
             }
-            if !active_any && !ctx.input(|i| i.pointer.primary_down()) {
-                runtime.gizmo_dragging_axis = None;
-            }
-            p.circle_filled(p0, 3.5, TEXT_PRIMARY);
-        });
+            let size = if is_hot { 11.0 } else { 7.5 };
+            let border = if is_hot { 2.2 } else { 1.4 };
+            let rect = egui::Rect::from_center_size(ps, egui::vec2(size, size));
+            p.rect_filled(rect, egui::CornerRadius::same(1), stroke_col);
+            p.rect_stroke(
+                rect,
+                egui::CornerRadius::same(1),
+                egui::Stroke::new(border, brighten_color(stroke_col, 0.2)),
+                egui::StrokeKind::Middle,
+            );
+        }
+    }
+
+    p.circle_filled(p0, 3.5, TEXT_PRIMARY);
 }
 
 pub fn draw_runtime_viewport_overlay(
@@ -305,6 +587,67 @@ pub fn draw_runtime_viewport_overlay(
     let left_offset = 240.0 + SPACE_SM;
     let right_offset = 290.0 + SPACE_SM;
     let top_offset = 36.0 + SPACE_SM;
+
+    // 0. Subtle translucent top-center Live / Frozen toggle pill for the 3D viewport
+    let screen_w = ctx.content_rect().width();
+    let vp_center_x = left_offset + (screen_w - left_offset - right_offset).max(160.0) * 0.5;
+    let pill_w = 88.0;
+    egui::Area::new(egui::Id::new("viewport_live_sim_pill"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(vp_center_x - pill_w * 0.5, top_offset))
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(pill_w, HEIGHT_BAR_BTN), egui::Sense::click());
+            let active = runtime.live_sim || runtime.play_state == super::PlayState::Playing;
+            let bg = if active {
+                egui::Color32::from_rgba_unmultiplied(36, 46, 40, 175)
+            } else if resp.hovered() {
+                egui::Color32::from_rgba_unmultiplied(34, 36, 42, 185)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(18, 20, 24, 145)
+            };
+            let stroke = if active {
+                egui::Stroke::new(1.0, ACCENT)
+            } else {
+                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 34))
+            };
+            ui.painter()
+                .rect(rect, egui::CornerRadius::same(12), bg, stroke, egui::StrokeKind::Inside);
+            let icon_c = egui::pos2(rect.left() + 18.0, rect.center().y);
+            let icon_col = if active { ACCENT } else { TEXT_PRIMARY };
+            if active {
+                ui.painter().line_segment(
+                    [egui::pos2(icon_c.x - 3.0, icon_c.y - 4.5), egui::pos2(icon_c.x - 3.0, icon_c.y + 4.5)],
+                    egui::Stroke::new(2.0, icon_col),
+                );
+                ui.painter().line_segment(
+                    [egui::pos2(icon_c.x + 3.0, icon_c.y - 4.5), egui::pos2(icon_c.x + 3.0, icon_c.y + 4.5)],
+                    egui::Stroke::new(2.0, icon_col),
+                );
+            } else {
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(icon_c.x - 3.5, icon_c.y - 5.0),
+                        egui::pos2(icon_c.x - 3.5, icon_c.y + 5.0),
+                        egui::pos2(icon_c.x + 5.0, icon_c.y),
+                    ],
+                    icon_col,
+                    egui::Stroke::NONE,
+                ));
+            }
+            let label = if active { "Live" } else { "Frozen" };
+            ui.painter().text(
+                egui::pos2(rect.left() + 31.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(11.5),
+                if active { ACCENT } else { TEXT_PRIMARY },
+            );
+            if resp.clicked() {
+                runtime.live_sim = !runtime.live_sim;
+            }
+        });
 
     // 1. Godot-style clean standalone `Perspective` pill (top-left inside viewport)
     egui::Area::new(egui::Id::new("viewport_toolbar_strip"))
@@ -406,6 +749,64 @@ pub fn draw_runtime_viewport_overlay(
             }
         });
 
+    // 1b. Transform tool selector (Move / Rotate / Scale + Snap) next to the Perspective pill.
+    egui::Area::new(egui::Id::new("viewport_gizmo_tools"))
+        .fixed_pos(egui::pos2(left_offset + 104.0, top_offset))
+        .fade_in(false)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(bg_overlay())
+                .corner_radius(egui::CornerRadius::same(RADIUS_CONTROL))
+                .inner_margin(egui::Margin::symmetric(4, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for mode in [
+                            super::GizmoMode::All,
+                            super::GizmoMode::Translate,
+                            super::GizmoMode::Rotate,
+                            super::GizmoMode::Scale,
+                        ] {
+                            let selected = runtime.gizmo_mode == mode;
+                            let fg = if selected {
+                                ACCENT
+                            } else {
+                                TEXT_SECONDARY
+                            };
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    egui::RichText::new(mode.label()).size(11.0).color(fg),
+                                )
+                                .on_hover_text(match mode {
+                                    super::GizmoMode::Translate => "Move tool (1)",
+                                    super::GizmoMode::Rotate => "Rotate tool (2)",
+                                    super::GizmoMode::All => "All tools (0)",
+                                    super::GizmoMode::Scale => "Scale tool (3)",
+                                })
+                                .clicked()
+                            {
+                                runtime.gizmo_mode = mode;
+                            }
+                        }
+                        ui.separator();
+                        let snap_lbl = if runtime.gizmo_snap { "Snap ON" } else { "Snap OFF" };
+                        if ui
+                            .selectable_label(
+                                runtime.gizmo_snap,
+                                egui::RichText::new(snap_lbl).size(11.0).color(
+                                    if runtime.gizmo_snap { ACCENT } else { TEXT_MUTED },
+                                ),
+                            )
+                            .on_hover_text("Snap: 0.5 m move, 15 deg rotate, 0.1 scale")
+                            .clicked()
+                        {
+                            runtime.gizmo_snap = !runtime.gizmo_snap;
+                        }
+                    });
+                });
+        });
+
     // 2. Live Interactive Godot-style 3D X/Y/Z Axis Gizmo (top-right inside viewport)
     egui::Area::new(egui::Id::new("viewport_top_right_gizmo"))
         .anchor(egui::Align2::RIGHT_TOP, [-right_offset, top_offset])
@@ -455,14 +856,32 @@ pub fn draw_runtime_viewport_overlay(
             } else {
                 None
             };
+            let hover_pos = resp.hover_pos();
+            let hovered_lbl: Option<&str> = hover_pos.and_then(|hp| {
+                axes.iter()
+                    .filter_map(|(dir, _, lbl, _, _, _)| {
+                        let tip = center + egui::vec2(dir.dot(right) * radius, -dir.dot(up) * radius);
+                        let d = hp.distance(tip);
+                        (d <= 11.0).then_some((d, *lbl))
+                    })
+                    .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(_, lbl)| lbl)
+            });
+            if hovered_lbl.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
 
             for (dir, col, lbl, positive, snap_yaw, snap_pitch) in axes {
                 let sx = dir.dot(right) * radius;
                 let sy = -dir.dot(up) * radius;
                 let tip = center + egui::vec2(sx, sy);
+                let is_hot = hovered_lbl == Some(lbl);
                 if positive {
-                    p.line_segment([center, tip], egui::Stroke::new(2.2, col));
-                    p.circle_filled(tip, 8.5, col);
+                    let draw_col = if is_hot { brighten_color(col, 0.35) } else { col };
+                    let line_w = if is_hot { 3.2 } else { 2.2 };
+                    let dot_r = if is_hot { 10.5 } else { 8.5 };
+                    p.line_segment([center, tip], egui::Stroke::new(line_w, draw_col));
+                    p.circle_filled(tip, dot_r, draw_col);
                     p.text(
                         tip,
                         egui::Align2::CENTER_CENTER,
@@ -471,9 +890,16 @@ pub fn draw_runtime_viewport_overlay(
                         BG_CANVAS,
                     );
                 } else {
-                    let dim = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 150);
-                    p.circle_filled(tip, 5.5, dim);
-                    p.circle_stroke(tip, 5.5, egui::Stroke::new(1.0, col));
+                    let dot_r = if is_hot { 7.2 } else { 5.5 };
+                    let stroke_col = if is_hot { brighten_color(col, 0.35) } else { col };
+                    let dim = egui::Color32::from_rgba_unmultiplied(
+                        stroke_col.r(),
+                        stroke_col.g(),
+                        stroke_col.b(),
+                        if is_hot { 210 } else { 150 },
+                    );
+                    p.circle_filled(tip, dot_r, dim);
+                    p.circle_stroke(tip, dot_r, egui::Stroke::new(if is_hot { 1.6 } else { 1.0 }, stroke_col));
                 }
 
                 if let Some(cp) = click_pos

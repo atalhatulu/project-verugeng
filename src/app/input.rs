@@ -22,6 +22,7 @@ pub enum KeyAction {
     ToggleHud,
     ToggleMenu,
     ToggleTuningMenu,
+    TogglePause,
     ReloadShaders,
     ScreenshotClipboard,
 }
@@ -45,16 +46,30 @@ impl InputState {
         key: PhysicalKey,
         state: ElementState,
         scene: &mut SceneState,
+        runtime_hotkeys: bool,
+        track_movement_keys: bool,
     ) -> KeyAction {
         let PhysicalKey::Code(code) = key else {
             return KeyAction::None;
         };
         match state {
             ElementState::Pressed => {
-                let is_fresh = self.keys.insert(code);
                 if code == KeyCode::Escape {
                     return KeyAction::UnlockOrExit;
                 }
+                if !runtime_hotkeys {
+                    if track_movement_keys {
+                        self.keys.insert(code);
+                    }
+                    if code == KeyCode::F5 {
+                        return KeyAction::ReloadShaders;
+                    }
+                    if matches!(code, KeyCode::PrintScreen | KeyCode::F12) {
+                        return KeyAction::ScreenshotClipboard;
+                    }
+                    return KeyAction::None;
+                }
+                let is_fresh = self.keys.insert(code);
                 if is_fresh {
                     match code {
                         KeyCode::Tab => {
@@ -78,6 +93,9 @@ impl InputState {
                         }
                         KeyCode::KeyM => {
                             return KeyAction::ToggleMenu;
+                        }
+                        KeyCode::KeyP => {
+                            return KeyAction::TogglePause;
                         }
                         KeyCode::F7 => {
                             return KeyAction::ToggleTuningMenu;
@@ -167,6 +185,7 @@ impl InputState {
         scene: &mut SceneState,
         dt_sec: f32,
         enable_mesh_collision: bool,
+        allow_interaction: bool,
     ) {
         let (dx, dy) = self.mouse_delta;
         self.mouse_delta = (0.0, 0.0);
@@ -310,6 +329,9 @@ impl InputState {
             scene.sun.adjust(d_az, d_el);
         }
 
-        scene.update_interaction(self.right_mouse_down && !scene.show_menu, dt_sec);
+        scene.update_interaction(
+            allow_interaction && self.right_mouse_down && !scene.show_menu,
+            dt_sec,
+        );
     }
 }

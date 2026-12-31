@@ -2,6 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::scene::world::{CloudCoverPreset, Season, WeatherPreset};
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum EmptyBackground {
     #[default]
@@ -43,6 +49,24 @@ pub struct EnvironmentSection {
     pub exposure_ev: f32,
     pub fog_density: f32,
     pub wind_speed: f32,
+    #[serde(default)]
+    pub cloud_coverage_offset: f32,
+    #[serde(default)]
+    pub fog_height_bias: f32,
+    #[serde(default)]
+    pub cloud_preset: CloudCoverPreset,
+    #[serde(default)]
+    pub season: Season,
+    #[serde(default)]
+    pub weather: WeatherPreset,
+    #[serde(default)]
+    pub dof_enabled: bool,
+    #[serde(default = "default_true")]
+    pub show_terrain: bool,
+    #[serde(default = "default_true")]
+    pub show_foliage: bool,
+    #[serde(default = "default_true")]
+    pub point_lights_enabled: bool,
 }
 
 /// Procedural terrain configuration and world seed stored in `*.scene.ron`.
@@ -275,6 +299,15 @@ mod tests {
                 exposure_ev: 0.0,
                 fog_density: 0.0,
                 wind_speed: 0.0,
+                cloud_coverage_offset: 0.0,
+                fog_height_bias: 0.0,
+                cloud_preset: Default::default(),
+                season: Default::default(),
+                weather: Default::default(),
+                dof_enabled: false,
+                show_terrain: true,
+                show_foliage: true,
+                point_lights_enabled: true,
             }),
             terrain: None,
             camera: Some(TransformData {

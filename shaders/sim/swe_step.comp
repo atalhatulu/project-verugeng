@@ -5,6 +5,10 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(rgba16f, set = 0, binding = 0) readonly uniform image2D u_prev_swe;
 layout(rgba16f, set = 0, binding = 1) writeonly uniform image2D o_next_swe;
 layout(set = 0, binding = 2) uniform sampler2D u_wind_field;
+layout(std140, set = 0, binding = 3) uniform SweImpulseBuf {
+    vec4 origin_size_count; // xy: world origin xz, z: patch size m, w: count
+    vec4 impulses[16];      // xy: world xz, z: radius m, w: delta_h
+} u_impulses;
 
 layout(push_constant) uniform SimPush {
     float time_sec;
@@ -36,19 +40,38 @@ void main() {
     vec2 uv = (vec2(coord) + 0.5) / vec2(size);
     vec4 wind = texture(u_wind_field, uv);
 
-    // Damped shallow-water wave height & velocity exchange (CFL-clamped).
+    // 2D wave equation (continuity + momentum, CFL-safe for 0.5m cells and dt<=0.016s).
+    float c_wave = 3.2;
+    float vx = (c.y - (r.x - l.x) * (c_wave * c_wave) * dt) * 0.972;
+    float vz = (c.z - (u.x - d.x) * (c_wave * c_wave) * dt) * 0.972;
+    float div_v = 0.5 * ((r.y - l.y) + (u.z - d.z));
     float avg_h = 0.25 * (l.x + r.x + d.x + u.x);
-    float wind_force = sin(dot(uv * 24.0, normalize(wind.xy + vec2(1e-4))) - pc.time_sec * 3.2)
-        * wind.w * 0.015;
+    float h_next = (mix(c.x, avg_h, 0.04) - div_v * dt) * 0.980;
 
-    float h_next = mix(c.x, avg_h, clamp(dt * 8.0, 0.0, 0.35)) + wind_force;
-    float vx = (c.y - (r.x - l.x) * 4.0 * dt) * 0.985;
-    float vz = (c.z - (u.x - d.x) * 4.0 * dt) * 0.985;
+    // Rigid-body water entry / splash impulses (applied on first half-step only).
+    int count = (pc._pad > 0.5) ? clamp(int(u_impulses.origin_size_count.w + 0.5), 0, 16) : 0;
+    if (count > 0) {
+        float patch_m = max(u_impulses.origin_size_count.z, 1.0);
+        vec2 world_xz = u_impulses.origin_size_count.xy + (uv - 0.5) * patch_m;
+        for (int i = 0; i < count; i++) {
+            vec4 imp = u_impulses.impulses[i];
+            float rad = clamp(imp.z, 0.5, 3.0);
+            vec2 delta = world_xz - imp.xy;
+            float dist2 = dot(delta, delta);
+            if (dist2 < rad * rad * 4.0) {
+                float dh = clamp(imp.w, -0.18, 0.18);
+                h_next += dh * exp(-dist2 / max(rad * rad * 0.5, 0.1));
+            }
+        }
+    }
 
-    h_next = clamp(h_next * 0.996, -1.2, 1.2);
-    vx = clamp(vx, -6.0, 6.0);
-    vz = clamp(vz, -6.0, 6.0);
-    float foam = clamp(c.w * 0.96 + abs(h_next) * 0.04 * wind.w, 0.0, 1.0);
+    // Absorbing sponge boundary (outer 8%) prevents artificial box reflections.
+    float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    float sponge = smoothstep(0.0, 0.08, edge);
+    h_next = clamp(h_next, -0.35, 0.35) * sponge;
+    vx = clamp(vx * sponge, -6.0, 6.0);
+    vz = clamp(vz * sponge, -6.0, 6.0);
+    float foam = clamp(c.w * 0.92 + abs(h_next) * 0.04 * wind.w, 0.0, 1.0);
 
     imageStore(o_next_swe, coord, vec4(h_next, vx, vz, foam));
 }

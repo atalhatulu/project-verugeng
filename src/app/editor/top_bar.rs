@@ -141,6 +141,34 @@ pub fn draw_top_bar(
                     scene_menu_rect = Some(scene_resp.response.rect);
 
                     ui.menu_button(egui::RichText::new("Editor").size(12.0), |ui| {
+                        if ui.button("Save Scene (Ctrl+S)").clicked() {
+                            editor.chrome.save_active_scene(scene, None);
+                            ui.close();
+                        }
+                        if ui.button("Save Scene As... (Ctrl+Shift+S)").clicked() {
+                            let name = editor
+                                .chrome
+                                .active_tab()
+                                .map(|t| t.name.clone())
+                                .unwrap_or_else(|| "untitled".to_string());
+                            editor.chrome.save_as_path =
+                                Some(format!("assets/scenes/{name}_copy.scene.ron"));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Undo (Ctrl+Z)").clicked() {
+                            if editor.chrome.undo(scene) {
+                                editor.push_log("Undo");
+                            }
+                            ui.close();
+                        }
+                        if ui.button("Redo (Ctrl+Shift+Z)").clicked() {
+                            if editor.chrome.redo(scene) {
+                                editor.push_log("Redo");
+                            }
+                            ui.close();
+                        }
+                        ui.separator();
                         if ui.button("Toggle Drawer").clicked() {
                             editor.chrome.drawer_open = !editor.chrome.drawer_open;
                             ui.close();
@@ -159,7 +187,10 @@ pub fn draw_top_bar(
                             editor.chrome.drawer_open = true;
                             editor.chrome.drawer_tab = DrawerTab::Output;
                             editor.push_log(
-                                "Controls: WASD move, RMB/Click look, ESC unlock cursor, F12 shot",
+                                "Play: WASD move, RMB look, P pause, ESC unlock, F12 shot",
+                            );
+                            editor.push_log(
+                                "Editor: RMB orbit, Ctrl+S save, Ctrl+Z undo, Ctrl+D duplicate, Del delete, F focus, F5 reload shaders",
                             );
                             ui.close();
                         }
@@ -194,10 +225,15 @@ pub fn draw_top_bar(
                 let can_close = editor.chrome.tabs.len() > 1;
                 for (i, tab) in editor.chrome.tabs.iter().enumerate() {
                     let active = i == active_idx;
-                    let text = if can_close {
-                        format!("{}  x", tab.name)
+                    let base = if tab.dirty {
+                        format!("{} *", tab.name)
                     } else {
                         tab.name.clone()
+                    };
+                    let text = if can_close {
+                        format!("{base}  x")
+                    } else {
+                        base
                     };
                     let galley = ui.painter().layout_no_wrap(
                         text.clone(),
@@ -243,7 +279,7 @@ pub fn draw_top_bar(
                     }
                 }
                 if let Some(i) = close_idx {
-                    editor.chrome.close_tab(i, scene);
+                    editor.chrome.request_close_tab(i, scene);
                 } else if let Some(i) = switch_to {
                     editor.chrome.switch_tab(i, scene);
                 }
@@ -283,13 +319,9 @@ pub fn draw_top_bar(
                                 actions.enter_play = true;
                             }
                             TransportIcon::Pause => {
-                                if active_pause {
-                                    editor.runtime.play_state = PlayState::Editing;
-                                    editor.push_log("Simulation resumed.");
-                                } else {
-                                    editor.runtime.play_state = PlayState::Paused;
-                                    editor.push_log("Simulation paused.");
-                                }
+                                editor.push_log(
+                                    "Pause is available while in Play mode (press Play first).",
+                                );
                             }
                             TransportIcon::Stop => {
                                 editor.runtime.play_state = PlayState::Editing;
@@ -348,25 +380,34 @@ fn draw_scene_menu_items(
         ui.close();
     }
     if ui.button("Open").clicked() {
-        editor
+        let selected_path = editor
             .chrome
-            .load_scene_from_path(DEFAULT_TERRAIN_SCENE_PATH, scene);
+            .selected_fs_path
+            .strip_prefix("res://")
+            .unwrap_or("")
+            .to_string();
+        let target = if selected_path.ends_with(".scene.ron")
+            && std::path::Path::new(&selected_path).exists()
+        {
+            selected_path
+        } else {
+            DEFAULT_TERRAIN_SCENE_PATH.to_string()
+        };
+        editor.chrome.load_scene_from_path(&target, scene);
         ui.close();
     }
     if ui.button("Save").clicked() {
         editor.chrome.save_active_scene(scene, None);
         ui.close();
     }
-    if ui.button("Save As").clicked() {
+    if ui.button("Save As...").clicked() {
         let name = editor
             .chrome
             .tabs
             .get(editor.chrome.active_tab)
             .map(|t| t.name.clone())
             .unwrap_or_else(|| "untitled".to_string());
-        editor
-            .chrome
-            .save_active_scene(scene, Some(format!("assets/scenes/{name}_copy.scene.ron")));
+        editor.chrome.save_as_path = Some(format!("assets/scenes/{name}_copy.scene.ron"));
         ui.close();
     }
     ui.separator();

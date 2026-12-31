@@ -22,6 +22,14 @@ const FRACTURE_SPV: &[u8] = include_bytes!(concat!(
 const WIND_RES: u32 = 128;
 const SWE_RES: u32 = 256;
 pub const FRACTURE_SLOTS: usize = 4096;
+pub const MAX_SWE_IMPULSES: usize = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SweImpulseUbo {
+    origin_size_count: [f32; 4],
+    impulses: [[f32; 4]; MAX_SWE_IMPULSES],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -36,6 +44,7 @@ pub struct PhysicsSystem {
     pub wind_field: GpuImage,
     pub swe_state: [GpuImage; 2],
     pub fracture_buf: GpuBuffer,
+    swe_impulse_buf: GpuBuffer,
     pub sampler: vk::Sampler,
 
     pool: vk::DescriptorPool,
@@ -64,7 +73,9 @@ impl PhysicsSystem {
         allocator: &mut Allocator,
         budget: &mut VramBudgetTracker,
     ) -> Result<Self, EngineError> {
-        let img_usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
+        let img_usage = vk::ImageUsageFlags::STORAGE
+            | vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_DST;
         let wind_field = GpuImage::new(
             device,
             allocator,
@@ -133,6 +144,21 @@ impl PhysicsSystem {
         }
         .map_err(|e| EngineError::Vulkan(format!("create sim sampler failed: {e}")))?;
 
+        let mut swe_impulse_buf = GpuBuffer::new_host_visible(
+            device,
+            allocator,
+            budget,
+            "sim_swe_impulses",
+            std::mem::size_of::<SweImpulseUbo>() as u64,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            VramCategory::Misc,
+        )?;
+        let zero_imp = SweImpulseUbo {
+            origin_size_count: [0.0, 0.0, 128.0, 0.0],
+            impulses: [[0.0; 4]; MAX_SWE_IMPULSES],
+        };
+        swe_impulse_buf.write_slice(&[zero_imp])?;
+
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
@@ -144,6 +170,10 @@ impl PhysicsSystem {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 4,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
                 descriptor_count: 4,
             },
         ];
@@ -167,7 +197,7 @@ impl PhysicsSystem {
         let wind_pipe_layout = create_pipe_layout(device, wind_layout, &push_ranges)?;
         let wind_pipe = create_compute_pipeline(device, wind_pipe_layout, WIND_SPV)?;
 
-        let swe_layout = create_layout(device, &[b_store(0), b_store(1), b_samp(2)])?;
+        let swe_layout = create_layout(device, &[b_store(0), b_store(1), b_samp(2), b_ubo(3)])?;
         let swe_pipe_layout = create_pipe_layout(device, swe_layout, &push_ranges)?;
         let swe_pipe = create_compute_pipeline(device, swe_pipe_layout, SWE_SPV)?;
 
@@ -188,6 +218,10 @@ impl PhysicsSystem {
         let swe1_store = [img_store(swe_state[1].view)];
         let frac_info = [vk::DescriptorBufferInfo::default()
             .buffer(fracture_buf.buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let imp_info = [vk::DescriptorBufferInfo::default()
+            .buffer(swe_impulse_buf.buffer)
             .offset(0)
             .range(vk::WHOLE_SIZE)];
 
@@ -215,6 +249,11 @@ impl PhysicsSystem {
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .image_info(&wind_samp),
                     vk::WriteDescriptorSet::default()
+                        .dst_set(swe_sets[0])
+                        .dst_binding(3)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(&imp_info),
+                    vk::WriteDescriptorSet::default()
                         .dst_set(swe_sets[1])
                         .dst_binding(0)
                         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
@@ -229,6 +268,11 @@ impl PhysicsSystem {
                         .dst_binding(2)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .image_info(&wind_samp),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(swe_sets[1])
+                        .dst_binding(3)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(&imp_info),
                     vk::WriteDescriptorSet::default()
                         .dst_set(frac_set)
                         .dst_binding(0)
@@ -248,6 +292,7 @@ impl PhysicsSystem {
             wind_field,
             swe_state,
             fracture_buf,
+            swe_impulse_buf,
             sampler,
             pool,
             wind_layout,
@@ -265,6 +310,74 @@ impl PhysicsSystem {
             swe_write_idx: 1,
             initialized: false,
         })
+    }
+
+    pub fn ensure_swe_ready(&mut self, device: &ash::Device, cmd: vk::CommandBuffer) {
+        if self.initialized {
+            return;
+        }
+        let clear_val = vk::ClearColorValue {
+            float32: [0.0, 0.0, 0.0, 0.0],
+        };
+        let range = [vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        }];
+        for img in &self.swe_state {
+            cmd_image_barrier(
+                device,
+                cmd,
+                img.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            );
+            unsafe {
+                device.cmd_clear_color_image(
+                    cmd,
+                    img.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &clear_val,
+                    &range,
+                );
+            }
+            cmd_image_barrier(
+                device,
+                cmd,
+                img.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER
+                    | vk::PipelineStageFlags2::VERTEX_SHADER
+                    | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ
+                    | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                    | vk::AccessFlags2::SHADER_SAMPLED_READ,
+            );
+        }
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.wind_field.image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags2::TOP_OF_PIPE,
+            vk::AccessFlags2::NONE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+        );
+        self.initialized = true;
     }
 
     pub fn record_step(
@@ -331,38 +444,20 @@ impl PhysicsSystem {
             vk::AccessFlags2::SHADER_SAMPLED_READ,
         );
 
-        let write_idx = self.swe_write_idx;
-        let read_idx = 1 - write_idx;
-        if !self.initialized {
-            cmd_image_barrier(
-                device,
-                cmd,
-                self.swe_state[read_idx].image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::GENERAL,
-                vk::PipelineStageFlags2::TOP_OF_PIPE,
-                vk::AccessFlags2::NONE,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_STORAGE_READ,
-            );
-        }
-        cmd_image_barrier(
-            device,
-            cmd,
-            self.swe_state[write_idx].image,
-            vk::ImageAspectFlags::COLOR,
-            if self.initialized {
-                vk::ImageLayout::GENERAL
-            } else {
-                vk::ImageLayout::UNDEFINED
-            },
-            vk::ImageLayout::GENERAL,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_READ,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_WRITE,
-        );
+        // Two half-steps so swe_state[0] always holds the latest ripple map after this call.
+        let half_dt = dt_sec.clamp(0.001, 0.033) * 0.5;
+        let push_half0 = SimPush {
+            time_sec,
+            dt_sec: half_dt,
+            gust_boost,
+            _pad: 1.0, // apply impulses on first half-step only
+        };
+        let push_half1 = SimPush {
+            time_sec: time_sec + half_dt,
+            dt_sec: half_dt,
+            gust_boost,
+            _pad: 0.0,
+        };
         unsafe {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.swe_pipe);
             device.cmd_bind_descriptor_sets(
@@ -370,7 +465,7 @@ impl PhysicsSystem {
                 vk::PipelineBindPoint::COMPUTE,
                 self.swe_pipe_layout,
                 0,
-                &[self.swe_sets[read_idx]],
+                &[self.swe_sets[0]],
                 &[],
             );
             device.cmd_push_constants(
@@ -378,10 +473,55 @@ impl PhysicsSystem {
                 self.swe_pipe_layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
-                bytemuck::bytes_of(&push),
+                bytemuck::bytes_of(&push_half0),
             );
             device.cmd_dispatch(cmd, SWE_RES.div_ceil(8), SWE_RES.div_ceil(8), 1);
-
+        }
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.swe_state[1].image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::GENERAL,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_READ,
+        );
+        unsafe {
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.swe_pipe_layout,
+                0,
+                &[self.swe_sets[1]],
+                &[],
+            );
+            device.cmd_push_constants(
+                cmd,
+                self.swe_pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&push_half1),
+            );
+            device.cmd_dispatch(cmd, SWE_RES.div_ceil(8), SWE_RES.div_ceil(8), 1);
+        }
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.swe_state[0].image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::GENERAL,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER
+                | vk::PipelineStageFlags2::VERTEX_SHADER
+                | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_SAMPLED_READ,
+        );
+        unsafe {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.frac_pipe);
             device.cmd_bind_descriptor_sets(
                 cmd,
@@ -416,7 +556,7 @@ impl PhysicsSystem {
             );
         }
 
-        self.swe_write_idx = read_idx;
+        self.swe_write_idx = 1;
         self.initialized = true;
     }
 
@@ -442,12 +582,49 @@ impl PhysicsSystem {
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_sampler(self.sampler, None);
         }
+        self.swe_impulse_buf.destroy(device, allocator, budget);
         self.fracture_buf.destroy(device, allocator, budget);
         for img in &mut self.swe_state {
             img.destroy(device, allocator, budget);
         }
         self.wind_field.destroy(device, allocator, budget);
     }
+
+    pub fn upload_impulses(
+        &mut self,
+        origin_xz: [f32; 2],
+        world_size_m: f32,
+        impulses: &[crate::scene::buoyancy::WaterImpulse],
+    ) {
+        let mut buf = [[0.0_f32; 4]; MAX_SWE_IMPULSES];
+        let count = impulses.len().min(MAX_SWE_IMPULSES);
+        for (i, imp) in impulses.iter().take(count).enumerate() {
+            buf[i] = [
+                imp.world_xz[0],
+                imp.world_xz[1],
+                imp.radius_m.clamp(0.5, 3.0),
+                imp.delta_h.clamp(-0.35, 0.35),
+            ];
+        }
+        let ubo = SweImpulseUbo {
+            origin_size_count: [origin_xz[0], origin_xz[1], world_size_m.max(1.0), count as f32],
+            impulses: buf,
+        };
+        let _ = self.swe_impulse_buf.write_slice(&[ubo]);
+    }
+
+    pub fn current_swe_view(&self) -> vk::ImageView {
+        let read_idx = 1 - self.swe_write_idx;
+        self.swe_state[read_idx].view
+    }
+}
+
+fn b_ubo(idx: u32) -> vk::DescriptorSetLayoutBinding<'static> {
+    vk::DescriptorSetLayoutBinding::default()
+        .binding(idx)
+        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
 }
 
 fn b_store(idx: u32) -> vk::DescriptorSetLayoutBinding<'static> {

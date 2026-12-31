@@ -1,5 +1,7 @@
 //! Aggregated GPU-independent scene state.
 
+use serde::{Deserialize, Serialize};
+
 use crate::scene::atmosphere::{AtmosphereParams, GAME_DAY_SECONDS, SunState, TIME_SPEED_PRESETS};
 use crate::scene::camera::FreeCamera;
 use crate::scene::terrain::{TerrainConfig, TerrainHeightField};
@@ -55,7 +57,7 @@ impl DebugViewMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Season {
     Spring,
     #[default]
@@ -93,7 +95,7 @@ impl Season {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum WeatherPreset {
     #[default]
     Clear,
@@ -147,7 +149,7 @@ impl WeatherPreset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CloudCoverPreset {
     Clear,
     Partly,
@@ -445,6 +447,25 @@ impl LabInspectorState {
 }
 
 #[derive(Debug, Clone)]
+pub struct WaterWorkbenchState {
+    pub seed_locked: bool,
+    pub swe_impulse_gain: f32,
+    pub sleep_linear_thresh: f32,
+    pub sleep_angular_thresh: f32,
+}
+
+impl Default for WaterWorkbenchState {
+    fn default() -> Self {
+        Self {
+            seed_locked: false,
+            swe_impulse_gain: 1.0,
+            sleep_linear_thresh: 0.03,
+            sleep_angular_thresh: 0.03,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct SceneState {
     pub camera: FreeCamera,
     pub sun: SunState,
@@ -454,6 +475,21 @@ pub struct SceneState {
     pub show_reference_ground: bool,
     pub show_terrain: bool,
     pub show_foliage: bool,
+    pub water_lab_mode: bool,
+    pub water_sim_enabled: bool,
+    pub water_debug_mode: u32,
+    pub water_lab_spawned: bool,
+    pub swe_origin_xz: [f32; 2],
+    pub total_water_impulses: usize,
+    pub pending_water_impulses: Vec<crate::scene::buoyancy::WaterImpulse>,
+    pub splash_pool: crate::scene::buoyancy::SplashPool,
+    pub workbench: WaterWorkbenchState,
+    pub floating_bodies: Vec<(
+        crate::scene::runtime::EntityHandle,
+        String,
+        crate::scene::buoyancy::FloatingBody,
+    )>,
+    pub fft_water_grid: crate::scene::buoyancy::FftDisplacementGrid,
     pub tree_lab_mode: bool,
     pub lab: LabInspectorState,
     pub dof_enabled: bool,
@@ -504,6 +540,19 @@ impl SceneState {
             show_reference_ground: false,
             show_terrain: true,
             show_foliage: true,
+            water_lab_mode: false,
+            water_sim_enabled: false,
+            water_debug_mode: 0,
+            water_lab_spawned: false,
+            swe_origin_xz: [0.0, 295.0],
+            total_water_impulses: 0,
+            pending_water_impulses: Vec::new(),
+            splash_pool: crate::scene::buoyancy::SplashPool::new(),
+            workbench: WaterWorkbenchState::default(),
+            floating_bodies: Vec::new(),
+            fft_water_grid: crate::scene::buoyancy::FftDisplacementGrid::new_flat(
+                128, 240.0, 195.0, 1.0,
+            ),
             tree_lab_mode: false,
             lab: LabInspectorState::default(),
             dof_enabled: false,
@@ -684,6 +733,203 @@ impl SceneState {
         self.dof_enabled
     }
 
+    pub fn attach_floating_bodies_from_runtime(&mut self, swe_origin: [f32; 2]) {
+        self.clear_water_lab();
+        self.water_lab_mode = true;
+        self.water_lab_spawned = true;
+        self.water_sim_enabled = true;
+        self.swe_origin_xz = swe_origin;
+        self.fft_water_grid.water_level_m = self.terrain.water_level_m;
+        let defs = [
+            ("wood_log", 600.0_f32, 0.85_f32, 0.25_f32, 0.22_f32),
+            ("hollow_crate", 320.0_f32, 1.05_f32, 0.15_f32, 0.20_f32),
+            ("granite_rock", 2400.0_f32, 0.80_f32, 0.05_f32, 0.45_f32),
+        ];
+        for (id_str, density, cd, cl, ang_damp) in defs {
+            let pid = crate::scene::runtime::PersistentId::new(Vec::new(), id_str);
+            if let Some(h) = self.runtime.handle_by_id(&pid)
+                && let Some(t) = self.runtime.local_transform(h)
+            {
+                let pos = glam::Vec3::from_array(t.position);
+                let he = glam::Vec3::from_array(t.scale) * 0.5;
+                let body = crate::scene::buoyancy::FloatingBody::from_box_preset(
+                    pos, he, density, cd, cl, ang_damp,
+                );
+                self.floating_bodies.push((h, id_str.to_string(), body));
+            }
+        }
+    }
+
+    pub fn sync_floating_body_from_runtime(&mut self, handle: crate::scene::runtime::EntityHandle) {
+        let Some(t) = self.runtime.local_transform(handle) else {
+            return;
+        };
+        if let Some((_h, _name, body)) = self
+            .floating_bodies
+            .iter_mut()
+            .find(|(h, _, _)| *h == handle)
+        {
+            let pos = glam::Vec3::from_array(t.position);
+            let he = glam::Vec3::from_array(t.scale).max(glam::Vec3::splat(0.1)) * 0.5;
+            let mut next = crate::scene::buoyancy::FloatingBody::from_box_preset(
+                pos,
+                he,
+                body.density_kg_m3,
+                body.drag_coeff,
+                body.lift_coeff,
+                body.angular_damping,
+            );
+            next.orientation = glam::Quat::from_euler(
+                glam::EulerRot::YXZ,
+                t.rotation_deg[1].to_radians(),
+                t.rotation_deg[0].to_radians(),
+                t.rotation_deg[2].to_radians(),
+            );
+            *body = next;
+        }
+    }
+
+    pub fn spawn_brush_at(
+        &mut self,
+        kind: crate::scene::buoyancy::SpawnBrushKind,
+        world_pos: glam::Vec3,
+    ) -> Option<crate::scene::runtime::EntityHandle> {
+        use crate::scene::buoyancy::{FloatingBody, SpawnBrushKind, WaterImpulse};
+        if kind == SpawnBrushKind::WaterSplash {
+            let imp = WaterImpulse {
+                world_xz: [world_pos.x, world_pos.z],
+                radius_m: 1.6,
+                delta_h: (-0.28 * self.workbench.swe_impulse_gain).clamp(-0.35, 0.35),
+            };
+            self.pending_water_impulses.push(imp);
+            self.splash_pool.spawn_burst(
+                glam::Vec3::new(world_pos.x, self.terrain.water_level_m, world_pos.z),
+                3.2,
+                12,
+                self.total_water_impulses as u32,
+            );
+            self.total_water_impulses += 1;
+            return None;
+        }
+        let spawn_pos = glam::Vec3::new(world_pos.x, self.terrain.water_level_m + 1.6, world_pos.z);
+        let (name, body) = match kind {
+            SpawnBrushKind::WoodLog => ("spawned_log", FloatingBody::wood_log(spawn_pos, 4.0, 0.35)),
+            SpawnBrushKind::HollowCrate => (
+                "spawned_crate",
+                FloatingBody::hollow_crate(spawn_pos, glam::Vec3::splat(0.6)),
+            ),
+            SpawnBrushKind::GraniteRock => (
+                "spawned_rock",
+                FloatingBody::granite_rock(spawn_pos, glam::Vec3::splat(0.45)),
+            ),
+            SpawnBrushKind::WaterSplash => unreachable!(),
+        };
+        let t = crate::scene::asset::TransformData {
+            position: body.position.to_array(),
+            rotation_deg: [0.0; 3],
+            scale: (body.half_extents * 2.0).to_array(),
+        };
+        let h = self.runtime.create_entity(name, None, t);
+        self.runtime
+            .set_mesh(h, Some(crate::scene::asset::PrimitiveKind::Cube));
+        self.floating_bodies.push((h, name.to_string(), body));
+        Some(h)
+    }
+
+    pub fn reset_water_lab_bodies(&mut self) {
+        for (h, _, _) in self.floating_bodies.drain(..) {
+            self.runtime.delete_entity(h);
+        }
+        self.pending_water_impulses.clear();
+        self.splash_pool = crate::scene::buoyancy::SplashPool::new();
+        self.water_lab_spawned = false;
+        self.setup_water_lab();
+    }
+
+    pub fn clear_water_lab(&mut self) {
+        self.water_lab_mode = false;
+        self.water_lab_spawned = false;
+        self.water_sim_enabled = false;
+        self.floating_bodies.clear();
+        self.pending_water_impulses.clear();
+        self.splash_pool = crate::scene::buoyancy::SplashPool::new();
+    }
+
+    pub fn setup_water_lab(&mut self) {
+        self.water_lab_spawned = true;
+        let wl = self.terrain.water_level_m;
+        self.fft_water_grid.water_level_m = wl;
+        let mut center = [0.0_f32, 310.0_f32];
+        let mut found = false;
+        'search: for z in (240..=360).step_by(6) {
+            for x in (-40..=40).step_by(6) {
+                let d = wl - self.terrain_heights.sample_height_m(x as f32, z as f32);
+                if (4.0..=18.0).contains(&d) {
+                    center = [x as f32, z as f32];
+                    found = true;
+                    break 'search;
+                }
+            }
+        }
+        if !found {
+            center = [0.0, 295.0];
+        }
+        self.swe_origin_xz = center;
+
+        let specs = [
+            (
+                "wood_log",
+                crate::scene::buoyancy::FloatingBody::wood_log(
+                    glam::Vec3::new(center[0] - 4.0, wl + 2.4, center[1]),
+                    4.0,
+                    0.35,
+                ),
+            ),
+            (
+                "hollow_crate",
+                crate::scene::buoyancy::FloatingBody::hollow_crate(
+                    glam::Vec3::new(center[0], wl + 1.8, center[1] - 1.5),
+                    glam::Vec3::splat(0.6),
+                ),
+            ),
+            (
+                "granite_rock",
+                crate::scene::buoyancy::FloatingBody::granite_rock(
+                    glam::Vec3::new(center[0] + 4.0, wl + 2.0, center[1]),
+                    glam::Vec3::splat(0.45),
+                ),
+            ),
+        ];
+
+        self.floating_bodies.clear();
+        for (name, body) in specs {
+            let t = crate::scene::asset::TransformData {
+                position: body.position.to_array(),
+                rotation_deg: [0.0; 3],
+                scale: (body.half_extents * 2.0).to_array(),
+            };
+            let h = self.runtime.create_entity(name, None, t);
+            self.runtime
+                .set_mesh(h, Some(crate::scene::asset::PrimitiveKind::Cube));
+            self.floating_bodies.push((h, name.to_string(), body));
+        }
+
+        let target = glam::Vec3::new(center[0], wl + 0.5, center[1]);
+        let cam_pos = glam::Vec3::new(center[0], wl + 5.5, center[1] + 16.0);
+        let dir = (target - cam_pos).normalize();
+        self.camera.position = cam_pos;
+        self.camera.yaw_rad = dir.x.atan2(-dir.z);
+        self.camera.pitch_rad = dir.y.clamp(-1.0, 1.0).asin();
+        self.camera.mode = crate::scene::camera::MovementMode::Flying;
+        log::info!(
+            "water_lab initialized at cove center ({:.1}, {:.1}), water_level={:.1}m, depth={:.1}m",
+            center[0],
+            center[1],
+            wl,
+            wl - self.terrain_heights.sample_height_m(center[0], center[1])
+        );
+    }
+
     pub fn set_tree_lab_mode(&mut self, enabled: bool) {
         self.tree_lab_mode = enabled;
         self.show_reference_ground = enabled;
@@ -808,8 +1054,72 @@ impl SceneState {
             self.ground_wetness = (self.ground_wetness - wet_rate).max(target_wet);
         }
 
+        if self.water_lab_mode && !self.water_lab_spawned {
+            self.setup_water_lab();
+        }
         if self.tree_lab_mode && self.lab.auto_spin {
             self.lab.yaw_rad += 0.45 * dt_f;
+        }
+        if self.water_sim_enabled && !self.floating_bodies.is_empty() {
+            self.fft_water_grid.water_level_m = self.terrain.water_level_m;
+            self.pending_water_impulses.clear();
+            let hf = &self.terrain_heights;
+            let t = self.elapsed_sec as f32;
+            let wl = self.terrain.water_level_m;
+            for (_handle, _label, body) in &mut self.floating_bodies {
+                body.sleep_linear_thresh = self.workbench.sleep_linear_thresh;
+                body.sleep_angular_thresh = self.workbench.sleep_angular_thresh;
+                let mut imps = crate::scene::buoyancy::step_body(
+                    body,
+                    &self.fft_water_grid,
+                    |x, z| hf.sample_height_m(x, z),
+                    t,
+                    dt_f,
+                    crate::scene::buoyancy::DEFAULT_SUBSTEPS,
+                );
+                for imp in &mut imps {
+                    imp.delta_h = (imp.delta_h * self.workbench.swe_impulse_gain).clamp(-0.18, 0.18);
+                    if imp.delta_h.abs() >= 0.045 {
+                        self.splash_pool.spawn_burst(
+                            glam::Vec3::new(imp.world_xz[0], wl, imp.world_xz[1]),
+                            (imp.delta_h.abs() * 25.0).clamp(1.2, 5.5),
+                            4,
+                            self.total_water_impulses as u32,
+                        );
+                    }
+                }
+                self.total_water_impulses += imps.len();
+                self.pending_water_impulses.extend(imps);
+            }
+            if self.floating_bodies.len() >= 2 {
+                let mut bodies: Vec<crate::scene::buoyancy::FloatingBody> =
+                    self.floating_bodies.iter().map(|(_, _, b)| b.clone()).collect();
+                crate::scene::buoyancy::resolve_body_collisions(&mut bodies);
+                for ((_, _, dst), src) in self.floating_bodies.iter_mut().zip(bodies) {
+                    *dst = src;
+                }
+            }
+            if self.pending_water_impulses.len() > 16 {
+                self.pending_water_impulses.sort_by(|a, b| {
+                    b.delta_h
+                        .abs()
+                        .partial_cmp(&a.delta_h.abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                self.pending_water_impulses.truncate(16);
+            }
+            self.splash_pool.step(dt_f, wl);
+            for (handle, _label, body) in &self.floating_bodies {
+                let (yaw, pitch, roll) = body.orientation.to_euler(glam::EulerRot::YXZ);
+                self.runtime.set_local_transform(
+                    *handle,
+                    crate::scene::asset::TransformData {
+                        position: body.position.to_array(),
+                        rotation_deg: [pitch.to_degrees(), yaw.to_degrees(), roll.to_degrees()],
+                        scale: (body.half_extents * 2.0).to_array(),
+                    },
+                );
+            }
         }
         if self.orbit_auto_enabled {
             let hours_delta = dt * self.time_speed_multiplier() * (24.0 / GAME_DAY_SECONDS);

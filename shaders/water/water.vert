@@ -12,11 +12,17 @@ layout(location = 2) out float v_wave_crest;
 
 layout(set = 0, binding = 11) uniform sampler2D u_heightmap;
 layout(set = 0, binding = 12) uniform sampler2DArray u_fft_disp;
+layout(set = 0, binding = 14) uniform sampler2D u_swe_state;
 
 layout(push_constant) uniform WaterPush {
     vec2 water_origin_xz;
     float cell_size;
     float water_level_m;
+    vec2 swe_origin_xz;
+    float swe_world_size_m;
+    float swe_strength;
+    uint debug_mode;
+    uvec3 _pad;
 } pc;
 
 const float L_CASCADE[3] = float[3](240.0, 64.0, 12.0);
@@ -51,6 +57,16 @@ void main() {
 
     vec3 disp = (d0.xyz * 1.0 * c0_fade + d1.xyz * 0.85 * c1_fade + d2.xyz * 0.55 * c2_fade) * shore_damp * weather_boost;
     disp = clamp(disp, vec3(-2.5, -2.5, -2.5), vec3(2.5, 2.5, 2.5));
+
+    if (pc.swe_strength > 0.001) {
+        vec2 swe_uv = (world_xz - pc.swe_origin_xz) / max(pc.swe_world_size_m, 1.0) + 0.5;
+        if (swe_uv.x > 0.0 && swe_uv.x < 1.0 && swe_uv.y > 0.0 && swe_uv.y < 1.0) {
+            float edge = min(min(swe_uv.x, 1.0 - swe_uv.x), min(swe_uv.y, 1.0 - swe_uv.y));
+            float sponge = smoothstep(0.0, 0.08, edge);
+            float swe_h = clamp(texture(u_swe_state, swe_uv).r, -0.6, 0.6);
+            disp.y += swe_h * sponge * pc.swe_strength;
+        }
+    }
 
     vec3 world_pos = vec3(world_xz.x, pc.water_level_m, world_xz.y) + disp;
     v_world_pos = world_pos;

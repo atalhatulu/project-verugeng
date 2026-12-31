@@ -21,6 +21,18 @@ layout(set = 0, binding = 10) uniform sampler2D u_cloud_weather;
 layout(set = 0, binding = 11) uniform sampler2D u_heightmap;
 layout(set = 0, binding = 12) uniform sampler2DArray u_fft_disp;
 layout(set = 0, binding = 13) uniform sampler2DArray u_fft_grad_foam;
+layout(set = 0, binding = 14) uniform sampler2D u_swe_state;
+
+layout(push_constant) uniform WaterPush {
+    vec2 water_origin_xz;
+    float cell_size;
+    float water_level_m;
+    vec2 swe_origin_xz;
+    float swe_world_size_m;
+    float swe_strength;
+    uint debug_mode;
+    uvec3 _pad;
+} pc;
 
 const float L_CASCADE[3] = float[3](240.0, 64.0, 12.0);
 
@@ -280,6 +292,22 @@ void main() {
 
     float cap_fade = (1.0 - smoothstep(10.0, 35.0, dist)) * 0.45;
     vec3 n = normalize(vec3(-fft_slope.x, 1.0, -fft_slope.y) + vec3(rx, 0.0, rz) * ripple_fade * (0.25 + cap_fade));
+    float swe_foam_grad = 0.0;
+    if (pc.swe_strength > 0.001) {
+        vec2 swe_uv = (v_world_pos.xz - pc.swe_origin_xz) / max(pc.swe_world_size_m, 1.0) + 0.5;
+        if (swe_uv.x > 0.01 && swe_uv.x < 0.99 && swe_uv.y > 0.01 && swe_uv.y < 0.99) {
+            float e = 1.0 / 256.0;
+            float hl = texture(u_swe_state, swe_uv - vec2(e, 0.0)).r;
+            float hr = texture(u_swe_state, swe_uv + vec2(e, 0.0)).r;
+            float hd = texture(u_swe_state, swe_uv - vec2(0.0, e)).r;
+            float hu = texture(u_swe_state, swe_uv + vec2(0.0, e)).r;
+            float edge = min(min(swe_uv.x, 1.0 - swe_uv.x), min(swe_uv.y, 1.0 - swe_uv.y));
+            float sponge = smoothstep(0.0, 0.08, edge);
+            vec2 swe_grad = vec2(hr - hl, hu - hd) * (1.8 * sponge * pc.swe_strength);
+            n = normalize(n - vec3(swe_grad.x, 0.0, swe_grad.y));
+            swe_foam_grad = smoothstep(0.14, 0.55, length(swe_grad)) * sponge * pc.swe_strength;
+        }
+    }
 
     // 3-layer staggered concentric circular raindrop impact ripples + brief splash crown glint.
     float rain_f = u_atmo.weather_and_season.y;
@@ -532,6 +560,7 @@ void main() {
         float foam_band = exp(-water_depth * 2.8) * foam_inner;
         float foam_dist_fade = mix(0.10, 0.04, smoothstep(80.0, 480.0, dist));
         float shore_foam = foam_band * smoothstep(0.38, 0.80, foam_pat) * foam_dist_fade;
+        float contact_foam = exp(-water_depth * 6.5) * smoothstep(0.0, 0.06, water_depth) * smoothstep(0.35, 0.78, foam_pat) * 0.36;
         float crest_foam = max(
             smoothstep(0.75, 0.98, v_wave_crest) * smoothstep(0.50, 0.85, foam_noise) * 0.08,
             fft_foam * smoothstep(0.32, 0.80, foam_pat) * mix(0.10, 0.28, precip_w_top)
@@ -539,7 +568,48 @@ void main() {
         vec3 foam_day = mix(vec3(0.45, 0.52, 0.58), vec3(0.90, 0.94, 0.97), max(l.y, 0.2) * shadow);
         vec3 foam_night = vec3(0.06, 0.09, 0.15) * max(moon_weight, 0.25);
         vec3 foam_col = mix(foam_night, foam_day, sun_above);
-        color = mix(color, foam_col, clamp(shore_foam + crest_foam, 0.0, 0.42));
+        float swe_foam = swe_foam_grad * smoothstep(0.40, 0.82, foam_pat) * 0.42;
+        if (pc.debug_mode > 0u) {
+            vec2 dbg_uv = (v_world_pos.xz - pc.swe_origin_xz) / max(pc.swe_world_size_m, 1.0) + 0.5;
+            bool in_swe = dbg_uv.x > 0.005 && dbg_uv.x < 0.995 && dbg_uv.y > 0.005 && dbg_uv.y < 0.995;
+            vec2 suv = clamp(dbg_uv, vec2(0.004), vec2(0.996));
+            float dbg_edge = min(min(dbg_uv.x, 1.0 - dbg_uv.x), min(dbg_uv.y, 1.0 - dbg_uv.y));
+            float dbg_sponge = smoothstep(0.0, 0.08, dbg_edge);
+            vec3 dbg_col = color * (pc.debug_mode == 3u ? 0.45 : 0.55);
+            if (in_swe && (pc.debug_mode == 1u || pc.debug_mode == 4u)) {
+                float e = 1.0 / 256.0;
+                float dbg_h = texture(u_swe_state, suv).r;
+                float hl = texture(u_swe_state, clamp(suv - vec2(e, 0.0), vec2(0.004), vec2(0.996))).r;
+                float hr = texture(u_swe_state, clamp(suv + vec2(e, 0.0), vec2(0.004), vec2(0.996))).r;
+                float hd = texture(u_swe_state, clamp(suv - vec2(0.0, e), vec2(0.004), vec2(0.996))).r;
+                float hu = texture(u_swe_state, clamp(suv + vec2(0.0, e), vec2(0.004), vec2(0.996))).r;
+                float dbg_lap = dbg_h - 0.25 * (hl + hr + hd + hu);
+                float dbg_grad = length(vec2(hr - hl, hu - hd));
+                float ring_mag = clamp((dbg_grad * 14.0 + abs(dbg_lap) * 28.0) * dbg_sponge, 0.0, 1.0);
+                vec3 neg_c = vec3(0.08, 0.62, 1.0);
+                vec3 pos_c = vec3(1.0, 0.84, 0.14);
+                vec3 wave_c = (dbg_lap >= 0.0) ? pos_c : neg_c;
+                dbg_col = mix(dbg_col, wave_c, ring_mag * 0.85);
+                float contour = smoothstep(0.84, 0.96, abs(fract(dbg_h * 40.0) - 0.5) * 2.0) * smoothstep(0.08, 0.25, ring_mag);
+                dbg_col = mix(dbg_col, vec3(1.0), contour * 0.75);
+            }
+            if (pc.debug_mode == 2u) {
+                float d_norm = clamp(water_depth / 20.0, 0.0, 1.0);
+                vec3 depth_col = mix(vec3(0.15, 0.92, 0.74), vec3(0.04, 0.14, 0.36), d_norm);
+                dbg_col = mix(dbg_col, depth_col, 0.50);
+                float d_line = smoothstep(0.92, 0.99, abs(fract(water_depth) - 0.5) * 2.0);
+                dbg_col = mix(dbg_col, vec3(1.0), d_line * 0.45);
+            } else if (pc.debug_mode == 3u) {
+                vec3 foam_vis = vec3(shore_foam * 4.0, contact_foam * 3.0, (swe_foam + crest_foam) * 3.5);
+                dbg_col = mix(dbg_col, clamp(foam_vis, 0.0, 1.0), clamp(length(foam_vis), 0.0, 0.9));
+            } else if (pc.debug_mode == 4u) {
+                float d_line = smoothstep(0.94, 0.99, abs(fract(water_depth * 0.5) - 0.5) * 2.0);
+                dbg_col = mix(dbg_col, vec3(0.25, 0.9, 0.75), d_line * 0.35);
+            }
+            color = dbg_col;
+        } else {
+            color = mix(color, foam_col, clamp(shore_foam + contact_foam + crest_foam + swe_foam, 0.0, 0.50));
+        }
         if (rain_crown > 0.001) {
             color += foam_col * rain_crown;
         }

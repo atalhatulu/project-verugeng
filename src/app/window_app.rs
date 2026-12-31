@@ -119,6 +119,46 @@ pub fn run_windowed(
     let gltf_bench = std::env::args().any(|a| {
         a.starts_with("--gltf-test=") || a == "--gltf-lod" || a == "--gltf-lineup"
     });
+    let water_lab_cli = {
+        let mut on = false;
+        let args: Vec<String> = std::env::args().collect();
+        for i in 0..args.len() {
+            if args[i] == "--scene=water_lab"
+                || (args[i] == "--scene" && args.get(i + 1).is_some_and(|v| v == "water_lab"))
+            {
+                on = true;
+            }
+        }
+        on
+    };
+    let water_sim_cli = {
+        let mut val: Option<bool> = None;
+        for a in std::env::args() {
+            if a == "--water-sim=on" {
+                val = Some(true);
+            } else if a == "--water-sim=off" {
+                val = Some(false);
+            }
+        }
+        val
+    };
+    if water_lab_cli {
+        scene.water_lab_mode = true;
+        scene.water_sim_enabled = water_sim_cli.unwrap_or(true);
+    } else if let Some(v) = water_sim_cli {
+        scene.water_sim_enabled = v;
+    }
+    for a in std::env::args() {
+        if let Some(m) = a.strip_prefix("--water-debug=") {
+            scene.water_debug_mode = match m {
+                "swe" => 1,
+                "height" => 2,
+                "foam" => 3,
+                "both" => 4,
+                _ => 0,
+            };
+        }
+    }
     if tree_lab && gltf_bench {
         scene.lab.item = crate::scene::world::LabItem::SpruceLod0;
         scene.lab.auto_spin = false;
@@ -324,6 +364,41 @@ impl VerugengApp {
                 t.post_ms,
                 t.total_gpu_ms
             );
+            if self.scene.water_lab_mode {
+                let (c0_y, total_y) = self.scene.fft_water_grid.amplitude_stats();
+                let sg = self
+                    .scene
+                    .floating_bodies
+                    .first()
+                    .map(|(_, _, b)| b.slope_gain)
+                    .unwrap_or(0.0);
+                log::info!(
+                    "water_lab telemetry: frame={} total_impulses={} active_splash={} fft_max_y=({:.3},{:.3})m slope_gain={:.2}",
+                    self.total_frames,
+                    self.scene.total_water_impulses,
+                    self.scene.splash_pool.active_splash_count(),
+                    c0_y,
+                    total_y,
+                    sg
+                );
+                for (_h, name, b) in &self.scene.floating_bodies {
+                    let (yaw, pitch, roll) = b.orientation.to_euler(glam::EulerRot::YXZ);
+                    log::info!(
+                        "  body={} pos=({:.2},{:.2},{:.2}) vel=({:.2},{:.2},{:.2}) rot=({:.1},{:.1},{:.1})deg sleep={}",
+                        name,
+                        b.position.x,
+                        b.position.y,
+                        b.position.z,
+                        b.linear_velocity.x,
+                        b.linear_velocity.y,
+                        b.linear_velocity.z,
+                        pitch.to_degrees(),
+                        yaw.to_degrees(),
+                        roll.to_degrees(),
+                        b.sleeping
+                    );
+                }
+            }
             log::info!(
                 "Shutting down `{}` after {} frame(s): VRAM {:.1} / {} MiB, validation {} error(s), {} warning(s)",
                 renderer.device_name(),
@@ -500,10 +575,27 @@ impl ApplicationHandler for VerugengApp {
                 self.set_cursor_lock(false);
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                match self
-                    .input
-                    .on_key(event.physical_key, event.state, &mut self.scene)
-                {
+                let typing = self.editor.editor_mode
+                    && self.egui_ctx.egui_wants_keyboard_input();
+                let runtime_hotkeys = !self.editor.editor_mode && !typing;
+                if typing && event.state == winit::event::ElementState::Pressed {
+                    // Let egui consume text input without triggering gameplay hotkeys.
+                    self.input.on_key(
+                        event.physical_key,
+                        event.state,
+                        &mut self.scene,
+                        false,
+                        false,
+                    );
+                    return;
+                }
+                match self.input.on_key(
+                    event.physical_key,
+                    event.state,
+                    &mut self.scene,
+                    runtime_hotkeys,
+                    !typing,
+                ) {
                     KeyAction::UnlockOrExit => {
                         if self.input.cursor_locked {
                             self.set_cursor_lock(false);
@@ -544,6 +636,25 @@ impl ApplicationHandler for VerugengApp {
                     }
                     KeyAction::ScreenshotClipboard => {
                         self.pending_clipboard_shot = true;
+                    }
+                    KeyAction::TogglePause => {
+                        if !self.editor.editor_mode {
+                            match self.editor.runtime.play_state {
+                                crate::app::editor::PlayState::Playing => {
+                                    self.editor.runtime.play_state =
+                                        crate::app::editor::PlayState::Paused;
+                                    self.set_cursor_lock(false);
+                                    self.editor.push_log("Simulation paused.");
+                                }
+                                crate::app::editor::PlayState::Paused => {
+                                    self.editor.runtime.play_state =
+                                        crate::app::editor::PlayState::Playing;
+                                    self.set_cursor_lock(true);
+                                    self.editor.push_log("Simulation resumed.");
+                                }
+                                crate::app::editor::PlayState::Editing => {}
+                            }
+                        }
                     }
                     KeyAction::ToggleHud | KeyAction::None => {}
                 }
@@ -669,6 +780,18 @@ impl ApplicationHandler for VerugengApp {
                     }
                     return;
                 }
+                if self.editor.editor_mode
+                    && button == winit::event::MouseButton::Left
+                    && state == winit::event::ElementState::Pressed
+                    && !self.egui_ctx.egui_wants_pointer_input()
+                    && !self.editor.runtime.gizmo_hovered
+                    && self.editor.runtime.gizmo_dragging_axis.is_none()
+                    && let Some(sz) = self.window.as_ref().map(|w| w.inner_size())
+                {
+                    let (cx, cy) = self.input.cursor_pos;
+                    self.editor.chrome.selected_entity =
+                        pick_mesh_at_cursor(&self.scene, (cx, cy), sz.width as f32, sz.height as f32);
+                }
                 if self.input.on_mouse_button(button, state)
                     && !self.editor.editor_mode
                     && self.editor.runtime.play_state == crate::app::editor::PlayState::Playing
@@ -703,13 +826,23 @@ impl ApplicationHandler for VerugengApp {
 
                 let enable_mesh_collision = !self.editor.editor_mode
                     && self.editor.runtime.play_state == crate::app::editor::PlayState::Playing;
-                self.input
-                    .apply_to_scene(&mut self.scene, dt as f32, enable_mesh_collision);
-                if !self.editor.is_paused() {
+                let allow_interaction = !self.editor.editor_mode;
+                self.input.apply_to_scene(
+                    &mut self.scene,
+                    dt as f32,
+                    enable_mesh_collision,
+                    allow_interaction,
+                );
+                let sim_active = !self.editor.editor_mode
+                    || self.editor.runtime.play_state == crate::app::editor::PlayState::Playing
+                    || self.editor.runtime.live_sim;
+                if !self.editor.is_paused() && sim_active {
                     let step = self.clock.advance(dt);
                     for _ in 0..step.steps {
                         self.scene.step_fixed(self.clock.fixed_dt());
                     }
+                } else if self.scene.water_lab_mode && !self.scene.water_lab_spawned {
+                    self.scene.setup_water_lab();
                 }
 
                 let size = self.window.as_ref().map(|w| w.inner_size());
@@ -870,6 +1003,9 @@ impl ApplicationHandler for VerugengApp {
                             editor_actions =
                                 draw_editor_ui(ui, &mut self.editor, &mut self.scene, &metrics);
                         });
+                        if self.editor.editor_mode {
+                            self.editor.chrome.sync_document(&self.scene);
+                        }
                         ew.handle_platform_output(w, full_output.platform_output);
                         if editor_actions.quit_requested {
                             self.capture_validation_and_exit(event_loop);
@@ -891,8 +1027,19 @@ impl ApplicationHandler for VerugengApp {
                             }
                             self.editor.editor_mode = true;
                             self.editor.runtime.play_state = crate::app::editor::PlayState::Editing;
+                            self.scene.time_speed_index = 0;
                             defer_unlock_cursor = true;
                             defer_lock_cursor = false;
+                        }
+                        if editor_actions.pause_play {
+                            self.editor.push_log("Simulation paused.");
+                            defer_unlock_cursor = true;
+                            defer_lock_cursor = false;
+                        }
+                        if editor_actions.resume_play {
+                            self.editor.push_log("Simulation resumed.");
+                            defer_lock_cursor = true;
+                            defer_unlock_cursor = false;
                         }
                         if editor_actions.reload_shaders
                             && let Err(err) = renderer.reload_shaders()
@@ -933,7 +1080,7 @@ impl ApplicationHandler for VerugengApp {
                     };
 
                     if let Err(err) =
-                        renderer.render_frame(&self.scene, hud_metrics, egui_data, take_shot)
+                        renderer.render_frame(&mut self.scene, hud_metrics, egui_data, take_shot)
                     {
                         self.error = Some(err);
                         self.capture_validation_and_exit(event_loop);
@@ -969,6 +1116,17 @@ impl ApplicationHandler for VerugengApp {
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.smoke_frames.is_none()
+            && self.editor.editor_mode
+            && self.editor.runtime.play_state != crate::app::editor::PlayState::Playing
+            && !self.editor.runtime.live_sim
+        {
+            let target = std::time::Duration::from_micros(33_333);
+            let elapsed = self.last_frame.elapsed();
+            if elapsed < target {
+                std::thread::sleep(target - elapsed);
+            }
+        }
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
@@ -1029,6 +1187,91 @@ struct OwnedMenuItem {
 
 fn on_off(v: bool) -> String {
     if v { "ON" } else { "OFF" }.to_string()
+}
+
+fn pick_mesh_at_cursor(
+    scene: &SceneState,
+    cursor: (f32, f32),
+    width: f32,
+    height: f32,
+) -> Option<crate::scene::runtime::EntityHandle> {
+    if width <= 1.0 || height <= 1.0 {
+        return None;
+    }
+    let cam = &scene.camera;
+    let ndc_x = (2.0 * cursor.0 / width) - 1.0;
+    let ndc_y = 1.0 - (2.0 * cursor.1 / height);
+    let tan_half_fov = (cam.fov_y_rad * 0.5).tan();
+    let aspect = width / height;
+    let fwd = cam.forward();
+    let right = cam.right();
+    let up = right.cross(fwd).normalize_or(glam::Vec3::Y);
+    let ray_dir = (fwd + right * (ndc_x * tan_half_fov * aspect) + up * (ndc_y * tan_half_fov))
+        .normalize();
+    let ray_orig = cam.position;
+
+    let mut best: Option<(f32, crate::scene::runtime::EntityHandle)> = None;
+    for (handle, _kind, world_mat) in scene.runtime.iter_meshes() {
+        if world_mat.determinant().abs() <= 1e-8 {
+            continue;
+        }
+        let inv = world_mat.inverse();
+        let ro = inv.transform_point3(ray_orig);
+        let rd = inv.transform_vector3(ray_dir);
+        let mut t_min = 0.0_f32;
+        let mut t_max = f32::MAX;
+        let mut hit = true;
+        for axis in 0..3 {
+            let o = ro[axis];
+            let d = rd[axis];
+            if d.abs() < 1e-6 {
+                if !(-0.5..=0.5).contains(&o) {
+                    hit = false;
+                    break;
+                }
+            } else {
+                let mut t1 = (-0.5 - o) / d;
+                let mut t2 = (0.5 - o) / d;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                }
+                t_min = t_min.max(t1);
+                t_max = t_max.min(t2);
+                if t_min > t_max {
+                    hit = false;
+                    break;
+                }
+            }
+        }
+        if hit && t_min > 0.05 && best.is_none_or(|(bt, _)| t_min < bt) {
+            best = Some((t_min, handle));
+        }
+    }
+    if let Some((_, h)) = best {
+        return Some(h);
+    }
+    // Fallback: picking open water selects the `FFT Water` node in the Inspector.
+    if ray_dir.y < -1e-4 {
+        let wl = scene.terrain.water_level_m;
+        let t = (wl - ray_orig.y) / ray_dir.y;
+        if t > 0.1 && t < 1200.0 {
+            let hit_p = ray_orig + ray_dir * t;
+            if scene.terrain_heights.sample_height_m(hit_p.x, hit_p.z) <= wl + 0.5 {
+                for i in 0..scene.runtime.ids.len() {
+                    if scene.runtime.alive[i]
+                        && scene.runtime.features[i]
+                            == Some(crate::scene::runtime::SceneFeature::Water)
+                    {
+                        return Some(crate::scene::runtime::EntityHandle {
+                            index: i as u32,
+                            generation: scene.runtime.generations[i],
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn build_menu_items(

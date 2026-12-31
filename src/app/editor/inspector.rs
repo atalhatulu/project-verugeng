@@ -2,12 +2,12 @@
 
 use crate::scene::asset::{PrimitiveKind, TransformData};
 use crate::scene::camera::MovementMode;
-use crate::scene::runtime::{EntityHandle, SceneFeature};
+use crate::scene::runtime::{EntityHandle, PointLightState, SceneFeature};
 use crate::scene::world::SceneState;
 
 use super::theme::{
-    BG_CANVAS, BG_PANEL, RADIUS_PANEL, SPACE_SM, SPACE_XS, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, card_frame,
+    AXIS_X, AXIS_Y, AXIS_Z, BG_CANVAS, BG_PANEL, RADIUS_PANEL, SPACE_SM, SPACE_XS, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, card_frame,
 };
 use super::widgets::{
     action_button, section_block, segmented_row, slider_row_float, slider_row_hhmm,
@@ -50,12 +50,13 @@ pub fn draw_inspector_panel(
                         draw_entity_inspector(ui, editor, scene, h);
                     } else {
                         editor.chrome.selected_entity = None;
-                        ui.add_space(SPACE_SM);
                         ui.label(
-                            egui::RichText::new("Nothing selected")
-                                .size(12.0)
+                            egui::RichText::new("No node selected — Scene Environment")
+                                .size(11.0)
                                 .color(TEXT_MUTED),
                         );
+                        ui.add_space(SPACE_XS);
+                        draw_scene_environment(ui, scene);
                     }
                 });
         });
@@ -67,7 +68,11 @@ fn draw_vec3_row(ui: &mut egui::Ui, label: &str, v: &mut [f32; 3], speed: f32) -
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(egui::RichText::new(label).size(11.0).color(TEXT_SECONDARY));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            for (axis_idx, _axis_lbl) in [(2usize, "Z"), (1usize, "Y"), (0usize, "X")] {
+            for (axis_idx, letter, color) in [
+                (2usize, "Z", AXIS_Z),
+                (1usize, "Y", AXIS_Y),
+                (0usize, "X", AXIS_X),
+            ] {
                 let resp = ui.add(
                     egui::DragValue::new(&mut v[axis_idx])
                         .speed(speed)
@@ -75,10 +80,153 @@ fn draw_vec3_row(ui: &mut egui::Ui, label: &str, v: &mut [f32; 3], speed: f32) -
                         .max_decimals(2),
                 );
                 changed |= resp.changed();
+                ui.label(
+                    egui::RichText::new(letter)
+                        .size(9.5)
+                        .strong()
+                        .color(color),
+                );
             }
         });
     });
     changed
+}
+
+fn draw_sun_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
+    card_frame().show(ui, |ui| {
+        section_block(ui, id, "Sun & Sky", |ui| {
+            let mut hours = scene.time_of_day_hours as f32;
+            if slider_row_hhmm(ui, "Time", &mut hours) {
+                scene.set_time_of_day(hours as f64);
+            }
+            slider_row_float(
+                ui,
+                "Exposure EV",
+                &mut scene.tuning.exposure_offset,
+                -2.0..=2.0,
+                2,
+            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Season")
+                        .size(11.0)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button(ui, scene.season.label(), false, 92.0).clicked() {
+                        scene.season = scene.season.next();
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Weather")
+                        .size(11.0)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button(ui, scene.weather.label(), false, 92.0).clicked() {
+                        scene.set_weather_immediate(scene.weather.next());
+                    }
+                });
+            });
+        });
+    });
+}
+
+fn draw_cloud_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
+    card_frame().show(ui, |ui| {
+        section_block(ui, id, "Volumetric Clouds", |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Preset")
+                        .size(11.0)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button(ui, scene.cloud_preset.label(), false, 92.0).clicked() {
+                        scene.cloud_preset = scene.cloud_preset.next();
+                    }
+                });
+            });
+            slider_row_float(
+                ui,
+                "Coverage",
+                &mut scene.tuning.cloud_coverage_offset,
+                -0.4..=0.5,
+                2,
+            );
+            slider_row_float(
+                ui,
+                "Wind Speed",
+                &mut scene.tuning.cloud_speed_scale,
+                0.0..=4.0,
+                2,
+            );
+        });
+    });
+}
+
+fn draw_fog_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
+    card_frame().show(ui, |ui| {
+        section_block(ui, id, "Volumetric Fog", |ui| {
+            slider_row_float(
+                ui,
+                "Density",
+                &mut scene.tuning.fog_density_scale,
+                0.0..=3.0,
+                2,
+            );
+            slider_row_float(
+                ui,
+                "Height (m)",
+                &mut scene.tuning.fog_height_bias,
+                -60.0..=80.0,
+                1,
+            );
+        });
+    });
+}
+
+fn draw_water_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
+    card_frame().show(ui, |ui| {
+        section_block(ui, id, "FFT Water", |ui| {
+            slider_row_float(
+                ui,
+                "Water Level (m)",
+                &mut scene.terrain.water_level_m,
+                120.0..=260.0,
+                1,
+            );
+        });
+    });
+}
+
+fn draw_scene_environment(ui: &mut egui::Ui, scene: &mut SceneState) {
+    egui::ScrollArea::vertical()
+        .id_salt("scene_env_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            draw_sun_card(ui, scene, "scene_env_sun");
+            draw_cloud_card(ui, scene, "scene_env_clouds");
+            draw_fog_card(ui, scene, "scene_env_fog");
+            if matches!(
+                scene.environment_mode,
+                crate::scene::asset::EnvironmentMode::Procedural
+            ) {
+                draw_water_card(ui, scene, "scene_env_water");
+            }
+            card_frame().show(ui, |ui| {
+                section_block(ui, "scene_env_visibility", "Scene & View", |ui| {
+                    ui.checkbox(&mut scene.show_terrain, "Show Terrain");
+                    ui.checkbox(&mut scene.show_foliage, "Show Foliage");
+                    ui.checkbox(&mut scene.wireframe_mode, "Wireframe");
+                    ui.checkbox(&mut scene.point_lights_enabled, "Point Lights");
+                    ui.checkbox(&mut scene.dof_enabled, "Depth of Field");
+                    ui.checkbox(&mut scene.show_crosshair, "Crosshair");
+                });
+            });
+        });
 }
 
 fn draw_entity_inspector(
@@ -130,6 +278,9 @@ fn draw_entity_inspector(
             editor.chrome.selected_entity = None;
             editor.push_log("Deleted node.");
         }
+        if action_button(ui, "Focus", false, 54.0).clicked() {
+            super::focus_camera_on_entity(scene, handle);
+        }
     });
     if !scene.runtime.is_alive(handle) {
         return;
@@ -149,9 +300,89 @@ fn draw_entity_inspector(
                         if changed {
                             scene.runtime.set_local_transform(handle, tr);
                         }
+                        let mut reset = false;
+                        let mut drop_to_ground = false;
+                        let can_drop = scene
+                            .runtime
+                            .has_feature(SceneFeature::Terrain)
+                            && !scene.terrain_heights.is_empty();
+                        ui.add_space(SPACE_XS);
+                        ui.horizontal(|ui| {
+                            if action_button(ui, "Reset", false, 58.0).clicked() {
+                                reset = true;
+                            }
+                            if can_drop
+                                && action_button(ui, "Drop to Ground", false, 104.0).clicked()
+                            {
+                                drop_to_ground = true;
+                            }
+                        });
+                        if reset {
+                            scene
+                                .runtime
+                                .set_local_transform(handle, TransformData::default());
+                            editor.push_log("Reset transform.");
+                        }
+                        if drop_to_ground
+                            && let Some(pos) = scene.runtime.world_position(handle)
+                        {
+                            let ground = scene.terrain_heights.sample_height_m(pos.x, pos.z);
+                            scene.runtime.translate_world_delta(
+                                handle,
+                                glam::Vec3::new(0.0, ground - pos.y, 0.0),
+                            );
+                        }
+                        if let Some(world_pos) = scene.runtime.world_position(handle) {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "World  {:.2}, {:.2}, {:.2}",
+                                    world_pos.x, world_pos.y, world_pos.z
+                                ))
+                                .monospace()
+                                .size(10.0)
+                                .color(TEXT_MUTED),
+                            );
+                        }
                     }
                 });
             });
+
+            let has_mesh = scene.runtime.meshes[idx].is_some();
+            let has_light = scene.runtime.lights[idx].is_some();
+            if !has_mesh || !has_light {
+                let mut add_mesh = false;
+                let mut add_light = false;
+                ui.add_space(SPACE_XS);
+                ui.horizontal(|ui| {
+                    if !has_mesh
+                        && action_button(ui, "+ Mesh", false, 66.0).clicked()
+                    {
+                        add_mesh = true;
+                    }
+                    if !has_light
+                        && action_button(ui, "+ Point Light", false, 98.0).clicked()
+                    {
+                        add_light = true;
+                    }
+                });
+                if add_mesh {
+                    scene.runtime.set_mesh(handle, Some(PrimitiveKind::Cube));
+                    editor.push_log("Added Mesh component.");
+                }
+                if add_light {
+                    scene.runtime.set_point_light(
+                        handle,
+                        Some(PointLightState {
+                            color: [1.0, 0.94, 0.82],
+                            intensity: 18.0,
+                            radius: 24.0,
+                            ground_offset_y: None,
+                        }),
+                    );
+                    scene.point_lights_enabled = true;
+                    editor.push_log("Added Point Light component.");
+                }
+            }
 
             if let Some(mut kind) = scene.runtime.meshes[idx] {
                 card_frame().show(ui, |ui| {
@@ -192,81 +423,27 @@ fn draw_entity_inspector(
 
             if let Some(feat) = scene.runtime.features[idx] {
                 match feat {
-                    SceneFeature::SunAndSky => {
-                        card_frame().show(ui, |ui| {
-                            section_block(ui, "ent_sky", "Sun & Sky", |ui| {
-                                let mut hours = scene.time_of_day_hours as f32;
-                                if slider_row_hhmm(ui, "Time", &mut hours) {
-                                    scene.set_time_of_day(hours as f64);
-                                }
-                                slider_row_float(
-                                    ui,
-                                    "Exposure EV",
-                                    &mut scene.tuning.exposure_offset,
-                                    -2.0..=2.0,
-                                    2,
-                                );
-                            });
-                        });
-                    }
-                    SceneFeature::Clouds => {
-                        card_frame().show(ui, |ui| {
-                            section_block(ui, "ent_clouds", "Volumetric Clouds", |ui| {
-                                slider_row_float(
-                                    ui,
-                                    "Coverage",
-                                    &mut scene.tuning.cloud_coverage_offset,
-                                    -0.4..=0.5,
-                                    2,
-                                );
-                                slider_row_float(
-                                    ui,
-                                    "Wind Speed",
-                                    &mut scene.tuning.cloud_speed_scale,
-                                    0.0..=4.0,
-                                    2,
-                                );
-                            });
-                        });
-                    }
-                    SceneFeature::VolumetricFog => {
-                        card_frame().show(ui, |ui| {
-                            section_block(ui, "ent_fog", "Volumetric Fog", |ui| {
-                                slider_row_float(
-                                    ui,
-                                    "Density",
-                                    &mut scene.tuning.fog_density_scale,
-                                    0.0..=3.0,
-                                    2,
-                                );
-                                slider_row_float(
-                                    ui,
-                                    "Height (m)",
-                                    &mut scene.tuning.fog_height_bias,
-                                    -60.0..=80.0,
-                                    1,
-                                );
-                            });
-                        });
-                    }
-                    SceneFeature::Water => {
-                        card_frame().show(ui, |ui| {
-                            section_block(ui, "ent_water", "FFT Water", |ui| {
-                                slider_row_float(
-                                    ui,
-                                    "Water Level (m)",
-                                    &mut scene.terrain.water_level_m,
-                                    120.0..=260.0,
-                                    1,
-                                );
-                            });
-                        });
-                    }
+                    SceneFeature::SunAndSky => draw_sun_card(ui, scene, "ent_sky"),
+                    SceneFeature::Clouds => draw_cloud_card(ui, scene, "ent_clouds"),
+                    SceneFeature::VolumetricFog => draw_fog_card(ui, scene, "ent_fog"),
+                    SceneFeature::Water => draw_water_card(ui, scene, "ent_water"),
                     SceneFeature::Terrain => {
                         card_frame().show(ui, |ui| {
                             section_block(ui, "ent_terrain", "Terrain & Erosion", |ui| {
                                 ui.checkbox(&mut scene.show_terrain, "Visible");
                                 ui.checkbox(&mut scene.wireframe_mode, "Wireframe");
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Seed {}  |  {} rings x {}  |  erosion {} it",
+                                        scene.terrain.seed,
+                                        scene.terrain.clipmap_rings,
+                                        scene.terrain.ring_grid_size,
+                                        scene.terrain.static_erosion_iterations
+                                    ))
+                                    .monospace()
+                                    .size(9.5)
+                                    .color(TEXT_MUTED),
+                                );
                             });
                         });
                     }
@@ -309,5 +486,6 @@ fn draw_entity_inspector(
                     }
                 }
             }
+            super::workbench::draw_workbench_inspector(ui, editor, scene);
         });
 }
