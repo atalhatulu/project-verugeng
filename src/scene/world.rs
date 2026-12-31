@@ -479,6 +479,8 @@ pub struct SceneState {
     pub water_sim_enabled: bool,
     pub water_debug_mode: u32,
     pub water_lab_spawned: bool,
+    pub active_preset: Option<crate::scene::presets::ScenePreset>,
+    pub preset_spawned: bool,
     pub swe_origin_xz: [f32; 2],
     pub total_water_impulses: usize,
     pub pending_water_impulses: Vec<crate::scene::buoyancy::WaterImpulse>,
@@ -544,6 +546,8 @@ impl SceneState {
             water_sim_enabled: false,
             water_debug_mode: 0,
             water_lab_spawned: false,
+            active_preset: None,
+            preset_spawned: false,
             swe_origin_xz: [0.0, 295.0],
             total_water_impulses: 0,
             pending_water_impulses: Vec::new(),
@@ -1058,7 +1062,11 @@ impl SceneState {
             self.ground_wetness = (self.ground_wetness - wet_rate).max(target_wet);
         }
 
-        if self.water_lab_mode && !self.water_lab_spawned {
+        if let Some(preset) = self.active_preset
+            && !self.preset_spawned
+        {
+            crate::scene::presets::setup_preset(self, preset);
+        } else if self.water_lab_mode && !self.water_lab_spawned {
             self.setup_water_lab();
         }
         if self.tree_lab_mode && self.lab.auto_spin {

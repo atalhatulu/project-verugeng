@@ -119,21 +119,11 @@ pub fn run_windowed(
     let gltf_bench = std::env::args().any(|a| {
         a.starts_with("--gltf-test=") || a == "--gltf-lod" || a == "--gltf-lineup"
     });
-    let water_lab_cli = {
-        let mut on = false;
-        let args: Vec<String> = std::env::args().collect();
-        for i in 0..args.len() {
-            if args[i] == "--scene=water_lab"
-                || (args[i] == "--scene" && args.get(i + 1).is_some_and(|v| v == "water_lab"))
-            {
-                on = true;
-            }
-        }
-        on
-    };
+    let args_vec: Vec<String> = std::env::args().collect();
+    let preset_cli = crate::scene::presets::ScenePreset::parse_cli_args(&args_vec);
     let water_sim_cli = {
         let mut val: Option<bool> = None;
-        for a in std::env::args() {
+        for a in &args_vec {
             if a == "--water-sim=on" {
                 val = Some(true);
             } else if a == "--water-sim=off" {
@@ -142,9 +132,20 @@ pub fn run_windowed(
         }
         val
     };
-    if water_lab_cli {
-        scene.water_lab_mode = true;
-        scene.water_sim_enabled = water_sim_cli.unwrap_or(true);
+    if let Some(preset) = preset_cli {
+        scene.active_preset = Some(preset);
+        match preset {
+            crate::scene::presets::ScenePreset::WaterLab
+            | crate::scene::presets::ScenePreset::Sea5x5
+            | crate::scene::presets::ScenePreset::WaterfallLab => {
+                scene.water_lab_mode = true;
+                scene.water_sim_enabled = water_sim_cli.unwrap_or(true);
+            }
+            crate::scene::presets::ScenePreset::ClothLab => {
+                scene.water_lab_mode = false;
+                scene.water_sim_enabled = water_sim_cli.unwrap_or(false);
+            }
+        }
     } else if let Some(v) = water_sim_cli {
         scene.water_sim_enabled = v;
     }
@@ -841,6 +842,10 @@ impl ApplicationHandler for VerugengApp {
                     for _ in 0..step.steps {
                         self.scene.step_fixed(self.clock.fixed_dt());
                     }
+                } else if let Some(preset) = self.scene.active_preset
+                    && !self.scene.preset_spawned
+                {
+                    crate::scene::presets::setup_preset(&mut self.scene, preset);
                 } else if self.scene.water_lab_mode && !self.scene.water_lab_spawned {
                     self.scene.setup_water_lab();
                 }

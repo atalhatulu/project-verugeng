@@ -5,6 +5,7 @@ pub mod atmosphere;
 pub mod buoyancy;
 pub mod camera;
 pub mod collision;
+pub mod presets;
 pub mod runtime;
 pub mod terrain;
 pub mod world;
