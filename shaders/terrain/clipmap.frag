@@ -10,6 +10,7 @@ layout(location = 1) in vec2 v_uv;
 
 layout(location = 0) out vec4 o_hdr_color;
 
+layout(set = 0, binding = 3) uniform sampler2D u_heightmap;
 layout(set = 0, binding = 4) uniform sampler2D u_normal_wear;
 layout(set = 0, binding = 5) uniform sampler2D u_transmittance;
 layout(set = 0, binding = 6) uniform sampler2D u_sky_view;
@@ -20,6 +21,43 @@ layout(set = 0, binding = 11) uniform sampler2D u_cloud_weather;
 layout(set = 0, binding = 12) uniform sampler2D u_noise_lut;
 layout(set = 0, binding = 13) uniform sampler2DArray u_pbr_albedo;
 layout(set = 0, binding = 14) uniform sampler2DArray u_pbr_norm_orm;
+layout(std430, set = 0, binding = 15) readonly buffer SkySh {
+    vec4 c[9];
+} u_sky_sh;
+
+vec3 eval_sky_sh(vec3 d) {
+    vec3 res = u_sky_sh.c[0].rgb * 0.282095;
+    res += u_sky_sh.c[1].rgb * (0.488603 * d.y);
+    res += u_sky_sh.c[2].rgb * (0.488603 * d.z);
+    res += u_sky_sh.c[3].rgb * (0.488603 * d.x);
+    res += u_sky_sh.c[4].rgb * (1.092548 * d.x * d.y);
+    res += u_sky_sh.c[5].rgb * (1.092548 * d.y * d.z);
+    res += u_sky_sh.c[6].rgb * (0.315392 * (3.0 * d.y * d.y - 1.0));
+    res += u_sky_sh.c[7].rgb * (1.092548 * d.x * d.z);
+    res += u_sky_sh.c[8].rgb * (0.546274 * (d.x * d.x - d.z * d.z));
+    return max(res, vec3(0.0));
+}
+
+float sample_terrain_horizon_vis(vec3 world_pos, vec3 sun_dir) {
+    float horiz_len = length(sun_dir.xz);
+    if (horiz_len < 1e-4 || sun_dir.y < 0.01) {
+        return 1.0;
+    }
+    vec2 dir_xz = sun_dir.xz / horiz_len;
+    float sun_tan = sun_dir.y / horiz_len;
+    float world_size = u_terrain.world_size_and_elevation.x;
+    float max_tan = -1e6;
+    const float dists[8] = float[8](24.0, 55.0, 110.0, 210.0, 380.0, 650.0, 1050.0, 1600.0);
+    for (int i = 0; i < 8; i++) {
+        float d = dists[i];
+        vec2 p = world_pos.xz + dir_xz * d;
+        vec2 huv = clamp(p / world_size + 0.5, vec2(0.0), vec2(1.0));
+        float h = texture(u_heightmap, huv).r;
+        float tan_h = (h - world_pos.y) / d;
+        max_tan = max(max_tan, tan_h);
+    }
+    return smoothstep(-0.04, 0.04, sun_tan - max_tan);
+}
 
 const vec2 POISSON_16[16] = vec2[16](
     vec2(-0.94201624, -0.39906216), vec2( 0.94558609, -0.76890725),
@@ -760,15 +798,18 @@ void main() {
     vec3 n = normalize(macro_n + pbr_pert * pbr_n_fade - surf_grad * (bump_scale * 0.45));
 
     vec2 screen_uv = gl_FragCoord.xy / max(u_frame.resolution_and_time.xy, vec2(1.0));
-    float gtao = texture(u_ao, screen_uv).r;
+    vec4 ao_bn = texture(u_ao, screen_uv);
+    float gtao = ao_bn.a;
+    vec3 bent_raw = ao_bn.rgb * 2.0 - 1.0;
+    vec3 bent_n = (length(bent_raw) > 0.1) ? normalize(mix(n, normalize(bent_raw), 0.72)) : n;
     float slope_break = clamp(length(fwidth(macro_n)) * 6.5, 0.0, 0.35);
     float micro_ao = mix(mix(0.76, 0.68, b_rock), 1.0, smoothstep(0.18, 0.78, mix(tuft, couloir, b_rock))) * (1.0 - slope_break * (0.25 + 0.55 * b_rock));
     float ao = mix(0.42, 1.0, clamp(wear * 1.15, 0.0, 1.0)) * gtao * micro_ao * mix(0.45, 1.05, pbr_ao);
 
-    // Direct sunlight (GGX Cook-Torrance) with CSM shadow (Sun by day, Moon by night) + moving cloud shadows.
+    // Direct sunlight (GGX Cook-Torrance) with CSM shadow (Sun by day, Moon by night) + terrain horizon map + moving cloud shadows.
     vec3 active_l = (l.y >= -0.02) ? l : normalize(-l);
     float shadow = sample_csm_shadow(v_world_pos, macro_n, active_l, dist);
-    shadow *= pom_shadow;
+    shadow *= pom_shadow * sample_terrain_horizon_vis(v_world_pos, active_l);
     if (active_l.y > 0.05) {
         float t_cloud = (2200.0 - v_world_pos.y) / active_l.y;
         vec2 wind = vec2(u_frame.resolution_and_time.z * 14.0, u_frame.resolution_and_time.z * 6.0);
@@ -853,19 +894,13 @@ void main() {
         direct += vec3(0.24, 0.38, 0.62) * caustics_rgb * (smoothstep(0.05, -0.08, l.y) * max(-l.y, 0.0) * c_atten * 0.85);
     }
 
-    // 5-point upper-hemisphere sky irradiance with cool blue sunset/twilight shadow fill.
+    // L2 Spherical Harmonics sky irradiance sampled with GTAO bent normal.
     float low_sun = smoothstep(0.35, 0.02, l.y) * sun_above;
     vec3 sky_up = sample_sky(vec3(0.0, 0.96, 0.0));
     vec3 sky_mid_sun = sample_sky(normalize(vec3(l.x, 0.40, l.z)));
-    vec3 sky_mid_opp = sample_sky(normalize(vec3(-l.x, 0.40, -l.z)));
-    vec3 sky_left = sample_sky(normalize(vec3(-l.z, 0.36, l.x)));
-    vec3 sky_right = sample_sky(normalize(vec3(l.z, 0.36, -l.x)));
-    float sun_facing = clamp(dot(normalize(vec3(n.x, 0.0, n.z) + vec3(1e-4)), normalize(vec3(l.x, 0.0, l.z))) * 0.5 + 0.5, 0.0, 1.0);
-    vec3 sky_hemi = sky_up * 0.34 + sky_mid_sun * 0.22 + sky_mid_opp * 0.18 + (sky_left + sky_right) * 0.13;
-    vec3 sky_horiz = mix(sky_mid_opp, sky_mid_sun, sun_facing);
-    vec3 sky_irrad = mix(sky_horiz, sky_up, clamp(n.y * 0.65 + 0.22, 0.0, 1.0)) * 0.55 + sky_hemi * 0.45;
+    vec3 sky_irrad = eval_sky_sh(bent_n) * INV_PI;
     // Lift sunset/twilight shadows with authentic cool zenith blue sky fill instead of black-brown crush.
-    sky_irrad += (sky_up * 0.55 + vec3(0.018, 0.032, 0.068)) * (low_sun * clamp(n.y * 0.5 + 0.5, 0.25, 1.0));
+    sky_irrad += (sky_up * 0.55 + vec3(0.018, 0.032, 0.068)) * (low_sun * clamp(bent_n.y * 0.5 + 0.5, 0.25, 1.0));
     if (precip_lit > 0.001) {
         float day_k = smoothstep(-0.08, 0.22, l.y);
         float overcast_hemi = clamp(n.y * 0.45 + 0.55, 0.35, 1.0);

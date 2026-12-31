@@ -34,6 +34,7 @@ const MULTISCATTER_SPV: &[u8] = include_bytes!(concat!(
 ));
 const SKY_VIEW_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/sky/sky_view.comp.spv"));
+const SKY_SH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/sky/sky_sh.comp.spv"));
 const FULLSCREEN_VERT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/sky/fullscreen.vert.spv"));
 const SKY_HDR_FRAG_SPV: &[u8] =
@@ -56,6 +57,7 @@ pub struct SkySystem {
     transmittance: GpuImage,
     multiscatter: GpuImage,
     sky_view: GpuImage,
+    sky_sh_buf: GpuBuffer,
     sampler: vk::Sampler,
 
     pool: vk::DescriptorPool,
@@ -74,6 +76,11 @@ pub struct SkySystem {
     sky_view_pipeline_layout: vk::PipelineLayout,
     sky_view_pipeline: vk::Pipeline,
     sky_view_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+
+    sky_sh_set_layout: vk::DescriptorSetLayout,
+    sky_sh_pipeline_layout: vk::PipelineLayout,
+    sky_sh_pipeline: vk::Pipeline,
+    sky_sh_set: vk::DescriptorSet,
 
     sky_hdr_set_layout: vk::DescriptorSetLayout,
     sky_hdr_pipeline_layout: vk::PipelineLayout,
@@ -164,7 +171,7 @@ impl SkySystem {
             },
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets((FRAMES_IN_FLIGHT * 5) as u32)
+            .max_sets((FRAMES_IN_FLIGHT * 6) as u32)
             .pool_sizes(&pool_sizes);
         let pool = unsafe { device.create_descriptor_pool(&pool_info, None) }
             .map_err(|e| EngineError::Vulkan(format!("create_descriptor_pool failed: {e}")))?;
@@ -265,10 +272,48 @@ impl SkySystem {
         let sky_hdr_sets = alloc_sets(device, pool, sky_hdr_set_layout)?;
         let tonemap_sets = alloc_sets(device, pool, tonemap_set_layout)?;
 
+        let sky_sh_buf = GpuBuffer::new_host_visible(
+            device,
+            allocator,
+            budget,
+            "sky_sh_l2_coeffs",
+            (9 * 16) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            VramCategory::Misc,
+        )?;
+        let sky_sh_set_layout = create_set_layout(
+            device,
+            &[
+                sampler_binding(0, vk::ShaderStageFlags::COMPUTE),
+                ssbo_binding(1, vk::ShaderStageFlags::COMPUTE),
+            ],
+        )?;
+        let sky_sh_pipeline_layout = create_pipeline_layout(device, sky_sh_set_layout, &[])?;
+        let sky_sh_pipeline = create_compute_pipeline(device, sky_sh_pipeline_layout, SKY_SH_SPV)?;
+        let sky_sh_set = alloc_sets(device, pool, sky_sh_set_layout)?[0];
+        let sh_sky_info = [vk::DescriptorImageInfo::default()
+            .sampler(sampler)
+            .image_view(sky_view.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let sh_buf_info = [vk::DescriptorBufferInfo::default()
+            .buffer(sky_sh_buf.buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
+        let sh_writes = [
+            write_sampler(sky_sh_set, 0, &sh_sky_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(sky_sh_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&sh_buf_info),
+        ];
+        unsafe { device.update_descriptor_sets(&sh_writes, &[]) };
+
         let sys = Self {
             transmittance,
             multiscatter,
             sky_view,
+            sky_sh_buf,
             sampler,
             pool,
             transmittance_set_layout,
@@ -283,6 +328,10 @@ impl SkySystem {
             sky_view_pipeline_layout,
             sky_view_pipeline,
             sky_view_sets,
+            sky_sh_set_layout,
+            sky_sh_pipeline_layout,
+            sky_sh_pipeline,
+            sky_sh_set,
             sky_hdr_set_layout,
             sky_hdr_pipeline_layout,
             sky_hdr_pipeline,
@@ -305,6 +354,10 @@ impl SkySystem {
 
     pub fn sky_view_view(&self) -> vk::ImageView {
         self.sky_view.view
+    }
+
+    pub fn sky_sh_buffer(&self) -> vk::Buffer {
+        self.sky_sh_buf.buffer
     }
 
     pub fn sampler(&self) -> vk::Sampler {
@@ -645,9 +698,32 @@ impl SkySystem {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_STORAGE_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
             vk::AccessFlags2::SHADER_SAMPLED_READ,
         );
+        unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.sky_sh_pipeline);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.sky_sh_pipeline_layout,
+                0,
+                &[self.sky_sh_set],
+                &[],
+            );
+            device.cmd_dispatch(cmd, 1, 1, 1);
+        }
+        let sh_mem = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
+        unsafe {
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&sh_mem),
+            );
+        }
         self.sky_view_initialized = true;
     }
 
@@ -765,6 +841,10 @@ impl SkySystem {
             device.destroy_pipeline_layout(self.sky_hdr_pipeline_layout, None);
             device.destroy_descriptor_set_layout(self.sky_hdr_set_layout, None);
 
+            device.destroy_pipeline(self.sky_sh_pipeline, None);
+            device.destroy_pipeline_layout(self.sky_sh_pipeline_layout, None);
+            device.destroy_descriptor_set_layout(self.sky_sh_set_layout, None);
+
             device.destroy_pipeline(self.sky_view_pipeline, None);
             device.destroy_pipeline_layout(self.sky_view_pipeline_layout, None);
             device.destroy_descriptor_set_layout(self.sky_view_set_layout, None);
@@ -780,6 +860,7 @@ impl SkySystem {
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_sampler(self.sampler, None);
         }
+        self.sky_sh_buf.destroy(device, allocator, budget);
         self.sky_view.destroy(device, allocator, budget);
         self.multiscatter.destroy(device, allocator, budget);
         self.transmittance.destroy(device, allocator, budget);

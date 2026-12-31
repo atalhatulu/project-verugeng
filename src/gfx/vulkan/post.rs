@@ -21,9 +21,17 @@ pub const BLOOM_MIPS: u32 = 5;
 const GTAO_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/post/gtao.comp.spv"));
 const GTAO_BLUR_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/post/gtao_blur.comp.spv"));
+const FROXEL_DEPTH_DILATE_SPV: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shaders/post/froxel_depth_dilate.comp.spv"
+));
 const FROXEL_INJECT_SPV: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/shaders/post/froxel_inject.comp.spv"
+));
+const FROXEL_TEMPORAL_SPV: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shaders/post/froxel_temporal.comp.spv"
 ));
 const FROXEL_INTEGRATE_SPV: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
@@ -55,6 +63,8 @@ pub struct PostProcessSystem {
     pub linear_sampler: vk::Sampler,
     pub ao_raw: GpuImage,
     pub ao_blur: GpuImage,
+    pub froxel_max_depth: GpuImage,
+    pub froxel_curr: GpuImage,
     pub froxel_raw: [GpuImage; 2],
     pub froxel_integrated: GpuImage,
     pub taa_history: [GpuImage; 2],
@@ -76,10 +86,20 @@ pub struct PostProcessSystem {
     gtao_blur_pipe: vk::Pipeline,
     gtao_blur_set: vk::DescriptorSet,
 
+    froxel_depth_layout: vk::DescriptorSetLayout,
+    froxel_depth_pipe_layout: vk::PipelineLayout,
+    froxel_depth_pipe: vk::Pipeline,
+    froxel_depth_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+
     froxel_inj_layout: vk::DescriptorSetLayout,
     froxel_inj_pipe_layout: vk::PipelineLayout,
     froxel_inj_pipe: vk::Pipeline,
-    froxel_inj_sets: [[vk::DescriptorSet; 2]; FRAMES_IN_FLIGHT],
+    froxel_inj_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+
+    froxel_temp_layout: vk::DescriptorSetLayout,
+    froxel_temp_pipe_layout: vk::PipelineLayout,
+    froxel_temp_pipe: vk::Pipeline,
+    froxel_temp_sets: [[vk::DescriptorSet; 2]; FRAMES_IN_FLIGHT],
 
     froxel_int_layout: vk::DescriptorSetLayout,
     froxel_int_pipe_layout: vk::PipelineLayout,
@@ -123,6 +143,8 @@ pub struct PostProcessSystem {
     pub taa_history_valid: bool,
     froxel_ping: std::cell::Cell<usize>,
     froxel_history_valid: std::cell::Cell<bool>,
+    froxel_depth_initialized: std::cell::Cell<bool>,
+    froxel_curr_initialized: std::cell::Cell<bool>,
     froxel_raw_initialized: std::cell::Cell<[bool; 2]>,
     froxel_int_initialized: std::cell::Cell<bool>,
     dof_bokeh_initialized: bool,
@@ -164,7 +186,8 @@ impl PostProcessSystem {
 
         let half = half_extent(extent);
         let (ao_raw, ao_blur) = create_ao_images(device, allocator, budget, half)?;
-        let (froxel_raw, froxel_integrated) = create_froxel_images(device, allocator, budget)?;
+        let (froxel_max_depth, froxel_curr, froxel_raw, froxel_integrated) =
+            create_froxel_images(device, allocator, budget)?;
         let taa_history = create_taa_images(device, allocator, budget, extent, hdr_format)?;
         let bloom_chain = create_bloom_image(device, allocator, budget, half, hdr_format)?;
         let dof_bokeh = create_dof_bokeh_image(device, allocator, budget, half)?;
@@ -205,15 +228,15 @@ impl PostProcessSystem {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: 32,
+                descriptor_count: 48,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 64,
+                descriptor_count: 80,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
-                descriptor_count: 40,
+                descriptor_count: 56,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -223,7 +246,7 @@ impl PostProcessSystem {
         let pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(64)
+                    .max_sets(80)
                     .pool_sizes(&pool_sizes),
                 None,
             )
@@ -238,6 +261,11 @@ impl PostProcessSystem {
         let gtao_blur_pipe_layout = create_pipe_layout(device, gtao_blur_layout, &[])?;
         let gtao_blur_pipe = create_compute_pipeline(device, gtao_blur_pipe_layout, GTAO_BLUR_SPV)?;
 
+        let froxel_depth_layout = create_layout(device, &[b_ubo(0), b_samp(1), b_store(2)])?;
+        let froxel_depth_pipe_layout = create_pipe_layout(device, froxel_depth_layout, &[])?;
+        let froxel_depth_pipe =
+            create_compute_pipeline(device, froxel_depth_pipe_layout, FROXEL_DEPTH_DILATE_SPV)?;
+
         let froxel_inj_layout = create_layout(
             device,
             &[
@@ -247,21 +275,27 @@ impl PostProcessSystem {
                 b_samp(3),
                 b_samp(4),
                 b_store(5),
-                b_samp(6),
+                b_store(6),
                 b_ubo(7),
             ],
         )?;
-        let froxel_inj_pipe_layout = create_pipe_layout(
+        let froxel_inj_pipe_layout = create_pipe_layout(device, froxel_inj_layout, &[])?;
+        let froxel_inj_pipe =
+            create_compute_pipeline(device, froxel_inj_pipe_layout, FROXEL_INJECT_SPV)?;
+
+        let froxel_temp_layout =
+            create_layout(device, &[b_ubo(0), b_store(1), b_samp(2), b_store(3)])?;
+        let froxel_temp_pipe_layout = create_pipe_layout(
             device,
-            froxel_inj_layout,
+            froxel_temp_layout,
             &[vk::PushConstantRange {
                 stage_flags: vk::ShaderStageFlags::COMPUTE,
                 offset: 0,
                 size: 4,
             }],
         )?;
-        let froxel_inj_pipe =
-            create_compute_pipeline(device, froxel_inj_pipe_layout, FROXEL_INJECT_SPV)?;
+        let froxel_temp_pipe =
+            create_compute_pipeline(device, froxel_temp_pipe_layout, FROXEL_TEMPORAL_SPV)?;
 
         let froxel_int_layout = create_layout(device, &[b_store(0), b_store(1)])?;
         let froxel_int_pipe_layout = create_pipe_layout(device, froxel_int_layout, &[])?;
@@ -322,14 +356,22 @@ impl PostProcessSystem {
             alloc_set(device, pool, gtao_layout)?,
         ];
         let gtao_blur_set = alloc_set(device, pool, gtao_blur_layout)?;
+        let froxel_depth_sets = [
+            alloc_set(device, pool, froxel_depth_layout)?,
+            alloc_set(device, pool, froxel_depth_layout)?,
+        ];
         let froxel_inj_sets = [
+            alloc_set(device, pool, froxel_inj_layout)?,
+            alloc_set(device, pool, froxel_inj_layout)?,
+        ];
+        let froxel_temp_sets = [
             [
-                alloc_set(device, pool, froxel_inj_layout)?,
-                alloc_set(device, pool, froxel_inj_layout)?,
+                alloc_set(device, pool, froxel_temp_layout)?,
+                alloc_set(device, pool, froxel_temp_layout)?,
             ],
             [
-                alloc_set(device, pool, froxel_inj_layout)?,
-                alloc_set(device, pool, froxel_inj_layout)?,
+                alloc_set(device, pool, froxel_temp_layout)?,
+                alloc_set(device, pool, froxel_temp_layout)?,
             ],
         ];
         let froxel_int_sets = [
@@ -385,6 +427,8 @@ impl PostProcessSystem {
             linear_sampler,
             ao_raw,
             ao_blur,
+            froxel_max_depth,
+            froxel_curr,
             froxel_raw,
             froxel_integrated,
             taa_history,
@@ -402,10 +446,18 @@ impl PostProcessSystem {
             gtao_blur_pipe_layout,
             gtao_blur_pipe,
             gtao_blur_set,
+            froxel_depth_layout,
+            froxel_depth_pipe_layout,
+            froxel_depth_pipe,
+            froxel_depth_sets,
             froxel_inj_layout,
             froxel_inj_pipe_layout,
             froxel_inj_pipe,
             froxel_inj_sets,
+            froxel_temp_layout,
+            froxel_temp_pipe_layout,
+            froxel_temp_pipe,
+            froxel_temp_sets,
             froxel_int_layout,
             froxel_int_pipe_layout,
             froxel_int_pipe,
@@ -441,6 +493,8 @@ impl PostProcessSystem {
             taa_history_valid: false,
             froxel_ping: std::cell::Cell::new(0),
             froxel_history_valid: std::cell::Cell::new(false),
+            froxel_depth_initialized: std::cell::Cell::new(false),
+            froxel_curr_initialized: std::cell::Cell::new(false),
             froxel_raw_initialized: std::cell::Cell::new([false, false]),
             froxel_int_initialized: std::cell::Cell::new(false),
             dof_bokeh_initialized: false,
@@ -543,6 +597,8 @@ impl PostProcessSystem {
         let ao_raw_store = [img_store(self.ao_raw.view)];
         let ao_raw_samp = [img_samp(self.linear_sampler, self.ao_raw.view)];
         let ao_blur_store = [img_store(self.ao_blur.view)];
+        let frox_depth_store = [img_store(self.froxel_max_depth.view)];
+        let frox_curr_store = [img_store(self.froxel_curr.view)];
         let frox_raw_store_0 = [img_store(self.froxel_raw[0].view)];
         let frox_raw_store_1 = [img_store(self.froxel_raw[1].view)];
         let frox_raw_samp_0 = [img_samp(self.linear_sampler, self.froxel_raw[0].view)];
@@ -564,6 +620,17 @@ impl PostProcessSystem {
                 w_ubo(self.gtao_sets[i], 0, &f_buf),
                 w_samp(self.gtao_sets[i], 1, &depth_ro),
                 w_store(self.gtao_sets[i], 2, &ao_raw_store),
+                w_ubo(self.froxel_depth_sets[i], 0, &f_buf),
+                w_samp(self.froxel_depth_sets[i], 1, &depth_ro),
+                w_store(self.froxel_depth_sets[i], 2, &frox_depth_store),
+                w_ubo(self.froxel_inj_sets[i], 0, &f_buf),
+                w_ubo(self.froxel_inj_sets[i], 1, &a_buf),
+                w_samp(self.froxel_inj_sets[i], 2, &trans_samp),
+                w_samp(self.froxel_inj_sets[i], 3, &sky_samp),
+                w_samp(self.froxel_inj_sets[i], 4, &csm_samp),
+                w_store(self.froxel_inj_sets[i], 5, &frox_curr_store),
+                w_store(self.froxel_inj_sets[i], 6, &frox_depth_store),
+                w_ubo(self.froxel_inj_sets[i], 7, &s_buf),
                 w_ubo(self.exp_adapt_sets[i], 0, &f_buf),
                 w_ssbo(self.exp_adapt_sets[i], 1, &hist_ssbo),
                 w_ssbo(self.exp_adapt_sets[i], 2, &exp_ssbo),
@@ -573,21 +640,17 @@ impl PostProcessSystem {
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
 
-            for (ping, &inj_set) in self.froxel_inj_sets[i].iter().enumerate() {
+            for (ping, &temp_set) in self.froxel_temp_sets[i].iter().enumerate() {
                 let (dst_store, hist_samp) = if ping == 0 {
                     (&frox_raw_store_0, &frox_raw_samp_1)
                 } else {
                     (&frox_raw_store_1, &frox_raw_samp_0)
                 };
                 let fw = [
-                    w_ubo(inj_set, 0, &f_buf),
-                    w_ubo(inj_set, 1, &a_buf),
-                    w_samp(inj_set, 2, &trans_samp),
-                    w_samp(inj_set, 3, &sky_samp),
-                    w_samp(inj_set, 4, &csm_samp),
-                    w_store(inj_set, 5, dst_store),
-                    w_samp(inj_set, 6, hist_samp),
-                    w_ubo(inj_set, 7, &s_buf),
+                    w_ubo(temp_set, 0, &f_buf),
+                    w_store(temp_set, 1, &frox_curr_store),
+                    w_samp(temp_set, 2, hist_samp),
+                    w_store(temp_set, 3, dst_store),
                 ];
                 unsafe { device.update_descriptor_sets(&fw, &[]) };
             }
@@ -762,6 +825,123 @@ impl PostProcessSystem {
         let history_valid: u32 = u32::from(self.froxel_history_valid.get());
         let mut raw_init = self.froxel_raw_initialized.get();
 
+        // Pass 1: Downsample reversed-Z depth to 160x90 max distance + 3x3 max-depth dilation.
+        let (depth_old_layout, depth_src_stage, depth_src_access) =
+            if self.froxel_depth_initialized.get() {
+                (
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_STORAGE_READ,
+                )
+            } else {
+                (
+                    vk::ImageLayout::UNDEFINED,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                )
+            };
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.froxel_max_depth.image,
+            vk::ImageAspectFlags::COLOR,
+            depth_old_layout,
+            vk::ImageLayout::GENERAL,
+            depth_src_stage,
+            depth_src_access,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+        );
+        unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.froxel_depth_pipe);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.froxel_depth_pipe_layout,
+                0,
+                &[self.froxel_depth_sets[frame_idx]],
+                &[],
+            );
+            device.cmd_dispatch(
+                cmd,
+                FROXEL_EXTENT.width.div_ceil(8),
+                FROXEL_EXTENT.height.div_ceil(8),
+                1,
+            );
+        }
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.froxel_max_depth.image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::GENERAL,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_READ,
+        );
+        self.froxel_depth_initialized.set(true);
+
+        // Pass 2: Inject current-frame scattering & extinction into froxel_curr (depth-culled).
+        let (curr_old_layout, curr_src_stage, curr_src_access) =
+            if self.froxel_curr_initialized.get() {
+                (
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_STORAGE_READ,
+                )
+            } else {
+                (
+                    vk::ImageLayout::UNDEFINED,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                )
+            };
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.froxel_curr.image,
+            vk::ImageAspectFlags::COLOR,
+            curr_old_layout,
+            vk::ImageLayout::GENERAL,
+            curr_src_stage,
+            curr_src_access,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+        );
+        unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.froxel_inj_pipe);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.froxel_inj_pipe_layout,
+                0,
+                &[self.froxel_inj_sets[frame_idx]],
+                &[],
+            );
+            device.cmd_dispatch(
+                cmd,
+                FROXEL_EXTENT.width.div_ceil(8),
+                FROXEL_EXTENT.height.div_ceil(8),
+                FROXEL_EXTENT.depth,
+            );
+        }
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.froxel_curr.image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::GENERAL,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_READ,
+        );
+        self.froxel_curr_initialized.set(true);
+
+        // Pass 3: 3x3x3 AABB variance-clamped temporal accumulation into froxel_raw[ping].
         if !raw_init[prev] {
             cmd_image_barrier(
                 device,
@@ -804,18 +984,18 @@ impl PostProcessSystem {
             vk::AccessFlags2::SHADER_STORAGE_WRITE,
         );
         unsafe {
-            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.froxel_inj_pipe);
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.froxel_temp_pipe);
             device.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
-                self.froxel_inj_pipe_layout,
+                self.froxel_temp_pipe_layout,
                 0,
-                &[self.froxel_inj_sets[frame_idx][ping]],
+                &[self.froxel_temp_sets[frame_idx][ping]],
                 &[],
             );
             device.cmd_push_constants(
                 cmd,
-                self.froxel_inj_pipe_layout,
+                self.froxel_temp_pipe_layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
                 bytemuck::bytes_of(&history_valid),
@@ -1296,9 +1476,17 @@ impl PostProcessSystem {
             device.destroy_pipeline_layout(self.froxel_int_pipe_layout, None);
             device.destroy_descriptor_set_layout(self.froxel_int_layout, None);
 
+            device.destroy_pipeline(self.froxel_temp_pipe, None);
+            device.destroy_pipeline_layout(self.froxel_temp_pipe_layout, None);
+            device.destroy_descriptor_set_layout(self.froxel_temp_layout, None);
+
             device.destroy_pipeline(self.froxel_inj_pipe, None);
             device.destroy_pipeline_layout(self.froxel_inj_pipe_layout, None);
             device.destroy_descriptor_set_layout(self.froxel_inj_layout, None);
+
+            device.destroy_pipeline(self.froxel_depth_pipe, None);
+            device.destroy_pipeline_layout(self.froxel_depth_pipe_layout, None);
+            device.destroy_descriptor_set_layout(self.froxel_depth_layout, None);
 
             device.destroy_pipeline(self.gtao_blur_pipe, None);
             device.destroy_pipeline_layout(self.gtao_blur_pipe_layout, None);
@@ -1323,6 +1511,8 @@ impl PostProcessSystem {
         for img in &mut self.froxel_raw {
             img.destroy(device, allocator, budget);
         }
+        self.froxel_curr.destroy(device, allocator, budget);
+        self.froxel_max_depth.destroy(device, allocator, budget);
         self.ao_blur.destroy(device, allocator, budget);
         self.ao_raw.destroy(device, allocator, budget);
     }
@@ -1348,7 +1538,7 @@ fn create_ao_images(
         budget,
         "gtao_raw",
         half,
-        vk::Format::R8_UNORM,
+        vk::Format::R8G8B8A8_UNORM,
         usage,
         vk::ImageAspectFlags::COLOR,
         VramCategory::HdrTargets,
@@ -1359,7 +1549,7 @@ fn create_ao_images(
         budget,
         "gtao_blur",
         half,
-        vk::Format::R8_UNORM,
+        vk::Format::R8G8B8A8_UNORM,
         usage,
         vk::ImageAspectFlags::COLOR,
         VramCategory::HdrTargets,
@@ -1371,8 +1561,33 @@ fn create_froxel_images(
     device: &ash::Device,
     allocator: &mut Allocator,
     budget: &mut VramBudgetTracker,
-) -> Result<([GpuImage; 2], GpuImage), EngineError> {
+) -> Result<(GpuImage, GpuImage, [GpuImage; 2], GpuImage), EngineError> {
     let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
+    let max_depth = GpuImage::new(
+        device,
+        allocator,
+        budget,
+        "froxel_max_depth",
+        vk::Extent2D {
+            width: FROXEL_EXTENT.width,
+            height: FROXEL_EXTENT.height,
+        },
+        vk::Format::R32_SFLOAT,
+        vk::ImageUsageFlags::STORAGE,
+        vk::ImageAspectFlags::COLOR,
+        VramCategory::AtmosphereAndClouds,
+    )?;
+    let curr = GpuImage::new_3d(
+        device,
+        allocator,
+        budget,
+        "froxel_curr",
+        FROXEL_EXTENT,
+        vk::Format::R16G16B16A16_SFLOAT,
+        vk::ImageUsageFlags::STORAGE,
+        vk::ImageAspectFlags::COLOR,
+        VramCategory::AtmosphereAndClouds,
+    )?;
     let raw = [
         GpuImage::new_3d(
             device,
@@ -1408,7 +1623,7 @@ fn create_froxel_images(
         vk::ImageAspectFlags::COLOR,
         VramCategory::AtmosphereAndClouds,
     )?;
-    Ok((raw, integrated))
+    Ok((max_depth, curr, raw, integrated))
 }
 
 fn create_taa_images(

@@ -1,0 +1,78 @@
+#version 460
+
+#include "frame_constants.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, set = 0, binding = 1) readonly uniform image3D u_curr_vol;
+layout(set = 0, binding = 2) uniform sampler3D u_froxel_history;
+layout(rgba16f, set = 0, binding = 3) writeonly uniform image3D o_resolved_vol;
+
+layout(push_constant) uniform FroxelTemporalPush {
+    uint history_valid;
+} pc;
+
+const float FROXEL_NEAR = 1.0;
+const float FROXEL_FAR = 1200.0;
+
+void main() {
+    ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 size = imageSize(o_resolved_vol);
+    if (coord.x >= size.x || coord.y >= size.y || coord.z >= size.z) {
+        return;
+    }
+
+    vec4 curr = imageLoad(u_curr_vol, coord);
+    if (pc.history_valid == 1u) {
+        vec2 uv = (vec2(coord.xy) + 0.5) / vec2(size.xy);
+        float slice_t = (float(coord.z) + 0.5) / float(size.z);
+        float dist = FROXEL_NEAR * pow(FROXEL_FAR / FROXEL_NEAR, slice_t);
+
+        vec2 ndc = uv * 2.0 - 1.0;
+        vec4 far_pt = u_frame.inv_view_proj * vec4(ndc, 0.5, 1.0);
+        vec3 rd = normalize(far_pt.xyz / far_pt.w - u_frame.camera_pos_and_near.xyz);
+        vec3 world_pos = u_frame.camera_pos_and_near.xyz + rd * dist;
+
+        vec4 prev_clip = u_frame.prev_view_proj * vec4(world_pos, 1.0);
+        if (prev_clip.w > 1e-4) {
+            vec2 prev_uv = (prev_clip.xy / prev_clip.w) * 0.5 + 0.5;
+            vec3 cam_fwd = normalize(vec3(-u_frame.view[0][2], -u_frame.view[1][2], -u_frame.view[2][2]));
+            float cos_edge = max(dot(rd, cam_fwd), 0.35);
+            float prev_dist = prev_clip.w / cos_edge;
+            float prev_z = log(clamp(prev_dist, FROXEL_NEAR, FROXEL_FAR) / FROXEL_NEAR)
+                         / log(FROXEL_FAR / FROXEL_NEAR);
+
+            if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0
+                && prev_uv.y >= 0.0 && prev_uv.y <= 1.0
+                && prev_z >= 0.0 && prev_z <= 1.0) {
+                vec4 hist = texture(u_froxel_history, vec3(prev_uv, prev_z));
+
+                vec4 m1 = vec4(0.0);
+                vec4 m2 = vec4(0.0);
+                for (int dz = -1; dz <= 1; dz++) {
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dx = -1; dx <= 1; dx++) {
+                            ivec3 nc = clamp(coord + ivec3(dx, dy, dz), ivec3(0), size - ivec3(1));
+                            vec4 s = imageLoad(u_curr_vol, nc);
+                            m1 += s;
+                            m2 += s * s;
+                        }
+                    }
+                }
+                m1 /= 27.0;
+                m2 /= 27.0;
+                vec4 sigma = sqrt(max(m2 - m1 * m1, vec4(0.0)));
+                const float GAMMA = 1.25;
+                vec4 aabb_min = max(m1 - GAMMA * sigma, vec4(0.0));
+                vec4 aabb_max = m1 + GAMMA * sigma;
+                hist = clamp(hist, aabb_min, aabb_max);
+
+                float motion = max(length(prev_uv - uv), abs(prev_z - slice_t));
+                float blend = mix(0.12, 0.92, smoothstep(0.004, 0.055, motion));
+                curr = mix(hist, curr, blend);
+            }
+        }
+    }
+
+    imageStore(o_resolved_vol, coord, curr);
+}

@@ -256,6 +256,10 @@ impl TerrainSystem {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                 descriptor_count: 40,
             },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 4,
+            },
         ];
         let pool = unsafe {
             device.create_descriptor_pool(
@@ -355,7 +359,7 @@ impl TerrainSystem {
                 binding(
                     3,
                     vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                    vk::ShaderStageFlags::VERTEX,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                 ),
                 binding(
                     4,
@@ -410,6 +414,11 @@ impl TerrainSystem {
                 binding(
                     14,
                     vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ),
+                binding(
+                    15,
+                    vk::DescriptorType::STORAGE_BUFFER,
                     vk::ShaderStageFlags::FRAGMENT,
                 ),
             ],
@@ -1391,6 +1400,7 @@ impl TerrainSystem {
         ao_view: vk::ImageView,
         froxel_view: vk::ImageView,
         post_sampler: vk::Sampler,
+        sky_sh_buffer: vk::Buffer,
     ) {
         let csm_info = [vk::DescriptorImageInfo::default()
             .sampler(csm_sampler)
@@ -1404,6 +1414,10 @@ impl TerrainSystem {
             .sampler(post_sampler)
             .image_view(froxel_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let sh_buf = [vk::DescriptorBufferInfo::default()
+            .buffer(sky_sh_buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
         for i in 0..FRAMES_IN_FLIGHT {
             let s_buf = [vk::DescriptorBufferInfo::default()
                 .buffer(shadow_ubos[i].buffer)
@@ -1430,6 +1444,11 @@ impl TerrainSystem {
                     .dst_binding(10)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(&frox_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.draw_sets[i])
+                    .dst_binding(15)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&sh_buf),
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }

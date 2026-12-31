@@ -10,11 +10,7 @@ layout(set = 0, binding = 2) uniform sampler2D u_transmittance;
 layout(set = 0, binding = 3) uniform sampler2D u_sky_view;
 layout(set = 0, binding = 4) uniform sampler2DArray u_csm_array;
 layout(rgba16f, set = 0, binding = 5) writeonly uniform image3D o_raw_vol;
-layout(set = 0, binding = 6) uniform sampler3D u_froxel_history;
-
-layout(push_constant) uniform FroxelPush {
-    uint history_valid;
-} pc;
+layout(r32f, set = 0, binding = 6) readonly uniform image2D u_froxel_max_depth;
 
 const float FROXEL_NEAR = 1.0;
 const float FROXEL_FAR = 1200.0;
@@ -84,6 +80,17 @@ void main() {
     ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
     ivec3 size = imageSize(o_raw_vol);
     if (coord.x >= size.x || coord.y >= size.y || coord.z >= size.z) {
+        return;
+    }
+
+    float slice_near_t = float(coord.z) / float(size.z);
+    float slice_next_t = float(coord.z + 1) / float(size.z);
+    float slice_near_dist = FROXEL_NEAR * pow(FROXEL_FAR / FROXEL_NEAR, slice_near_t);
+    float slice_next_dist = FROXEL_NEAR * pow(FROXEL_FAR / FROXEL_NEAR, slice_next_t);
+    float slice_step = max(slice_next_dist - slice_near_dist, 0.1);
+    float tile_max_dist = imageLoad(u_froxel_max_depth, coord.xy).r;
+    if (slice_near_dist > tile_max_dist + slice_step * 2.0) {
+        imageStore(o_raw_vol, coord, vec4(0.0));
         return;
     }
 
@@ -204,26 +211,5 @@ void main() {
         * (1.0 - precip * 0.82);
     vec3 in_scatter = (direct_scatter + sky_amb * amb_mul) * density;
 
-    vec4 curr = vec4(in_scatter, density);
-    if (pc.history_valid == 1u) {
-        vec4 prev_clip = u_frame.prev_view_proj * vec4(world_pos, 1.0);
-        if (prev_clip.w > 1e-4) {
-            vec2 prev_uv = (prev_clip.xy / prev_clip.w) * 0.5 + 0.5;
-            vec3 cam_fwd = normalize(vec3(-u_frame.view[0][2], -u_frame.view[1][2], -u_frame.view[2][2]));
-            float cos_edge = max(dot(rd, cam_fwd), 0.35);
-            float prev_dist = prev_clip.w / cos_edge;
-            float prev_z = log(clamp(prev_dist, FROXEL_NEAR, FROXEL_FAR) / FROXEL_NEAR)
-                         / log(FROXEL_FAR / FROXEL_NEAR);
-            if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0
-                && prev_uv.y >= 0.0 && prev_uv.y <= 1.0
-                && prev_z >= 0.0 && prev_z <= 1.0) {
-                vec4 hist = texture(u_froxel_history, vec3(prev_uv, prev_z));
-                float uv_vel = length(prev_uv - uv);
-                float blend = mix(0.18, 0.85, smoothstep(0.004, 0.05, uv_vel));
-                curr = mix(hist, curr, blend);
-            }
-        }
-    }
-
-    imageStore(o_raw_vol, coord, curr);
+    imageStore(o_raw_vol, coord, vec4(in_scatter, density));
 }

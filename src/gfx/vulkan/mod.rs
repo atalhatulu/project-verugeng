@@ -281,6 +281,7 @@ impl VulkanRenderer {
             post.ao_blur.view,
             post.froxel_integrated.view,
             post.linear_sampler,
+            sky.sky_sh_buffer(),
         );
         terrain.attach_cloud_weather(
             &context.device,

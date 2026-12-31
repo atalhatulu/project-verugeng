@@ -1,0 +1,68 @@
+#version 460
+
+#include "frame_constants.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 1) uniform sampler2D u_depth;
+layout(r32f, set = 0, binding = 2) writeonly uniform image2D o_max_depth;
+
+const float FROXEL_NEAR = 1.0;
+const float FROXEL_FAR = 1200.0;
+
+shared float s_tile_max_dist[10][10];
+
+float compute_tile_max_dist(ivec2 tile_coord, ivec2 grid_size) {
+    ivec2 clamped = clamp(tile_coord, ivec2(0), grid_size - ivec2(1));
+    ivec2 depth_size = textureSize(u_depth, 0);
+    vec2 uv0 = vec2(clamped) / vec2(grid_size);
+    vec2 uv1 = vec2(clamped + ivec2(1)) / vec2(grid_size);
+
+    float min_d = 1.0;
+    for (int sy = 0; sy < 4; sy++) {
+        for (int sx = 0; sx < 4; sx++) {
+            vec2 t = (vec2(float(sx), float(sy)) + 0.5) * 0.25;
+            ivec2 px = clamp(ivec2(mix(uv0, uv1, t) * vec2(depth_size)), ivec2(0), depth_size - ivec2(1));
+            float d = texelFetch(u_depth, px, 0).r;
+            min_d = min(min_d, d);
+        }
+    }
+
+    if (min_d <= 1e-6) {
+        return FROXEL_FAR;
+    }
+
+    vec2 uv_c = (vec2(clamped) + 0.5) / vec2(grid_size);
+    vec2 ndc = uv_c * 2.0 - 1.0;
+    vec4 wp = u_frame.inv_view_proj * vec4(ndc, min_d, 1.0);
+    vec3 world_pos = wp.xyz / wp.w;
+    return clamp(length(world_pos - u_frame.camera_pos_and_near.xyz), FROXEL_NEAR, FROXEL_FAR);
+}
+
+void main() {
+    ivec2 grid_size = imageSize(o_max_depth);
+    ivec2 wg_origin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+
+    for (uint idx = gl_LocalInvocationIndex; idx < 100u; idx += 64u) {
+        int sx = int(idx % 10u);
+        int sy = int(idx / 10u);
+        s_tile_max_dist[sy][sx] = compute_tile_max_dist(wg_origin + ivec2(sx, sy), grid_size);
+    }
+    barrier();
+
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= grid_size.x || coord.y >= grid_size.y) {
+        return;
+    }
+
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    float max_dist = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            max_dist = max(max_dist, s_tile_max_dist[ly + 1 + dy][lx + 1 + dx]);
+        }
+    }
+
+    imageStore(o_max_depth, coord, vec4(max_dist, 0.0, 0.0, 0.0));
+}
