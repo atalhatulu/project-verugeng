@@ -964,10 +964,15 @@ void main() {
     shadow *= pom_shadow * sample_terrain_horizon_vis(v_world_pos, active_l);
     if (active_l.y > 0.05) {
         float t_cloud = (2200.0 - v_world_pos.y) / active_l.y;
-        vec2 wind = vec2(u_frame.resolution_and_time.z * 14.0, u_frame.resolution_and_time.z * 6.0);
-        vec2 cloud_uv = (v_world_pos.xz + active_l.xz * max(t_cloud, 0.0) + wind) * (1.0 / 16000.0);
-        float cloud_cov = clamp(texture(u_cloud_weather, cloud_uv).r + u_atmo.radii_km.w * 0.65, 0.0, 1.0);
-        shadow *= mix(1.0, 0.32, smoothstep(0.25, 0.85, cloud_cov));
+        float t_s = u_frame.resolution_and_time.z;
+        vec2 proj_xz = v_world_pos.xz + active_l.xz * max(t_cloud, 0.0);
+        vec2 uv_c1 = (proj_xz + vec2(t_s * 14.0, t_s * 6.0)) * (1.0 / 6500.0);
+        vec2 uv_c2 = (proj_xz + vec2(t_s * 22.0, -t_s * 9.0)) * (1.0 / 3200.0);
+        float c1 = texture(u_cloud_weather, uv_c1).r;
+        float c2 = texture(u_cloud_weather, uv_c2).g;
+        float cloud_cov = clamp(max(c1 * 0.88, c2 * 0.78) + u_atmo.radii_km.w * 0.55, 0.0, 1.0);
+        float cloud_sh = smoothstep(0.30, 0.82, cloud_cov) * smoothstep(0.05, 0.16, active_l.y);
+        shadow *= mix(1.0, 0.42, cloud_sh);
     }
     float r_cam = u_atmo.radii_km.x + max(v_world_pos.y * 0.001, 0.002);
     vec3 sun_t = texture(u_transmittance, transmittance_uv(r_cam, l.y)).rgb;
@@ -1142,10 +1147,10 @@ void main() {
         float rain_f = clamp(u_atmo.weather_and_season.y, 0.0, 1.0);
         float snow_f = clamp(u_atmo.weather_and_season.z, 0.0, 1.0);
         float precip = max(rain_f, snow_f);
-        float alt_att = exp(-max(v_world_pos.y - 180.0, 0.0) * mix(0.0011, 0.00072, precip));
-        float fade_start = mix(680.0, 440.0, precip);
-        float fade_rate = mix(0.00023, 0.00029, precip);
-        float far_fade = clamp(1.0 - exp(-max(dist - fade_start, 0.0) * fade_rate * alt_att), 0.0, mix(0.74, 0.84, precip));
+        float alt_att = exp(-max(v_world_pos.y - 195.0, 0.0) * mix(0.0055, 0.0012, precip));
+        float fade_start = mix(420.0, 380.0, precip);
+        float fade_rate = mix(0.00034, 0.00032, precip);
+        float far_fade = clamp(1.0 - exp(-max(dist - fade_start, 0.0) * fade_rate * alt_att), 0.0, mix(0.68, 0.84, precip));
         vec3 view_dir = -v;
         vec3 horizon = sample_sky(normalize(vec3(view_dir.x, max(view_dir.y, 0.025), view_dir.z)));
         horizon += vec3(0.007, 0.012, 0.026) * night;

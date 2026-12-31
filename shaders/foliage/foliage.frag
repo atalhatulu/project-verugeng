@@ -521,11 +521,16 @@ void main() {
     vec3 active_l = (l.y >= -0.02) ? l : normalize(-l);
     float shadow = sample_csm_shadow(v_world_pos, n, dist);
     if (active_l.y > 0.05) {
-        float time_s = u_frame.resolution_and_time.z;
         float t_cloud = (2200.0 - v_world_pos.y) / active_l.y;
-        vec2 wind = vec2(time_s * 14.0, time_s * 6.0);
-        vec2 cloud_uv = (v_world_pos.xz + active_l.xz * max(t_cloud, 0.0) + wind) * (1.0 / 16000.0);
-        shadow *= mix(1.0, 0.35, smoothstep(0.25, 0.85, clamp(texture(u_cloud_weather, cloud_uv).r + u_atmo.radii_km.w * 0.65, 0.0, 1.0)));
+        float t_s = u_frame.resolution_and_time.z;
+        vec2 proj_xz = v_world_pos.xz + active_l.xz * max(t_cloud, 0.0);
+        vec2 uv_c1 = (proj_xz + vec2(t_s * 14.0, t_s * 6.0)) * (1.0 / 6500.0);
+        vec2 uv_c2 = (proj_xz + vec2(t_s * 22.0, -t_s * 9.0)) * (1.0 / 3200.0);
+        float c1 = texture(u_cloud_weather, uv_c1).r;
+        float c2 = texture(u_cloud_weather, uv_c2).g;
+        float cloud_cov = clamp(max(c1 * 0.88, c2 * 0.78) + u_atmo.radii_km.w * 0.55, 0.0, 1.0);
+        float cloud_sh = smoothstep(0.30, 0.82, cloud_cov) * smoothstep(0.05, 0.16, active_l.y);
+        shadow *= mix(1.0, 0.45, cloud_sh);
     }
     shadow *= pom_self_shadow;
 

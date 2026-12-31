@@ -107,10 +107,11 @@ void main() {
     vec3 rd = normalize(far_pt.xyz / far_pt.w - u_frame.camera_pos_and_near.xyz);
     vec3 world_pos = u_frame.camera_pos_and_near.xyz + rd * dist;
 
-    // Two-component physical alpine aerial perspective: valley mist + Hillaire 2020 H_MIE=1200m air haze.
+    // Two-component physical alpine aerial perspective: valley mist (dense in valleys, crisp peaks) + Hillaire 2020 air haze.
     float fog_y = world_pos.y - u_atmo.tuning_a.y;
-    float valley_mist = 0.00011 * exp(-max(fog_y - 190.0, 0.0) * 0.0045);
-    float air_haze = 0.00015 * exp(-max(fog_y - 180.0, 0.0) / 1200.0);
+    float valley_dist = smoothstep(75.0, 260.0, dist);
+    float valley_mist = 0.00052 * valley_dist * exp(-max(fog_y - 195.0, 0.0) * 0.018);
+    float air_haze = 0.00012 * exp(-max(fog_y - 180.0, 0.0) / 1400.0);
     float density = valley_mist + air_haze;
 
     // 3D height-adaptive, domain-warped billowing mist plumes & peak-wrapping clouds.

@@ -457,12 +457,18 @@ void main() {
             reflected = mix(reflected, overcast_mist, refl_dist_matte * 0.38 * precip_w_top);
         }
 
-        // Sun specular glint modulated by CSM and cloud shadows.
+        // Sun specular glint modulated by CSM and two-scale soft cloud shadows.
+        float water_cloud_sh = 0.0;
         if (l.y > 0.05) {
             float t_cloud = (2200.0 - v_world_pos.y) / l.y;
-            vec2 wind = vec2(time_s * 14.0, time_s * 6.0);
-            vec2 cloud_uv = (v_world_pos.xz + l.xz * max(t_cloud, 0.0) + wind) * (1.0 / 16000.0);
-            shadow *= mix(1.0, 0.32, smoothstep(0.25, 0.85, clamp(texture(u_cloud_weather, cloud_uv).r + u_atmo.radii_km.w * 0.65, 0.0, 1.0)));
+            vec2 proj_xz = v_world_pos.xz + l.xz * max(t_cloud, 0.0);
+            vec2 uv_c1 = (proj_xz + vec2(time_s * 14.0, time_s * 6.0)) * (1.0 / 6500.0);
+            vec2 uv_c2 = (proj_xz + vec2(time_s * 22.0, -time_s * 9.0)) * (1.0 / 3200.0);
+            float c1 = texture(u_cloud_weather, uv_c1).r;
+            float c2 = texture(u_cloud_weather, uv_c2).g;
+            float cloud_cov = clamp(max(c1 * 0.88, c2 * 0.78) + u_atmo.radii_km.w * 0.55, 0.0, 1.0);
+            water_cloud_sh = smoothstep(0.30, 0.82, cloud_cov) * smoothstep(0.05, 0.16, l.y);
+            shadow *= mix(1.0, 0.35, water_cloud_sh);
         }
 
         vec3 h = normalize(l + v);
@@ -481,6 +487,7 @@ void main() {
         float refl_fresnel = clamp(fresnel * max(u_atmo.tuning_b.z, 0.0), 0.02, 0.96);
         float mist_refl_atten = mix(1.0, 0.55, local_fog);
         color = mix(refracted, reflected, refl_fresnel * mist_refl_atten) + sun_spec * mix(1.0, 0.08, precip_w_top) * mist_refl_atten;
+        color *= mix(1.0, 0.68, water_cloud_sh * sun_above * (1.0 - precip_w_top * 0.8));
         // Under overcast precipitation, pull lake saturation ~30% down toward cold steel grey-blue.
         if (precip_w_top > 0.001) {
             float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
