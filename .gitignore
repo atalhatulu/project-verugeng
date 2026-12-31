@@ -4,3 +4,5 @@
 .DS_Store
 *.swp
 *.swo
+# Downloaded via scripts/fetch_materials.py (Poly Haven CC0 2K PBR sets)
+/assets/materials/
