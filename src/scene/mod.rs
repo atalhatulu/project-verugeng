@@ -4,6 +4,7 @@ pub mod asset;
 pub mod atmosphere;
 pub mod buoyancy;
 pub mod camera;
+pub mod cloth;
 pub mod collision;
 pub mod presets;
 pub mod runtime;

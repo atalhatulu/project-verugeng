@@ -123,13 +123,18 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
         ScenePreset::ClothLab => {
             scene.water_sim_enabled = false;
             scene.water_lab_spawned = true;
-            let ground_y = scene.terrain_heights.sample_height_m(0.0, 260.0).max(scene.terrain.water_level_m + 2.0);
+            let ground_y = scene
+                .terrain_heights
+                .sample_height_m(0.0, 260.0)
+                .max(scene.terrain.water_level_m + 2.0);
             let base = glam::Vec3::new(0.0, ground_y, 260.0);
+            let obs_center = base + glam::Vec3::new(0.0, 2.2, 0.85);
+            let obs_half = glam::Vec3::splat(0.425);
 
             for (name, pos, scale) in [
                 ("cloth_post_left", base + glam::Vec3::new(-2.2, 2.0, 0.0), [0.25, 4.0, 0.25]),
                 ("cloth_post_right", base + glam::Vec3::new(2.2, 2.0, 0.0), [0.25, 4.0, 0.25]),
-                ("cloth_sheet", base + glam::Vec3::new(0.0, 2.8, 0.0), [4.2, 2.4, 0.08]),
+                ("cloth_obstacle", obs_center, (obs_half * 2.0).to_array()),
             ] {
                 let h = scene.runtime.create_entity(
                     name,
@@ -142,12 +147,25 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
                 );
                 scene.runtime.set_mesh(h, Some(PrimitiveKind::Cube));
             }
+            let mut cloth = crate::scene::cloth::ClothSim::new(
+                crate::scene::cloth::DEFAULT_CLOTH_W,
+                crate::scene::cloth::DEFAULT_CLOTH_H,
+                base + glam::Vec3::new(0.0, 3.85, 0.0),
+                4.2,
+                2.4,
+            );
+            cloth.obstacles.push(crate::scene::cloth::ClothBoxObstacle {
+                min: obs_center - obs_half,
+                max: obs_center + obs_half,
+                padding: 0.04,
+            });
+            scene.cloth_sim = Some(cloth);
             frame_camera(
                 scene,
-                base + glam::Vec3::new(0.0, 3.0, 8.5),
-                base + glam::Vec3::new(0.0, 2.5, 0.0),
+                base + glam::Vec3::new(4.2, 3.2, 6.2),
+                base + glam::Vec3::new(0.0, 2.4, 0.4),
             );
-            log::info!("cloth_lab initialized at ({:.1}, {:.1}, {:.1})", base.x, base.y, base.z);
+            log::info!("cloth_lab initialized at ({:.1}, {:.1}, {:.1}) with 24x24 XPBD cloth", base.x, base.y, base.z);
         }
         ScenePreset::WaterfallLab => {
             scene.water_sim_enabled = true;
@@ -234,6 +252,7 @@ mod tests {
         let mut cloth = SceneState::new(7);
         setup_preset(&mut cloth, ScenePreset::ClothLab);
         assert!(!cloth.water_sim_enabled);
+        assert!(cloth.cloth_sim.is_some());
         assert!(cloth.runtime.children_of(None).len() >= 3);
 
         let mut wf = SceneState::new(7);

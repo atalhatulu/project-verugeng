@@ -773,6 +773,7 @@ impl VulkanRenderer {
 
         self.sync.wait_for_current_frame(&self.context.device)?;
         let frame_idx = self.sync.current_frame;
+        self.meshes.update_cloth(frame_idx, scene.cloth_sim.as_ref());
         if scene.water_sim_enabled
             && let Some(bytes) = self.water.try_read_cascade_bytes(frame_idx)
         {

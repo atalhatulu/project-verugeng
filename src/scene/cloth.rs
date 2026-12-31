@@ -1,0 +1,436 @@
+//! Minimal zero-dependency XPBD cloth solver (24x24 grid, structural/shear/bending constraints, wind, box collision).
+
+use glam::Vec3;
+
+pub const DEFAULT_CLOTH_W: usize = 24;
+pub const DEFAULT_CLOTH_H: usize = 24;
+pub const DEFAULT_CLOTH_SUBSTEPS: usize = 6;
+
+const MAX_CLOTH_SPEED: f32 = 25.0;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClothBoxObstacle {
+    pub min: Vec3,
+    pub max: Vec3,
+    pub padding: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DistanceConstraint {
+    pub a: usize,
+    pub b: usize,
+    pub rest_len: f32,
+    pub compliance: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClothSim {
+    pub width: usize,
+    pub height: usize,
+    pub top_center: Vec3,
+    pub rest_height_m: f32,
+    pub positions: Vec<Vec3>,
+    pub prev_positions: Vec<Vec3>,
+    pub velocities: Vec<Vec3>,
+    pub inv_masses: Vec<f32>,
+    pub constraints: Vec<DistanceConstraint>,
+    pub obstacles: Vec<ClothBoxObstacle>,
+    pub wind_base: Vec3,
+    pub wind_gust_amp: f32,
+    pub gravity: Vec3,
+    pub damping: f32,
+    pub last_obstacle_hits: usize,
+}
+
+impl ClothSim {
+    pub fn new(
+        width: usize,
+        height: usize,
+        top_center: Vec3,
+        width_m: f32,
+        height_m: f32,
+    ) -> Self {
+        let w = width.max(2);
+        let h = height.max(2);
+        let n = w * h;
+        let dx = width_m / (w - 1) as f32;
+        let dy = height_m / (h - 1) as f32;
+
+        let mut positions = Vec::with_capacity(n);
+        let mut inv_masses = Vec::with_capacity(n);
+        for y in 0..h {
+            for x in 0..w {
+                let px = top_center.x - width_m * 0.5 + x as f32 * dx;
+                let py = top_center.y - y as f32 * dy;
+                positions.push(Vec3::new(px, py, top_center.z));
+                let pinned = y == 0 && (x == 0 || x == w - 1);
+                inv_masses.push(if pinned { 0.0 } else { 1.0 });
+            }
+        }
+        let prev_positions = positions.clone();
+        let velocities = vec![Vec3::ZERO; n];
+
+        let idx = |x: usize, y: usize| y * w + x;
+        let mut constraints = Vec::new();
+        let mut add = |a: usize, b: usize, compliance: f32| {
+            let rest_len = (positions[b] - positions[a]).length();
+            if rest_len > 1e-6 {
+                constraints.push(DistanceConstraint {
+                    a,
+                    b,
+                    rest_len,
+                    compliance,
+                });
+            }
+        };
+
+        // Structural (stretch), shear (diagonal), and skip-1 bending constraints.
+        for y in 0..h {
+            for x in 0..w {
+                if x + 1 < w {
+                    add(idx(x, y), idx(x + 1, y), 3e-4);
+                }
+                if y + 1 < h {
+                    add(idx(x, y), idx(x, y + 1), 3e-4);
+                }
+                if x + 1 < w && y + 1 < h {
+                    add(idx(x, y), idx(x + 1, y + 1), 8e-4);
+                    add(idx(x + 1, y), idx(x, y + 1), 8e-4);
+                }
+                if x + 2 < w {
+                    add(idx(x, y), idx(x + 2, y), 1.2e-2);
+                }
+                if y + 2 < h {
+                    add(idx(x, y), idx(x, y + 2), 1.2e-2);
+                }
+            }
+        }
+
+        Self {
+            width: w,
+            height: h,
+            top_center,
+            rest_height_m: height_m,
+            positions,
+            prev_positions,
+            velocities,
+            inv_masses,
+            constraints,
+            obstacles: Vec::new(),
+            wind_base: Vec3::new(0.4, 0.05, 4.2),
+            wind_gust_amp: 2.2,
+            gravity: Vec3::new(0.0, -9.81, 0.0),
+            damping: 0.02,
+            last_obstacle_hits: 0,
+        }
+    }
+
+    pub fn step(&mut self, time_sec: f32, dt_sec: f32, substeps: usize) {
+        let dt_clamped = dt_sec.clamp(1e-5, 0.05);
+        let steps = substeps.max(1);
+        let h = dt_clamped / steps as f32;
+        let h2 = h * h;
+        let n = self.positions.len();
+        let w = self.width;
+        let gh = self.height;
+        let mut lambdas = vec![0.0_f32; self.constraints.len()];
+        let mut aero_acc = vec![Vec3::ZERO; n];
+        self.last_obstacle_hits = 0;
+
+        for s in 0..steps {
+            let t = time_sec + s as f32 * h;
+            aero_acc.fill(Vec3::ZERO);
+
+            // 1. Aerodynamic wind force per triangle.
+            if self.wind_base.length_squared() > 1e-6 || self.wind_gust_amp.abs() > 1e-6 {
+                for y in 0..(gh - 1) {
+                    for x in 0..(w - 1) {
+                        let i00 = y * w + x;
+                        let i10 = i00 + 1;
+                        let i01 = i00 + w;
+                        let i11 = i01 + 1;
+                        for (a, b, c) in [(i00, i10, i11), (i00, i11, i01)] {
+                            let pa = self.positions[a];
+                            let pb = self.positions[b];
+                            let pc = self.positions[c];
+                            let cross = (pb - pa).cross(pc - pa);
+                            let double_area = cross.length();
+                            if double_area < 1e-6 {
+                                continue;
+                            }
+                            let n_tri = cross / double_area;
+                            let area = double_area * 0.5;
+                            let center = (pa + pb + pc) * (1.0 / 3.0);
+                            let gust = ((t * 2.1 + center.x * 0.8 + center.y * 0.5).sin() * 0.5 + 0.5)
+                                * self.wind_gust_amp;
+                            let wind = self.wind_base + Vec3::new(gust * 0.25, 0.0, gust);
+                            let avg_v = (self.velocities[a] + self.velocities[b] + self.velocities[c])
+                                * (1.0 / 3.0);
+                            let f = n_tri * (n_tri.dot(wind - avg_v) * area * 6.5);
+                            let share = f * (1.0 / 3.0);
+                            aero_acc[a] += share;
+                            aero_acc[b] += share;
+                            aero_acc[c] += share;
+                        }
+                    }
+                }
+            }
+
+            // 2. Semi-implicit prediction.
+            let damp = (1.0 - self.damping * h).clamp(0.0, 1.0);
+            for i in 0..n {
+                if self.inv_masses[i] <= 0.0 {
+                    continue;
+                }
+                self.prev_positions[i] = self.positions[i];
+                let mut v = self.velocities[i] + (self.gravity + aero_acc[i]) * h;
+                v = (v * damp).clamp_length_max(MAX_CLOTH_SPEED);
+                if v.is_finite() {
+                    self.velocities[i] = v;
+                    self.positions[i] += v * h;
+                } else {
+                    self.velocities[i] = Vec3::ZERO;
+                }
+            }
+
+            // 3. XPBD Gauss-Seidel distance constraints.
+            lambdas.fill(0.0);
+            for (ci, c) in self.constraints.iter().enumerate() {
+                let wa = self.inv_masses[c.a];
+                let wb = self.inv_masses[c.b];
+                let w_sum = wa + wb;
+                if w_sum <= 0.0 {
+                    continue;
+                }
+                let delta = self.positions[c.b] - self.positions[c.a];
+                let len = delta.length();
+                if len < 1e-6 || !len.is_finite() {
+                    continue;
+                }
+                let err = len - c.rest_len;
+                let alpha = c.compliance / h2;
+                let dl = -(err + alpha * lambdas[ci]) / (w_sum + alpha);
+                lambdas[ci] += dl;
+                let corr = (delta / len) * dl;
+                if corr.is_finite() {
+                    self.positions[c.a] -= corr * wa;
+                    self.positions[c.b] += corr * wb;
+                }
+            }
+
+            // 4. 3D box/pole collision projection.
+            for obs in &self.obstacles {
+                let pad = obs.padding.max(0.0);
+                let mn = obs.min - Vec3::splat(pad);
+                let mx = obs.max + Vec3::splat(pad);
+                for i in 0..n {
+                    if self.inv_masses[i] <= 0.0 {
+                        continue;
+                    }
+                    let p = self.positions[i];
+                    if p.x > mn.x
+                        && p.x < mx.x
+                        && p.y > mn.y
+                        && p.y < mx.y
+                        && p.z > mn.z
+                        && p.z < mx.z
+                    {
+                        let dx0 = p.x - mn.x;
+                        let dx1 = mx.x - p.x;
+                        let dy0 = p.y - mn.y;
+                        let dy1 = mx.y - p.y;
+                        let dz0 = p.z - mn.z;
+                        let dz1 = mx.z - p.z;
+                        let mut best = dx0;
+                        let mut np = Vec3::new(mn.x, p.y, p.z);
+                        if dx1 < best {
+                            best = dx1;
+                            np = Vec3::new(mx.x, p.y, p.z);
+                        }
+                        if dy0 < best {
+                            best = dy0;
+                            np = Vec3::new(p.x, mn.y, p.z);
+                        }
+                        if dy1 < best {
+                            best = dy1;
+                            np = Vec3::new(p.x, mx.y, p.z);
+                        }
+                        if dz0 < best {
+                            best = dz0;
+                            np = Vec3::new(p.x, p.y, mn.z);
+                        }
+                        if dz1 < best {
+                            np = Vec3::new(p.x, p.y, mx.z);
+                        }
+                        self.positions[i] = np;
+                        self.prev_positions[i] = self.prev_positions[i].lerp(np, 0.35);
+                        self.last_obstacle_hits += 1;
+                    }
+                }
+            }
+
+            // 5. Velocity update & NaN/explosion guard.
+            for i in 0..n {
+                if self.inv_masses[i] <= 0.0 {
+                    self.velocities[i] = Vec3::ZERO;
+                    continue;
+                }
+                let p = self.positions[i];
+                let prev = self.prev_positions[i];
+                if !p.is_finite() {
+                    self.positions[i] = prev;
+                    self.velocities[i] = Vec3::ZERO;
+                    continue;
+                }
+                let v = ((p - prev) / h).clamp_length_max(MAX_CLOTH_SPEED);
+                self.velocities[i] = if v.is_finite() { v } else { Vec3::ZERO };
+            }
+        }
+    }
+
+    pub fn write_double_sided_vertices(&self) -> Vec<([f32; 3], [f32; 3])> {
+        let n = self.positions.len();
+        let w = self.width;
+        let h = self.height;
+        let mut normals = vec![Vec3::ZERO; n];
+        for y in 0..(h - 1) {
+            for x in 0..(w - 1) {
+                let i00 = y * w + x;
+                let i10 = i00 + 1;
+                let i01 = i00 + w;
+                let i11 = i01 + 1;
+                for (a, b, c) in [(i00, i10, i11), (i00, i11, i01)] {
+                    let fn_ = (self.positions[b] - self.positions[a])
+                        .cross(self.positions[c] - self.positions[a]);
+                    normals[a] += fn_;
+                    normals[b] += fn_;
+                    normals[c] += fn_;
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let nr = normals[i].normalize_or(Vec3::Z);
+            out.push((self.positions[i].to_array(), nr.to_array()));
+        }
+        for i in 0..n {
+            let nr = -normals[i].normalize_or(Vec3::Z);
+            out.push((self.positions[i].to_array(), nr.to_array()));
+        }
+        out
+    }
+
+    pub fn build_double_sided_indices(width: usize, height: usize) -> Vec<u32> {
+        let n = (width * height) as u32;
+        let mut idx = Vec::with_capacity((width - 1) * (height - 1) * 12);
+        for y in 0..(height - 1) {
+            for x in 0..(width - 1) {
+                let i00 = (y * width + x) as u32;
+                let i10 = i00 + 1;
+                let i01 = i00 + width as u32;
+                let i11 = i01 + 1;
+                // Front
+                idx.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+                // Back (reversed winding)
+                idx.extend_from_slice(&[n + i00, n + i11, n + i10, n + i00, n + i01, n + i11]);
+            }
+        }
+        idx
+    }
+
+    /// Returns `(center_sag_m, mean_z_disp_m, max_vel, nan_count)` for telemetry.
+    pub fn stats(&self) -> (f32, f32, f32, usize) {
+        let mid_top = (self.height / 2) * self.width + self.width / 2;
+        let rest_y = self.top_center.y - (self.height / 2) as f32 / (self.height - 1) as f32 * self.rest_height_m;
+        let center_sag = rest_y - self.positions[mid_top].y;
+        let mean_z = self
+            .positions
+            .iter()
+            .map(|p| p.z - self.top_center.z)
+            .sum::<f32>()
+            / self.positions.len().max(1) as f32;
+        let max_v = self
+            .velocities
+            .iter()
+            .map(|v| v.length())
+            .fold(0.0_f32, f32::max);
+        let nans = self
+            .positions
+            .iter()
+            .filter(|p| !p.is_finite())
+            .count();
+        (center_sag, mean_z, max_v, nans)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_corners_stay_fixed_while_center_sags_under_gravity() {
+        let mut cloth = ClothSim::new(16, 16, Vec3::new(0.0, 4.0, 0.0), 4.0, 2.0);
+        cloth.wind_base = Vec3::ZERO;
+        cloth.wind_gust_amp = 0.0;
+        let p0 = cloth.positions[0];
+        let pr = cloth.positions[cloth.width - 1];
+        for i in 0..90 {
+            cloth.step(i as f32 / 60.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
+        }
+        assert!((cloth.positions[0] - p0).length() < 1e-6);
+        assert!((cloth.positions[cloth.width - 1] - pr).length() < 1e-6);
+        let (sag, _, _, nans) = cloth.stats();
+        assert_eq!(nans, 0);
+        assert!(sag > 0.05, "expected center sag > 0.05m, got {sag}");
+    }
+
+    #[test]
+    fn wind_field_deflects_cloth_along_wind_direction() {
+        let mut cloth = ClothSim::new(16, 16, Vec3::new(0.0, 4.0, 0.0), 4.0, 2.0);
+        cloth.wind_base = Vec3::new(0.0, 0.0, 6.0);
+        cloth.wind_gust_amp = 1.5;
+        for i in 0..90 {
+            cloth.step(i as f32 / 60.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
+        }
+        let (_, mean_z, max_v, nans) = cloth.stats();
+        assert_eq!(nans, 0);
+        assert!(mean_z > 0.25, "expected positive wind deflection, got {mean_z}");
+        assert!(max_v <= MAX_CLOTH_SPEED + 1e-3);
+    }
+
+    #[test]
+    fn box_collision_prevents_penetration_without_nan() {
+        let mut cloth = ClothSim::new(16, 16, Vec3::new(0.0, 4.0, 0.0), 4.0, 2.0);
+        cloth.wind_base = Vec3::new(0.0, 0.0, 8.0);
+        let obs = ClothBoxObstacle {
+            min: Vec3::new(-0.5, 2.0, 0.35),
+            max: Vec3::new(0.5, 3.5, 1.25),
+            padding: 0.03,
+        };
+        cloth.obstacles.push(obs);
+        for i in 0..90 {
+            cloth.step(i as f32 / 60.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
+        }
+        for p in &cloth.positions {
+            assert!(p.is_finite());
+            let inside = p.x > obs.min.x
+                && p.x < obs.max.x
+                && p.y > obs.min.y
+                && p.y < obs.max.y
+                && p.z > obs.min.z
+                && p.z < obs.max.z;
+            assert!(!inside, "cloth node penetrated obstacle: {p:?}");
+        }
+    }
+
+    #[test]
+    fn bending_constraint_stays_stable_at_24x24() {
+        let mut cloth = ClothSim::new(24, 24, Vec3::new(0.0, 4.0, 0.0), 4.2, 2.4);
+        for i in 0..120 {
+            cloth.step(i as f32 / 60.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
+        }
+        let (_, _, max_v, nans) = cloth.stats();
+        assert_eq!(nans, 0);
+        assert!(max_v.is_finite() && max_v < MAX_CLOTH_SPEED + 1e-3);
+    }
+}

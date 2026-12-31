@@ -365,6 +365,19 @@ impl VerugengApp {
                 t.post_ms,
                 t.total_gpu_ms
             );
+            if let Some(cloth) = self.scene.cloth_sim.as_ref() {
+                let (sag, mean_z, max_v, nans) = cloth.stats();
+                log::info!(
+                    "cloth_lab telemetry: nodes={}x{} sag={:.3}m wind_z={:.3}m hits={} max_vel={:.2}m/s nan={}",
+                    cloth.width,
+                    cloth.height,
+                    sag,
+                    mean_z,
+                    cloth.last_obstacle_hits,
+                    max_v,
+                    nans
+                );
+            }
             if self.scene.water_lab_mode {
                 let (c0_y, total_y) = self.scene.fft_water_grid.amplitude_stats();
                 let sg = self

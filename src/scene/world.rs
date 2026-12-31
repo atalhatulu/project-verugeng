@@ -492,6 +492,7 @@ pub struct SceneState {
         crate::scene::buoyancy::FloatingBody,
     )>,
     pub fft_water_grid: crate::scene::buoyancy::FftDisplacementGrid,
+    pub cloth_sim: Option<crate::scene::cloth::ClothSim>,
     pub tree_lab_mode: bool,
     pub lab: LabInspectorState,
     pub dof_enabled: bool,
@@ -557,6 +558,7 @@ impl SceneState {
             fft_water_grid: crate::scene::buoyancy::FftDisplacementGrid::new_flat(
                 128, 240.0, 195.0, 1.0,
             ),
+            cloth_sim: None,
             tree_lab_mode: false,
             lab: LabInspectorState::default(),
             dof_enabled: false,
@@ -1134,6 +1136,13 @@ impl SceneState {
                     },
                 );
             }
+        }
+        if let Some(cloth) = self.cloth_sim.as_mut() {
+            cloth.step(
+                self.elapsed_sec as f32,
+                dt_f,
+                crate::scene::cloth::DEFAULT_CLOTH_SUBSTEPS,
+            );
         }
         if self.orbit_auto_enabled {
             let hours_delta = dt * self.time_speed_multiplier() * (24.0 / GAME_DAY_SECONDS);

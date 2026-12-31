@@ -12,6 +12,7 @@ use crate::gfx::vulkan::image::GpuImage;
 use crate::gfx::vulkan::pipeline::create_shader_module;
 use crate::gfx::vulkan::sync::{FRAMES_IN_FLIGHT, cmd_image_barrier_range};
 use crate::scene::asset::PrimitiveKind;
+use crate::scene::cloth::{ClothSim, DEFAULT_CLOTH_H, DEFAULT_CLOTH_W};
 use crate::scene::runtime::RuntimeScene;
 
 const PRIMITIVE_VERT_SPV: &[u8] =
@@ -104,6 +105,10 @@ pub struct PrimitiveMeshSystem {
     cube: PrimitiveBuffers,
     sphere: PrimitiveBuffers,
     plane: PrimitiveBuffers,
+    cloth_vb: [GpuBuffer; FRAMES_IN_FLIGHT],
+    cloth_ib: GpuBuffer,
+    cloth_index_count: u32,
+    cloth_max_index_count: u32,
     pool: vk::DescriptorPool,
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
@@ -329,10 +334,47 @@ impl PrimitiveMeshSystem {
         let shadow_pipeline =
             create_shadow_mesh_pipeline(device, shadow_pipeline_layout, depth_format)?;
 
+        let max_cloth_verts = (2 * DEFAULT_CLOTH_W * DEFAULT_CLOTH_H) as u64;
+        let cloth_vb = [
+            GpuBuffer::new_host_visible(
+                device,
+                allocator,
+                budget,
+                "cloth_vb_0",
+                max_cloth_verts * std::mem::size_of::<MeshVertex>() as u64,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                VramCategory::Misc,
+            )?,
+            GpuBuffer::new_host_visible(
+                device,
+                allocator,
+                budget,
+                "cloth_vb_1",
+                max_cloth_verts * std::mem::size_of::<MeshVertex>() as u64,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                VramCategory::Misc,
+            )?,
+        ];
+        let cloth_indices = ClothSim::build_double_sided_indices(DEFAULT_CLOTH_W, DEFAULT_CLOTH_H);
+        let mut cloth_ib = GpuBuffer::new_host_visible(
+            device,
+            allocator,
+            budget,
+            "cloth_ib",
+            std::mem::size_of_val(cloth_indices.as_slice()) as u64,
+            vk::BufferUsageFlags::INDEX_BUFFER,
+            VramCategory::Misc,
+        )?;
+        cloth_ib.write_slice(&cloth_indices)?;
+
         Ok(Self {
             cube,
             sphere,
             plane,
+            cloth_vb,
+            cloth_ib,
+            cloth_index_count: 0,
+            cloth_max_index_count: cloth_indices.len() as u32,
             pool,
             set_layout,
             pipeline_layout,
@@ -346,6 +388,25 @@ impl PrimitiveMeshSystem {
             shadow_sets,
             shadow_pipeline,
         })
+    }
+
+    pub fn update_cloth(&mut self, frame_idx: usize, cloth: Option<&ClothSim>) {
+        let Some(sim) = cloth else {
+            self.cloth_index_count = 0;
+            return;
+        };
+        if sim.width != DEFAULT_CLOTH_W || sim.height != DEFAULT_CLOTH_H {
+            self.cloth_index_count = 0;
+            return;
+        }
+        let raw = sim.write_double_sided_vertices();
+        let verts: Vec<MeshVertex> = raw
+            .into_iter()
+            .map(|(pos, normal)| MeshVertex { pos, normal })
+            .collect();
+        if self.cloth_vb[frame_idx].write_slice(&verts).is_ok() {
+            self.cloth_index_count = self.cloth_max_index_count;
+        }
     }
 
     fn buffers_for(&self, kind: PrimitiveKind) -> &PrimitiveBuffers {
@@ -365,7 +426,7 @@ impl PrimitiveMeshSystem {
         runtime: &RuntimeScene,
         updated_csm: [bool; CSM_CASCADE_COUNT],
     ) {
-        if runtime.iter_meshes().next().is_none() {
+        if runtime.iter_meshes().next().is_none() && self.cloth_index_count == 0 {
             return;
         }
         let extent = vk::Extent2D {
@@ -453,6 +514,33 @@ impl PrimitiveMeshSystem {
                     device.cmd_bind_index_buffer(cmd, bufs.ib.buffer, 0, vk::IndexType::UINT32);
                     device.cmd_draw_indexed(cmd, bufs.index_count, 1, 0, 0, 0);
                 }
+                if self.cloth_index_count > 0 {
+                    let push = ShadowMeshPush {
+                        model: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                        cascade_index: cascade as u32,
+                        _pad: [0; 3],
+                    };
+                    device.cmd_push_constants(
+                        cmd,
+                        self.shadow_pipeline_layout,
+                        vk::ShaderStageFlags::VERTEX,
+                        0,
+                        bytemuck::bytes_of(&push),
+                    );
+                    device.cmd_bind_vertex_buffers(
+                        cmd,
+                        0,
+                        &[self.cloth_vb[frame_idx].buffer],
+                        &[0],
+                    );
+                    device.cmd_bind_index_buffer(
+                        cmd,
+                        self.cloth_ib.buffer,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    device.cmd_draw_indexed(cmd, self.cloth_index_count, 1, 0, 0, 0);
+                }
                 device.cmd_end_rendering(cmd);
             }
             cmd_image_barrier_range(
@@ -486,7 +574,7 @@ impl PrimitiveMeshSystem {
         use_editor_light: bool,
         wireframe: bool,
     ) {
-        if runtime.iter_meshes().next().is_none() {
+        if runtime.iter_meshes().next().is_none() && self.cloth_index_count == 0 {
             return;
         }
         let extent = color_target.extent;
@@ -524,7 +612,7 @@ impl PrimitiveMeshSystem {
         white_bg: bool,
         wireframe: bool,
     ) {
-        if runtime.iter_meshes().next().is_none() {
+        if runtime.iter_meshes().next().is_none() && self.cloth_index_count == 0 {
             return;
         }
         let color_att = [vk::RenderingAttachmentInfo::default()
@@ -627,6 +715,34 @@ impl PrimitiveMeshSystem {
                 device.cmd_bind_index_buffer(cmd, bufs.ib.buffer, 0, vk::IndexType::UINT32);
                 device.cmd_draw_indexed(cmd, bufs.index_count, 1, 0, 0, 0);
             }
+            if self.cloth_index_count > 0 {
+                let push = MeshPush {
+                    model: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    normal_col0: [1.0, 0.0, 0.0, flags as f32],
+                    normal_col1: [0.0, 1.0, 0.0, 0.0],
+                    normal_col2: [0.0, 0.0, 1.0, 0.0],
+                };
+                device.cmd_push_constants(
+                    cmd,
+                    self.pipeline_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    bytemuck::bytes_of(&push),
+                );
+                device.cmd_bind_vertex_buffers(
+                    cmd,
+                    0,
+                    &[self.cloth_vb[frame_idx].buffer],
+                    &[0],
+                );
+                device.cmd_bind_index_buffer(
+                    cmd,
+                    self.cloth_ib.buffer,
+                    0,
+                    vk::IndexType::UINT32,
+                );
+                device.cmd_draw_indexed(cmd, self.cloth_index_count, 1, 0, 0, 0);
+            }
             device.cmd_end_rendering(cmd);
         }
     }
@@ -640,6 +756,10 @@ impl PrimitiveMeshSystem {
         self.cube.destroy(device, allocator, budget);
         self.sphere.destroy(device, allocator, budget);
         self.plane.destroy(device, allocator, budget);
+        for vb in &mut self.cloth_vb {
+            vb.destroy(device, allocator, budget);
+        }
+        self.cloth_ib.destroy(device, allocator, budget);
         unsafe {
             if self.hdr_wire != self.hdr_solid {
                 device.destroy_pipeline(self.hdr_wire, None);
