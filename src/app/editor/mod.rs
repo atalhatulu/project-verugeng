@@ -361,6 +361,7 @@ impl EditorState {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EditorActions {
     pub enter_play: bool,
+    pub stop_play: bool,
     pub reload_shaders: bool,
     pub take_screenshot: bool,
     pub quit_requested: bool,
@@ -395,11 +396,17 @@ pub fn draw_editor_ui(
                         .corner_radius(egui::CornerRadius::same(12))
                         .inner_margin(egui::Margin::symmetric(12, 5))
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new("Playing — Press ESC for Editor")
-                                    .size(11.5)
-                                    .color(theme::TEXT_PRIMARY),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Playing — ESC releases mouse")
+                                        .size(11.5)
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                if widgets::action_button(ui, "Stop", false, 48.0).clicked() {
+                                    editor.runtime.play_state = PlayState::Editing;
+                                    actions.stop_play = true;
+                                }
+                            });
                         });
                 });
         }

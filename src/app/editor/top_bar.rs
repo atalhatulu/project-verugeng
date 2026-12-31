@@ -294,6 +294,7 @@ pub fn draw_top_bar(
                             TransportIcon::Stop => {
                                 editor.runtime.play_state = PlayState::Editing;
                                 scene.time_speed_index = 0;
+                                actions.stop_play = true;
                                 editor.push_log("Simulation reset.");
                             }
                         }

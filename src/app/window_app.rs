@@ -460,13 +460,12 @@ impl ApplicationHandler for VerugengApp {
                             self.scene.show_tuning_menu = false;
                         } else if self.scene.show_menu {
                             self.scene.show_menu = false;
-                        } else {
-                            self.editor.editor_mode = true;
-                            self.set_cursor_lock(false);
                         }
                     }
                     KeyAction::ToggleCursorLock => {
-                        self.set_cursor_lock(!self.input.cursor_locked);
+                        if !self.editor.editor_mode {
+                            self.set_cursor_lock(!self.input.cursor_locked);
+                        }
                     }
                     KeyAction::ToggleMenu => {
                         self.scene.show_menu = !self.scene.show_menu;
@@ -616,7 +615,10 @@ impl ApplicationHandler for VerugengApp {
                     }
                     return;
                 }
-                if self.input.on_mouse_button(button, state) {
+                if self.input.on_mouse_button(button, state)
+                    && !self.editor.editor_mode
+                    && self.editor.runtime.play_state == crate::app::editor::PlayState::Playing
+                {
                     self.set_cursor_lock(true);
                 }
             }
@@ -792,6 +794,7 @@ impl ApplicationHandler for VerugengApp {
                         labels: &labels,
                     };
 
+                    let mut defer_unlock_cursor = false;
                     let mut defer_lock_cursor = false;
                     let egui_data = if let (Some(w), Some(ew)) =
                         (self.window.as_ref(), self.egui_winit.as_mut())
@@ -818,6 +821,12 @@ impl ApplicationHandler for VerugengApp {
                         if editor_actions.enter_play {
                             self.editor.editor_mode = false;
                             defer_lock_cursor = true;
+                        }
+                        if editor_actions.stop_play {
+                            self.editor.editor_mode = true;
+                            self.editor.runtime.play_state = crate::app::editor::PlayState::Editing;
+                            defer_unlock_cursor = true;
+                            defer_lock_cursor = false;
                         }
                         if editor_actions.reload_shaders
                             && let Err(err) = renderer.reload_shaders()
@@ -876,7 +885,9 @@ impl ApplicationHandler for VerugengApp {
                         self.fps_frames = 0;
                         self.fps_timer = Instant::now();
                     }
-                    if defer_lock_cursor {
+                    if defer_unlock_cursor {
+                        self.set_cursor_lock(false);
+                    } else if defer_lock_cursor {
                         self.set_cursor_lock(true);
                     }
                 }

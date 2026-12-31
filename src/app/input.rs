@@ -152,7 +152,7 @@ impl InputState {
     }
 
     pub fn on_mouse_motion(&mut self, dx: f64, dy: f64) {
-        if self.cursor_locked || self.right_mouse_down || self.left_mouse_down {
+        if self.cursor_locked || self.right_mouse_down {
             self.mouse_delta.0 += dx as f32;
             self.mouse_delta.1 += dy as f32;
         }
