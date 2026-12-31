@@ -503,6 +503,9 @@ pub struct SceneState {
     )>,
     pub fft_water_grid: crate::scene::buoyancy::FftDisplacementGrid,
     pub cloth_sim: Option<crate::scene::cloth::ClothSim>,
+    pub cloth_projectile_handles: Vec<crate::scene::runtime::EntityHandle>,
+    pub camera_rig: crate::scene::camera_script::CameraRig,
+    pub in_play_mode: bool,
     pub tree_lab_mode: bool,
     pub lab: LabInspectorState,
     pub dof_enabled: bool,
@@ -570,6 +573,18 @@ impl SceneState {
                 128, 240.0, 195.0, 1.0,
             ),
             cloth_sim: None,
+            cloth_projectile_handles: Vec::new(),
+            camera_rig: {
+                let mut rig = crate::scene::camera_script::CameraRig::default();
+                rig.ensure_default_camera(
+                    glam::Vec3::new(0.0, 290.0, 420.0),
+                    0.0,
+                    -12.0_f32.to_radians(),
+                    60.0,
+                );
+                rig
+            },
+            in_play_mode: false,
             tree_lab_mode: false,
             lab: LabInspectorState::default(),
             dof_enabled: false,
@@ -1011,6 +1026,7 @@ impl SceneState {
 
     pub fn enter_play_mode(&mut self) -> (SceneState, Option<String>) {
         let snapshot = self.clone();
+        self.in_play_mode = true;
         let warning = if let Some((_h, pos, yaw)) = self.runtime.find_player_start() {
             self.camera.position = pos;
             self.camera.yaw_rad = yaw;
@@ -1024,8 +1040,15 @@ impl SceneState {
                 self.camera.snap_to_ground(gy);
             }
             None
+        } else if let Some(cam) = self.camera_rig.active_node().cloned() {
+            self.camera.position = cam.position;
+            self.camera.yaw_rad = cam.yaw_rad;
+            self.camera.pitch_rad = cam.pitch_rad;
+            self.camera.fov_y_rad = cam.fov_y_deg.clamp(25.0, 110.0).to_radians();
+            self.camera.mode = crate::scene::camera::MovementMode::Flying;
+            None
         } else {
-            Some("Warning: No PlayerStart in scene; starting from editor camera.".to_string())
+            Some("Warning: No Main Camera or PlayerStart in scene; starting from editor camera.".to_string())
         };
         (snapshot, warning)
     }
@@ -1211,6 +1234,60 @@ impl SceneState {
                 dt_f,
                 crate::scene::cloth::DEFAULT_CLOTH_SUBSTEPS,
             );
+            let want = cloth.projectiles.len();
+            while self.cloth_projectile_handles.len() > want {
+                if let Some(h) = self.cloth_projectile_handles.pop() {
+                    self.runtime.delete_entity(h);
+                }
+            }
+            while self.cloth_projectile_handles.len() < want {
+                let h = self.runtime.create_entity(
+                    "cloth_ball",
+                    None,
+                    crate::scene::asset::TransformData::default(),
+                );
+                self.runtime
+                    .set_mesh(h, Some(crate::scene::asset::PrimitiveKind::Sphere));
+                self.cloth_projectile_handles.push(h);
+            }
+            for (h, proj) in self
+                .cloth_projectile_handles
+                .iter()
+                .zip(cloth.projectiles.iter())
+            {
+                let d = proj.radius * 2.0;
+                self.runtime.set_local_transform(
+                    *h,
+                    crate::scene::asset::TransformData {
+                        position: proj.pos.to_array(),
+                        rotation_deg: [0.0; 3],
+                        scale: [d, d, d],
+                    },
+                );
+            }
+        }
+        if self.camera_rig.script_playing && self.camera_rig.active_camera_id.is_some() {
+            let mut entities: Vec<(String, glam::Vec3)> = self
+                .floating_bodies
+                .iter()
+                .map(|(_, name, b)| (name.clone(), b.position))
+                .collect();
+            for (h, _kind, wm) in self.runtime.iter_meshes() {
+                if let Some(name) = self.runtime.names.get(h.index as usize) {
+                    entities.push((name.clone(), wm.w_axis.truncate()));
+                }
+            }
+            let ctx = crate::scene::camera_script::CameraScriptCtx {
+                entities: &entities,
+            };
+            if let Some((pos, yaw, pitch, fov_rad)) = self.camera_rig.step(&ctx, dt_f)
+                && self.in_play_mode
+            {
+                self.camera.position = pos;
+                self.camera.yaw_rad = yaw;
+                self.camera.pitch_rad = pitch;
+                self.camera.fov_y_rad = fov_rad;
+            }
         }
         if self.orbit_auto_enabled {
             let hours_delta = dt * self.time_speed_multiplier() * (24.0 / GAME_DAY_SECONDS);

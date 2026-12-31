@@ -9,6 +9,7 @@ use crate::scene::world::SceneState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScenePreset {
+    EmptyScene,
     WaterLab,
     Sea5x5,
     ClothLab,
@@ -18,6 +19,7 @@ pub enum ScenePreset {
 impl ScenePreset {
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
+            "empty_scene" => Some(Self::EmptyScene),
             "water_lab" => Some(Self::WaterLab),
             "sea_5x5" => Some(Self::Sea5x5),
             "cloth_lab" => Some(Self::ClothLab),
@@ -28,6 +30,7 @@ impl ScenePreset {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::EmptyScene => "empty_scene",
             Self::WaterLab => "water_lab",
             Self::Sea5x5 => "sea_5x5",
             Self::ClothLab => "cloth_lab",
@@ -139,6 +142,62 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
     let wl = 0.0_f32;
 
     match preset {
+        ScenePreset::EmptyScene => {
+            reset_empty_studio(scene);
+            let floor = scene.runtime.create_entity(
+                "studio_floor",
+                None,
+                TransformData {
+                    position: [0.0, 0.0, 0.0],
+                    rotation_deg: [0.0; 3],
+                    scale: [14.0, 1.0, 14.0],
+                },
+            );
+            scene.runtime.set_mesh(floor, Some(PrimitiveKind::Plane));
+            let marker = scene.runtime.create_entity(
+                "center_marker",
+                None,
+                TransformData {
+                    position: [0.0, 0.5, 0.0],
+                    rotation_deg: [0.0; 3],
+                    scale: [1.0, 1.0, 1.0],
+                },
+            );
+            scene.runtime.set_mesh(marker, Some(PrimitiveKind::Cube));
+
+            scene.camera_rig.clear();
+            let cam_id = scene.camera_rig.add_camera(
+                "Main Script Cam",
+                glam::Vec3::new(0.0, 2.8, 7.0),
+                0.0,
+                -0.25,
+                60.0,
+                crate::scene::camera_script::CameraScript::Orbit {
+                    target: glam::Vec3::new(0.0, 0.8, 0.0),
+                    radius: 7.0,
+                    height: 2.8,
+                    speed_rad_s: 0.6,
+                    angle_rad: 0.0,
+                },
+            );
+            scene.camera_rig.set_active(Some(cam_id));
+            scene.camera_rig.script_playing = true;
+            if scene.in_play_mode {
+                frame_camera(
+                    scene,
+                    glam::Vec3::new(0.0, 2.8, 7.0),
+                    glam::Vec3::new(0.0, 0.8, 0.0),
+                );
+            } else {
+                // Editor overview camera so the floating Main Script Cam gizmo is clearly visible.
+                frame_camera(
+                    scene,
+                    glam::Vec3::new(6.5, 5.2, 9.5),
+                    glam::Vec3::new(0.0, 1.2, 1.5),
+                );
+            }
+            log::info!("empty_scene initialized with scripted Orbit camera (id={cam_id})");
+        }
         ScenePreset::WaterLab => {
             reset_water_basin(scene, basin_center, wl, -12.0, true);
             for (name, body) in [
@@ -361,6 +420,15 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
             );
         }
     }
+    if !matches!(preset, ScenePreset::EmptyScene) {
+        scene.camera_rig.clear();
+        scene.camera_rig.ensure_default_camera(
+            scene.camera.position,
+            scene.camera.yaw_rad,
+            scene.camera.pitch_rad,
+            scene.camera.fov_y_rad.to_degrees(),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -380,6 +448,9 @@ mod tests {
 
         let wl = vec!["verugeng".into(), "--scene=water_lab".into()];
         assert_eq!(ScenePreset::parse_cli_args(&wl), Some(ScenePreset::WaterLab));
+
+        let es = vec!["verugeng".into(), "--scene=empty_scene".into()];
+        assert_eq!(ScenePreset::parse_cli_args(&es), Some(ScenePreset::EmptyScene));
 
         let bad = vec!["verugeng".into(), "--scene=unknown".into()];
         assert_eq!(ScenePreset::parse_cli_args(&bad), None);

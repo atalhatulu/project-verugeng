@@ -437,3 +437,208 @@ pub fn draw_cloth_lab_panel(ui: &mut egui::Ui, scene: &mut SceneState) {
         );
     });
 }
+
+/// Floating translucent Cloth Lab sandbox HUD shown directly in `--play --scene=cloth_lab`.
+pub fn draw_cloth_play_hud(ctx: &egui::Context, scene: &mut SceneState) {
+    use crate::scene::cloth::{ClothPinMode, ClothTool};
+    let cam_pos = scene.camera.position;
+    let cam_fwd = scene.camera.forward();
+    let Some(cloth) = scene.cloth_sim.as_mut() else {
+        return;
+    };
+    egui::Area::new(egui::Id::new("cloth_lab_play_hud"))
+        .fixed_pos(Pos2::new(14.0, 56.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(bg_overlay())
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(232.0);
+                    ui.label(
+                        egui::RichText::new("Cloth Lab Sandbox")
+                            .size(12.0)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new("LMB Tool (Drag on cloth)")
+                            .size(10.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for (tool, lbl) in [
+                            (ClothTool::GrabPull, "Grab & Pull"),
+                            (ClothTool::KnifeCut, "Knife Cut"),
+                            (ClothTool::ThrowBall, "Throw Ball"),
+                        ] {
+                            if ui.selectable_label(cloth.active_tool == tool, lbl).clicked() {
+                                cloth.active_tool = tool;
+                            }
+                        }
+                    });
+                    if ui.small_button("Throw Sphere").clicked() {
+                        cloth.throw_projectile(
+                            cam_pos + cam_fwd * 0.8,
+                            cam_fwd * 12.0 + glam::Vec3::new(0.0, 1.5, 0.0),
+                            0.38,
+                        );
+                    }
+                    ui.separator();
+                    ui.add(egui::Slider::new(&mut cloth.wind_base.z, -10.0..=15.0).text("Wind Z"));
+                    ui.add(egui::Slider::new(&mut cloth.wind_gust_amp, 0.0..=8.0).text("Gust"));
+                    ui.add(
+                        egui::Slider::new(&mut cloth.wind_turbulence, 0.0..=3.0).text("Turbulence"),
+                    );
+                    ui.add(egui::Slider::new(&mut cloth.tear_ratio, 1.1..=3.0).text("Tear Ratio"));
+                    ui.add(egui::Slider::new(&mut cloth.damping, 0.0..=0.2).text("Damping"));
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        for (mode, lbl) in [
+                            (ClothPinMode::TwoCorners, "2 Corners"),
+                            (ClothPinMode::TopEdge, "Top Edge"),
+                            (ClothPinMode::Drape, "Drape"),
+                        ] {
+                            if ui.selectable_label(cloth.pin_mode == mode, lbl).clicked() {
+                                cloth.set_pin_mode(mode);
+                            }
+                        }
+                    });
+                    if ui.small_button("Reset Cloth").clicked() {
+                        cloth.reset();
+                    }
+                    let (sag, _, _, _) = cloth.stats();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "sag {sag:.2}m | hits {} | torn {} | balls {}",
+                            cloth.last_obstacle_hits,
+                            cloth.torn_count,
+                            cloth.projectiles.len()
+                        ))
+                        .size(10.0)
+                        .color(TEXT_MUTED),
+                    );
+                });
+        });
+}
+
+pub fn draw_camera_script_panel(ui: &mut egui::Ui, scene: &mut SceneState) {
+    use crate::scene::camera_script::CameraScript;
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Camera Script Rig")
+            .size(11.5)
+            .color(TEXT_PRIMARY),
+    )
+    .default_open(scene.camera_rig.active_camera_id.is_some())
+    .show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if ui.small_button("Add Camera").clicked() {
+                let name = format!("Cam {}", scene.camera_rig.nodes.len() + 1);
+                let id = scene.camera_rig.add_camera(
+                    name,
+                    scene.camera.position,
+                    scene.camera.yaw_rad,
+                    scene.camera.pitch_rad,
+                    scene.camera.fov_y_rad.to_degrees(),
+                    CameraScript::Static,
+                );
+                scene.camera_rig.set_active(Some(id));
+            }
+            let play_lbl = if scene.camera_rig.script_playing {
+                "Stop Script"
+            } else {
+                "Play Script"
+            };
+            if ui.small_button(play_lbl).clicked() {
+                scene.camera_rig.script_playing = !scene.camera_rig.script_playing;
+            }
+            ui.checkbox(&mut scene.camera_rig.auto_make_main, "Auto Main");
+        });
+
+        let mut next_active = scene.camera_rig.active_camera_id;
+        ui.horizontal_wrapped(|ui| {
+            for node in &scene.camera_rig.nodes {
+                let lbl = if node.active {
+                    format!("[Main] {}", node.name)
+                } else {
+                    node.name.clone()
+                };
+                if ui
+                    .selectable_label(next_active == Some(node.id), lbl)
+                    .clicked()
+                {
+                    next_active = Some(node.id);
+                }
+            }
+        });
+        if next_active != scene.camera_rig.active_camera_id {
+            scene.camera_rig.set_active(next_active);
+        }
+
+        if let Some(node) = scene.camera_rig.active_node_mut() {
+            ui.add(egui::Slider::new(&mut node.fov_y_deg, 25.0..=110.0).text("FOV"));
+            let cur_lbl = node.script.label();
+            ui.horizontal_wrapped(|ui| {
+                for lbl in ["Static", "Orbit", "FollowBody", "Path"] {
+                    if ui.selectable_label(cur_lbl == lbl, lbl).clicked() && cur_lbl != lbl {
+                        node.script = match lbl {
+                            "Orbit" => CameraScript::Orbit {
+                                target: glam::Vec3::new(0.0, 0.8, 0.0),
+                                radius: 7.0,
+                                height: 2.8,
+                                speed_rad_s: 0.6,
+                                angle_rad: 0.0,
+                            },
+                            "FollowBody" => CameraScript::FollowBody {
+                                entity_name: "center_marker".into(),
+                                offset: glam::Vec3::new(0.0, 2.5, 6.0),
+                                smoothing: 5.0,
+                            },
+                            "Path" => CameraScript::Path {
+                                points: vec![
+                                    node.position,
+                                    node.position + glam::Vec3::new(6.0, 0.0, 0.0),
+                                    node.position + glam::Vec3::new(6.0, 2.0, -6.0),
+                                ],
+                                speed_m_s: 2.5,
+                                loop_mode: true,
+                                progress: 0.0,
+                            },
+                            _ => CameraScript::Static,
+                        };
+                    }
+                }
+            });
+            match &mut node.script {
+                CameraScript::Orbit {
+                    radius,
+                    height,
+                    speed_rad_s,
+                    ..
+                } => {
+                    ui.add(egui::Slider::new(radius, 1.0..=40.0).text("Radius"));
+                    ui.add(egui::Slider::new(height, -5.0..=20.0).text("Height"));
+                    ui.add(egui::Slider::new(speed_rad_s, -3.0..=3.0).text("Speed"));
+                }
+                CameraScript::FollowBody {
+                    entity_name,
+                    smoothing,
+                    ..
+                } => {
+                    ui.text_edit_singleline(entity_name);
+                    ui.add(egui::Slider::new(smoothing, 0.5..=20.0).text("Smooth"));
+                }
+                CameraScript::Path {
+                    speed_m_s,
+                    loop_mode,
+                    ..
+                } => {
+                    ui.add(egui::Slider::new(speed_m_s, 0.0..=15.0).text("Speed"));
+                    ui.checkbox(loop_mode, "Loop");
+                }
+                CameraScript::Static => {}
+            }
+        }
+    });
+}

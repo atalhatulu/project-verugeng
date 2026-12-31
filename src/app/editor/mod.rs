@@ -652,6 +652,13 @@ impl EngineChromeState {
         if let Some(preset) = crate::scene::presets::ScenePreset::from_name(&asset.name) {
             scene.active_preset = Some(preset);
             crate::scene::presets::setup_preset(scene, preset);
+        } else {
+            scene.camera_rig.ensure_default_camera(
+                scene.camera.position,
+                scene.camera.yaw_rad,
+                scene.camera.pitch_rad,
+                scene.camera.fov_y_rad.to_degrees(),
+            );
         }
         self.selected_entity = None;
         let mut tab = SceneTab::new(asset.name.clone(), Some(path.to_string()), mode);
@@ -691,6 +698,7 @@ impl GizmoMode {
 pub struct RuntimeOverlayState {
     pub play_state: PlayState,
     pub live_sim: bool,
+    pub watchdog_paused: bool,
     pub mouse_locked: bool,
     pub perspective_menu_open: bool,
     pub gizmo_mode: GizmoMode,
@@ -988,6 +996,35 @@ pub fn draw_editor_ui(
                             });
                         });
                 });
+        }
+        if editor.runtime.watchdog_paused {
+            egui::Area::new(egui::Id::new("low_fps_watchdog_banner"))
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 52.0])
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgba_unmultiplied(72, 22, 22, 230))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(235, 95, 85)))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Low FPS Watchdog (<4 FPS) — Simulation Paused")
+                                        .size(11.5)
+                                        .color(egui::Color32::from_rgb(255, 225, 220)),
+                                );
+                                if ui.small_button("Resume").clicked() {
+                                    editor.runtime.watchdog_paused = false;
+                                    editor.runtime.play_state = PlayState::Playing;
+                                    actions.resume_play = true;
+                                }
+                            });
+                        });
+                });
+        }
+        if scene.cloth_sim.is_some() {
+            workbench::draw_cloth_play_hud(&ctx, scene);
         }
         if scene.water_debug_mode > 0 {
             workbench::draw_buoyancy_points_overlay(&ctx, scene, ctx.content_rect());

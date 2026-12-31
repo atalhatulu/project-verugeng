@@ -142,7 +142,8 @@ pub fn run_windowed(
                 scene.water_lab_mode = true;
                 scene.water_sim_enabled = water_sim_cli.unwrap_or(true);
             }
-            crate::scene::presets::ScenePreset::ClothLab => {
+            crate::scene::presets::ScenePreset::ClothLab
+            | crate::scene::presets::ScenePreset::EmptyScene => {
                 scene.water_lab_mode = false;
                 scene.water_sim_enabled = water_sim_cli.unwrap_or(false);
             }
@@ -238,6 +239,8 @@ pub fn run_windowed(
     let mut app = VerugengApp {
         config,
         smoke_frames,
+        low_fps_streak: 0,
+        cloth_lmb_down: false,
         screenshot_path,
         dump_heightmap_path,
         camera_override,
@@ -296,6 +299,8 @@ pub fn run_windowed(
 struct VerugengApp {
     config: EngineConfig,
     smoke_frames: Option<u32>,
+    low_fps_streak: u32,
+    cloth_lmb_down: bool,
     screenshot_path: Option<PathBuf>,
     dump_heightmap_path: Option<PathBuf>,
     camera_override: Option<([f32; 3], f32, f32)>,
@@ -366,6 +371,18 @@ impl VerugengApp {
                 t.post_ms,
                 t.total_gpu_ms
             );
+            if let Some(node) = self.scene.camera_rig.active_node() {
+                log::info!(
+                    "camera_rig telemetry: id={} name={} script={} playing={} pos=({:.2},{:.2},{:.2})",
+                    node.id,
+                    node.name,
+                    node.script.label(),
+                    self.scene.camera_rig.script_playing,
+                    node.position.x,
+                    node.position.y,
+                    node.position.z
+                );
+            }
             if let Some(cloth) = self.scene.cloth_sim.as_ref() {
                 let (sag, mean_z, max_v, nans) = cloth.stats();
                 log::info!(
@@ -677,6 +694,25 @@ impl ApplicationHandler for VerugengApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.on_cursor_moved(position.x, position.y);
+                if self.cloth_lmb_down
+                    && !self.egui_ctx.egui_wants_pointer_input()
+                    && let Some(sz) = self.window.as_ref().map(|w| w.inner_size())
+                    && let Some(cloth) = self.scene.cloth_sim.as_mut()
+                {
+                    let (ro, rd) = screen_ray(
+                        &self.scene.camera,
+                        (position.x as f32, position.y as f32),
+                        sz.width as f32,
+                        sz.height as f32,
+                    );
+                    match cloth.active_tool {
+                        crate::scene::cloth::ClothTool::GrabPull => cloth.update_grab(ro, rd),
+                        crate::scene::cloth::ClothTool::KnifeCut => {
+                            let _ = cloth.cut_near_ray(ro, rd, 0.35);
+                        }
+                        crate::scene::cloth::ClothTool::ThrowBall => {}
+                    }
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let lines = match delta {
@@ -808,6 +844,39 @@ impl ApplicationHandler for VerugengApp {
                     self.editor.chrome.selected_entity =
                         pick_mesh_at_cursor(&self.scene, (cx, cy), sz.width as f32, sz.height as f32);
                 }
+                if self.scene.cloth_sim.is_some()
+                    && button == winit::event::MouseButton::Left
+                    && !self.egui_ctx.egui_wants_pointer_input()
+                    && let Some(sz) = self.window.as_ref().map(|w| w.inner_size())
+                {
+                    let (cx, cy) = self.input.cursor_pos;
+                    let (ro, rd) =
+                        screen_ray(&self.scene.camera, (cx, cy), sz.width as f32, sz.height as f32);
+                    if let Some(cloth) = self.scene.cloth_sim.as_mut() {
+                        if state == winit::event::ElementState::Pressed {
+                            self.cloth_lmb_down = true;
+                            match cloth.active_tool {
+                                crate::scene::cloth::ClothTool::GrabPull => {
+                                    let _ = cloth.begin_grab(ro, rd);
+                                }
+                                crate::scene::cloth::ClothTool::KnifeCut => {
+                                    let _ = cloth.cut_near_ray(ro, rd, 0.35);
+                                }
+                                crate::scene::cloth::ClothTool::ThrowBall => {
+                                    cloth.throw_projectile(
+                                        ro + rd * 0.6,
+                                        rd * 12.0 + glam::Vec3::new(0.0, 1.5, 0.0),
+                                        0.38,
+                                    );
+                                }
+                            }
+                        } else {
+                            self.cloth_lmb_down = false;
+                            cloth.end_grab();
+                        }
+                    }
+                    return;
+                }
                 if self.input.on_mouse_button(button, state)
                     && !self.editor.editor_mode
                     && self.editor.runtime.play_state == crate::app::editor::PlayState::Playing
@@ -852,6 +921,31 @@ impl ApplicationHandler for VerugengApp {
                 let sim_active = !self.editor.editor_mode
                     || self.editor.runtime.play_state == crate::app::editor::PlayState::Playing
                     || self.editor.runtime.live_sim;
+                if self.smoke_frames.is_none()
+                    && self.total_frames >= 12
+                    && !self.editor.is_paused()
+                    && sim_active
+                {
+                    if dt > 0.25 {
+                        self.low_fps_streak += 1;
+                        if self.low_fps_streak >= 3 {
+                            self.editor.runtime.watchdog_paused = true;
+                            self.editor.runtime.live_sim = false;
+                            if !self.editor.editor_mode {
+                                self.editor.runtime.play_state =
+                                    crate::app::editor::PlayState::Paused;
+                                self.set_cursor_lock(false);
+                            }
+                            self.low_fps_streak = 0;
+                            log::warn!(
+                                "Low FPS watchdog triggered (dt={:.3}s); simulation paused to prevent lockup",
+                                dt
+                            );
+                        }
+                    } else {
+                        self.low_fps_streak = 0;
+                    }
+                }
                 if !self.editor.is_paused() && sim_active {
                     let step = self.clock.advance(dt);
                     for _ in 0..step.steps {
@@ -1210,6 +1304,24 @@ struct OwnedMenuItem {
 
 fn on_off(v: bool) -> String {
     if v { "ON" } else { "OFF" }.to_string()
+}
+
+fn screen_ray(
+    cam: &crate::scene::camera::FreeCamera,
+    cursor: (f32, f32),
+    width: f32,
+    height: f32,
+) -> (glam::Vec3, glam::Vec3) {
+    let ndc_x = (2.0 * cursor.0 / width.max(1.0)) - 1.0;
+    let ndc_y = 1.0 - (2.0 * cursor.1 / height.max(1.0));
+    let tan_half_fov = (cam.fov_y_rad * 0.5).tan();
+    let aspect = width.max(1.0) / height.max(1.0);
+    let fwd = cam.forward();
+    let right = cam.right();
+    let up = right.cross(fwd).normalize_or(glam::Vec3::Y);
+    let dir = (fwd + right * (ndc_x * tan_half_fov * aspect) + up * (ndc_y * tan_half_fov))
+        .normalize_or(fwd);
+    (cam.position, dir)
 }
 
 fn pick_mesh_at_cursor(

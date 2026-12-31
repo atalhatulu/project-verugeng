@@ -15,6 +15,22 @@ pub enum ClothPinMode {
     Drape,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClothTool {
+    #[default]
+    GrabPull,
+    KnifeCut,
+    ThrowBall,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClothProjectile {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub radius: f32,
+    pub age: f32,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ClothBoxObstacle {
     pub min: Vec3,
@@ -56,6 +72,9 @@ pub struct ClothSim {
     pub gravity: Vec3,
     pub damping: f32,
     pub last_obstacle_hits: usize,
+    pub active_tool: ClothTool,
+    pub projectiles: Vec<ClothProjectile>,
+    pub grabbed: Option<(usize, f32, Vec3)>,
 }
 
 impl ClothSim {
@@ -148,6 +167,9 @@ impl ClothSim {
             gravity: Vec3::new(0.0, -9.81, 0.0),
             damping: 0.02,
             last_obstacle_hits: 0,
+            active_tool: ClothTool::GrabPull,
+            projectiles: Vec::new(),
+            grabbed: None,
         }
     }
 
@@ -207,6 +229,89 @@ impl ClothSim {
         self.tri_broken.fill(false);
         self.torn_count = 0;
         self.last_obstacle_hits = 0;
+        self.projectiles.clear();
+        self.grabbed = None;
+    }
+
+    pub fn throw_projectile(&mut self, pos: Vec3, vel: Vec3, radius: f32) {
+        if self.projectiles.len() >= 8 {
+            self.projectiles.remove(0);
+        }
+        self.projectiles.push(ClothProjectile {
+            pos,
+            vel,
+            radius: radius.clamp(0.15, 1.2),
+            age: 0.0,
+        });
+    }
+
+    pub fn begin_grab(&mut self, ray_orig: Vec3, ray_dir: Vec3) -> bool {
+        let dir = ray_dir.normalize_or(Vec3::NEG_Z);
+        let mut best: Option<(f32, usize, f32)> = None;
+        for (i, &p) in self.positions.iter().enumerate() {
+            if self.inv_masses[i] <= 0.0 {
+                continue;
+            }
+            let rel = p - ray_orig;
+            let t = rel.dot(dir);
+            if t < 0.1 {
+                continue;
+            }
+            let closest = ray_orig + dir * t;
+            let d = closest.distance(p);
+            if d <= 0.45 && best.is_none_or(|(bd, _, _)| d < bd) {
+                best = Some((d, i, t));
+            }
+        }
+        if let Some((_, idx, t)) = best {
+            self.grabbed = Some((idx, t, ray_orig + dir * t));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn update_grab(&mut self, ray_orig: Vec3, ray_dir: Vec3) {
+        if let Some((_, t, target)) = &mut self.grabbed {
+            let dir = ray_dir.normalize_or(Vec3::NEG_Z);
+            let next = ray_orig + dir * *t;
+            if next.is_finite() {
+                *target = next;
+            }
+        }
+    }
+
+    pub fn end_grab(&mut self) {
+        self.grabbed = None;
+    }
+
+    pub fn cut_near_ray(&mut self, ray_orig: Vec3, ray_dir: Vec3, radius: f32) -> usize {
+        let dir = ray_dir.normalize_or(Vec3::NEG_Z);
+        let mut newly = Vec::new();
+        for c in &mut self.constraints {
+            if c.broken || !c.is_tearable {
+                continue;
+            }
+            if self.inv_masses[c.a] <= 0.0 || self.inv_masses[c.b] <= 0.0 {
+                continue;
+            }
+            let mid = (self.positions[c.a] + self.positions[c.b]) * 0.5;
+            let t = (mid - ray_orig).dot(dir);
+            if t < 0.1 {
+                continue;
+            }
+            let closest = ray_orig + dir * t;
+            if closest.distance(mid) <= radius {
+                c.broken = true;
+                self.torn_count += 1;
+                newly.push((c.a, c.b));
+            }
+        }
+        let count = newly.len();
+        for (a, b) in newly {
+            self.mark_triangles_for_broken_edge(a, b);
+        }
+        count
     }
 
     fn mark_triangles_for_broken_edge(&mut self, a: usize, b: usize) {
@@ -321,6 +426,15 @@ impl ClothSim {
                 }
             }
 
+            // 2b. Interactive grab pull.
+            if let Some((gi, _, target)) = self.grabbed
+                && gi < n
+                && self.inv_masses[gi] > 0.0
+                && target.is_finite()
+            {
+                self.positions[gi] = self.positions[gi].lerp(target, 0.65);
+            }
+
             // 3. XPBD Gauss-Seidel distance constraints + capped tearing.
             lambdas.fill(0.0);
             newly_broken.clear();
@@ -417,6 +531,37 @@ impl ClothSim {
                 }
             }
 
+            // 4b. Thrown sphere projectile step & cloth collision.
+            for proj in &mut self.projectiles {
+                proj.age += h;
+                proj.vel.y += self.gravity.y * h;
+                proj.pos += proj.vel * h;
+                if proj.pos.y < proj.radius {
+                    proj.pos.y = proj.radius;
+                    proj.vel.y = -proj.vel.y * 0.45;
+                    proj.vel.x *= 0.85;
+                    proj.vel.z *= 0.85;
+                }
+                let r_pad = proj.radius + 0.04;
+                let r2 = r_pad * r_pad;
+                for i in 0..n {
+                    if self.inv_masses[i] <= 0.0 {
+                        continue;
+                    }
+                    let delta = self.positions[i] - proj.pos;
+                    let d2 = delta.length_squared();
+                    if d2 < r2 {
+                        let d = d2.sqrt();
+                        let n_dir = if d > 1e-4 { delta / d } else { Vec3::Z };
+                        let np = proj.pos + n_dir * r_pad;
+                        self.positions[i] = np;
+                        self.prev_positions[i] = self.prev_positions[i].lerp(np, 0.25);
+                        proj.vel -= n_dir * 0.08;
+                        self.last_obstacle_hits += 1;
+                    }
+                }
+            }
+
             // 5. Velocity update & NaN/explosion guard.
             for i in 0..n {
                 if self.inv_masses[i] <= 0.0 {
@@ -434,6 +579,7 @@ impl ClothSim {
                 self.velocities[i] = if v.is_finite() { v } else { Vec3::ZERO };
             }
         }
+        self.projectiles.retain(|p| p.age < 6.0 && p.pos.is_finite());
     }
 
     pub fn write_double_sided_vertices(&self) -> Vec<([f32; 3], [f32; 3])> {
@@ -660,5 +806,32 @@ mod tests {
         assert_eq!(nans, 0);
         assert!(max_v.is_finite() && max_v <= MAX_CLOTH_SPEED + 1e-3);
         assert!(cloth.positions[mid].y < y_before + 0.5);
+    }
+
+    #[test]
+    fn projectile_impacts_cloth_without_nan() {
+        let mut cloth = ClothSim::new(16, 16, Vec3::new(0.0, 4.0, 0.0), 4.0, 2.0);
+        cloth.throw_projectile(Vec3::new(0.0, 3.0, 1.5), Vec3::new(0.0, 0.5, -9.0), 0.45);
+        for i in 0..45 {
+            cloth.step(i as f32 / 60.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
+        }
+        let (_, _, _, nans) = cloth.stats();
+        assert_eq!(nans, 0);
+    }
+
+    #[test]
+    fn knife_cut_and_grab_pull_modify_cloth_cleanly() {
+        let mut cloth = ClothSim::new(16, 16, Vec3::new(0.0, 4.0, 0.0), 4.0, 2.0);
+        let cuts = cloth.cut_near_ray(Vec3::new(0.0, 3.0, 5.0), Vec3::NEG_Z, 0.45);
+        assert!(cuts > 0);
+        assert!(cloth.torn_count >= cuts);
+
+        let grabbed = cloth.begin_grab(Vec3::new(-1.0, 2.5, 5.0), Vec3::NEG_Z);
+        assert!(grabbed);
+        cloth.update_grab(Vec3::new(-1.0, 2.5, 5.0), Vec3::new(0.1, -0.1, -1.0));
+        cloth.step(0.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
+        cloth.end_grab();
+        let (_, _, _, nans) = cloth.stats();
+        assert_eq!(nans, 0);
     }
 }

@@ -575,6 +575,137 @@ fn draw_translation_gizmo(
     p.circle_filled(p0, 3.5, TEXT_PRIMARY);
 }
 
+fn draw_scene_camera_gizmos(ctx: &egui::Context, scene: &SceneState) {
+    if scene.camera_rig.nodes.is_empty() {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let vp_rect = egui::Rect::from_min_max(
+        egui::pos2(screen.left() + 240.0, screen.top() + 36.0),
+        egui::pos2(screen.right() - 290.0, screen.bottom() - 44.0),
+    );
+    if vp_rect.width() < 20.0 || vp_rect.height() < 20.0 {
+        return;
+    }
+    let center = screen.center();
+    let cam_pos = scene.camera.position;
+    let fwd = scene.camera.forward();
+    let right = scene.camera.right();
+    let up = right.cross(fwd).normalize_or_zero();
+    let focal = (screen.height() * 0.5) / (scene.camera.fov_y_rad * 0.5).tan().max(0.01);
+    let p = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("scene_camera_debug_gizmos"),
+        ))
+        .with_clip_rect(vp_rect);
+
+    for node in &scene.camera_rig.nodes {
+        if (node.position - cam_pos).length() < 0.35 {
+            continue;
+        }
+        let cp = node.pitch_rad.cos();
+        let cfwd = glam::Vec3::new(cp * node.yaw_rad.sin(), node.pitch_rad.sin(), -cp * node.yaw_rad.cos())
+            .normalize_or(glam::Vec3::NEG_Z);
+        let cright = cfwd.cross(glam::Vec3::Y).normalize_or(glam::Vec3::X);
+        let cup = cright.cross(cfwd).normalize_or(glam::Vec3::Y);
+
+        let (stroke_col, fill_col, label_col) = if node.active {
+            (
+                egui::Color32::from_rgba_unmultiplied(75, 215, 255, 215),
+                egui::Color32::from_rgba_unmultiplied(75, 215, 255, 38),
+                egui::Color32::from_rgb(130, 230, 255),
+            )
+        } else {
+            (
+                egui::Color32::from_rgba_unmultiplied(210, 215, 225, 140),
+                egui::Color32::from_rgba_unmultiplied(210, 215, 225, 22),
+                egui::Color32::from_rgb(200, 206, 216),
+            )
+        };
+        let stroke = egui::Stroke::new(if node.active { 1.6 } else { 1.1 }, stroke_col);
+        let proj = |w: glam::Vec3| project_world(w, cam_pos, fwd, right, up, focal, center);
+
+        // Camera body box (0.40 x 0.26 x 0.50 m)
+        let bx = 0.20_f32;
+        let by = 0.13_f32;
+        let bz_back = -0.35_f32;
+        let bz_front = 0.15_f32;
+        let o = node.position;
+        let body = [
+            o + cright * (-bx) + cup * (-by) + cfwd * bz_back,
+            o + cright * bx + cup * (-by) + cfwd * bz_back,
+            o + cright * bx + cup * by + cfwd * bz_back,
+            o + cright * (-bx) + cup * by + cfwd * bz_back,
+            o + cright * (-bx) + cup * (-by) + cfwd * bz_front,
+            o + cright * bx + cup * (-by) + cfwd * bz_front,
+            o + cright * bx + cup * by + cfwd * bz_front,
+            o + cright * (-bx) + cup * by + cfwd * bz_front,
+        ];
+        let bp: Vec<Option<egui::Pos2>> = body.iter().map(|&w| proj(w)).collect();
+        for (a, b) in [
+            (0, 1), (1, 2), (2, 3), (3, 0),
+            (4, 5), (5, 6), (6, 7), (7, 4),
+            (0, 4), (1, 5), (2, 6), (3, 7),
+        ] {
+            if let (Some(pa), Some(pb)) = (bp[a], bp[b]) {
+                p.line_segment([pa, pb], stroke);
+            }
+        }
+        // Translucent front & top faces
+        if let (Some(a), Some(b), Some(c), Some(d)) = (bp[4], bp[5], bp[6], bp[7]) {
+            p.add(egui::Shape::convex_polygon(vec![a, b, c, d], fill_col, egui::Stroke::NONE));
+        }
+
+        // Translucent frustum pyramid extending 1.5 m forward
+        let fdist = 1.5_f32;
+        let half_h = fdist * (node.fov_y_deg.to_radians() * 0.5).tan() * 0.45;
+        let half_w = half_h * 1.6;
+        let f_center = o + cfwd * fdist;
+        let fr = [
+            f_center + cright * (-half_w) + cup * (-half_h),
+            f_center + cright * half_w + cup * (-half_h),
+            f_center + cright * half_w + cup * half_h,
+            f_center + cright * (-half_w) + cup * half_h,
+        ];
+        let apex = proj(o + cfwd * bz_front);
+        let fp: Vec<Option<egui::Pos2>> = fr.iter().map(|&w| proj(w)).collect();
+        if let (Some(a), Some(b), Some(c), Some(d)) = (fp[0], fp[1], fp[2], fp[3]) {
+            p.add(egui::Shape::convex_polygon(vec![a, b, c, d], fill_col, egui::Stroke::NONE));
+            p.line_segment([a, b], stroke);
+            p.line_segment([b, c], stroke);
+            p.line_segment([c, d], stroke);
+            p.line_segment([d, a], stroke);
+            if let Some(ap) = apex {
+                p.line_segment([ap, a], stroke);
+                p.line_segment([ap, b], stroke);
+                p.line_segment([ap, c], stroke);
+                p.line_segment([ap, d], stroke);
+            }
+            // Top-up indicator triangle
+            let up_tip = proj(f_center + cup * (half_h + 0.28));
+            if let Some(ut) = up_tip {
+                p.add(egui::Shape::convex_polygon(vec![d, c, ut], fill_col, stroke));
+            }
+        }
+
+        if let Some(lbl_p) = proj(o + cup * 0.45) {
+            let text = if node.active {
+                format!("[Main] {}", node.name)
+            } else {
+                node.name.clone()
+            };
+            p.text(
+                lbl_p,
+                egui::Align2::CENTER_BOTTOM,
+                text,
+                egui::FontId::proportional(10.5),
+                label_col,
+            );
+        }
+    }
+}
+
 pub fn draw_runtime_viewport_overlay(
     ctx: &egui::Context,
     runtime: &mut RuntimeOverlayState,
@@ -583,6 +714,7 @@ pub fn draw_runtime_viewport_overlay(
     actions: &mut EditorActions,
 ) {
     draw_empty_scene_canvas(ctx, scene);
+    draw_scene_camera_gizmos(ctx, scene);
     draw_translation_gizmo(ctx, runtime, scene, selected);
     let left_offset = 240.0 + SPACE_SM;
     let right_offset = 290.0 + SPACE_SM;
