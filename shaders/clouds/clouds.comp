@@ -22,6 +22,10 @@ const float CLOUD_BOTTOM = 1500.0;
 const float CLOUD_TOP = 4200.0;
 const float WEATHER_SCALE = 1.0 / 16000.0;
 
+float remap(float v, float lo, float hi, float nlo, float nhi) {
+    return nlo + (v - lo) * (nhi - nlo) / max(hi - lo, 1e-5);
+}
+
 vec2 sky_view_uv(vec3 rd) {
     float azimuth = atan(rd.z, rd.x);
     if (azimuth < 0.0) {
@@ -41,11 +45,10 @@ float hg_phase(float cos_theta, float g) {
     return (1.0 - g2) / (4.0 * PI * pow(denom, 1.5));
 }
 
-float sample_cloud_density(vec3 p, float time_s, float dist_m) {
-    if (p.y < CLOUD_BOTTOM || p.y > CLOUD_TOP) {
+float sample_cloud_density(vec3 p, float h, float time_s, float dist_m, bool use_detail) {
+    if (h < 0.0 || h > 1.0) {
         return 0.0;
     }
-    float h = (p.y - CLOUD_BOTTOM) / (CLOUD_TOP - CLOUD_BOTTOM);
     // Multi-velocity wind shear so big fronts, small puffs, and 3D wisps move & morph independently.
     float cloud_t = time_s * max(u_atmo.tuning_b.x, 0.0);
     vec2 wind_macro = vec2(cloud_t * 18.0, cloud_t * 7.5);
@@ -65,36 +68,47 @@ float sample_cloud_density(vec3 p, float time_s, float dist_m) {
         return 0.0;
     }
 
-    // Soft rounded vertical height profile (flat stratus -> cumulus puffs -> towering anvils).
-    float h_max = mix(0.38, 1.0, cloud_type);
+    // Cumulus dome height taper (flat bases -> rounded tops -> towering anvils).
+    float h_max = mix(0.42, 1.0, cloud_type);
     float anvil = smoothstep(0.55, 0.85, h) * smoothstep(0.58, 0.95, cloud_type) * 0.18;
     float cov = clamp(coverage + anvil, 0.0, 1.0);
-    float h_grad = smoothstep(0.0, 0.08, h) * (1.0 - smoothstep(h_max * 0.68, h_max, h));
+    float h_grad = smoothstep(0.0, 0.12, h) * (1.0 - smoothstep(h_max * 0.55, h_max, h));
     if (h_grad <= 0.001) {
         return 0.0;
     }
 
-    vec3 shape_uv = (p + wind_morph) * 0.00028;
-    float shape = texture(u_shape_3d, shape_uv).r;
-    float d = clamp((shape - (1.0 - cov * 0.92)) / max(cov * 0.92, 0.05), 0.0, 1.0);
-    d *= h_grad;
+    vec3 shape_uv = (p + wind_morph) * 0.00058;
+    vec4 shape = texture(u_shape_3d, shape_uv);
+    float low_freq_fbm = dot(shape.gba, vec3(0.625, 0.25, 0.125));
+    float base_shape = clamp(remap(shape.r, -(1.0 - low_freq_fbm), 1.0, 0.0, 1.0), 0.0, 1.0);
+    float d = clamp(remap(base_shape * h_grad, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0);
 
-    if (d > 0.02) {
-        float detail_fade = 1.0 - smoothstep(4500.0, 18000.0, dist_m);
-        vec3 detail_uv = (p + wind_morph * 1.45) * 0.0014;
-        float detail = texture(u_detail_3d, detail_uv).r;
-        float erode_w = mix(0.28, 0.44, h) * detail_fade;
-        d = clamp(d - (1.0 - detail) * erode_w * (1.0 - d * 0.75), 0.0, 1.0);
+    if (use_detail && d > 0.01) {
+        float detail_fade = 1.0 - smoothstep(5000.0, 20000.0, dist_m);
+        vec3 detail_uv = (p + wind_morph * 1.45) * 0.0022;
+        vec3 detail = texture(u_detail_3d, detail_uv).rgb;
+        float high_freq_fbm = dot(detail, vec3(0.625, 0.25, 0.125));
+        float high_freq_mod = mix(high_freq_fbm, 1.0 - high_freq_fbm, clamp(h * 10.0, 0.0, 1.0));
+        d = clamp(remap(d, high_freq_mod * mix(0.26, 0.46, h) * detail_fade, 1.0, 0.0, 1.0), 0.0, 1.0);
     }
 
     float storm_dens = mix(1.0, 1.32, clamp(u_atmo.weather_and_season.y + u_atmo.weather_and_season.z * 0.5, 0.0, 1.0));
-    return d * 0.023 * mix(0.75, 1.40, max(w_macro.a, w_puff.a)) * storm_dens;
+    return d * 0.052 * mix(0.78, 1.35, max(w_macro.a, w_puff.a)) * storm_dens;
 }
 
-float hash12(vec2 p) {
-    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return fract((p3.x + p3.y) * p3.z);
+vec4 clamp_history_3x3(vec2 prev_uv, vec4 curr, ivec2 size) {
+    vec2 texel = 1.0 / vec2(size);
+    vec4 min_c = curr;
+    vec4 max_c = curr;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec4 s = texture(u_cloud_history, clamp(prev_uv + vec2(x, y) * texel, vec2(0.0), vec2(1.0)));
+            min_c = min(min_c, s);
+            max_c = max(max_c, s);
+        }
+    }
+    vec4 hist = texture(u_cloud_history, prev_uv);
+    return clamp(hist, min_c, max_c);
 }
 
 void main() {
@@ -125,8 +139,36 @@ void main() {
         return;
     }
 
-    float t_enter = max((CLOUD_BOTTOM - ro.y) / rd.y, 0.0);
-    float t_exit = min((CLOUD_TOP - ro.y) / rd.y, 26000.0);
+    // 2x2 checkerboard: update 1 of 4 pixels per frame when history is valid.
+    uint frame_idx = uint(u_frame.jitter_and_dt.w);
+    uint checker_x = uint(coord.x) & 1u;
+    uint checker_y = uint(coord.y) & 1u;
+    uint pixel_idx = checker_x + checker_y * 2u;
+    if (pc.history_valid == 1u && pixel_idx != (frame_idx & 3u)) {
+        vec3 world_far = ro + rd * 8000.0;
+        vec4 prev_clip = u_frame.prev_view_proj * vec4(world_far, 1.0);
+        vec2 prev_uv = (prev_clip.xy / max(prev_clip.w, 1e-5)) * 0.5 + 0.5;
+        if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0) {
+            imageStore(o_cloud_out, coord, texture(u_cloud_history, prev_uv));
+            return;
+        }
+    }
+
+    // Planetary sphere shell intersection using ray_sphere_intersect from atmosphere_constants.glsl.
+    float r_planet = u_atmo.radii_km.x * 1000.0;
+    float r_bottom = r_planet + CLOUD_BOTTOM;
+    float r_top = r_planet + CLOUD_TOP;
+    vec3 ro_p = vec3(0.0, r_planet + ro.y, 0.0);
+
+    vec2 hit_bot = ray_sphere_intersect(ro_p, rd, r_bottom);
+    vec2 hit_top = ray_sphere_intersect(ro_p, rd, r_top);
+    float t_enter = (ro.y < CLOUD_BOTTOM) ? max(hit_bot.y, 0.0) : 0.0;
+    float t_exit = min(hit_top.y, 26000.0);
+    if (ro.y > CLOUD_TOP) {
+        t_enter = max(hit_top.x, 0.0);
+        t_exit = min(hit_bot.x > 0.0 ? hit_bot.x : hit_top.y, 26000.0);
+    }
+
     if (t_exit <= t_enter || t_enter > 24000.0) {
         vec3 sun_dir_e = normalize(u_frame.sun_dir_and_intensity.xyz);
         float precip_e = clamp(max(u_atmo.weather_and_season.y, u_atmo.weather_and_season.z), 0.0, 1.0);
@@ -140,7 +182,7 @@ void main() {
         return;
     }
 
-    const int STEPS = 64;
+    const int STEPS = 48;
     float step_len = (t_exit - t_enter) / float(STEPS);
     // Smooth Interleaved Gradient Noise (IGN) + golden-ratio temporal offset.
     float jitter = fract(fract(52.9829189 * fract(dot(vec2(coord), vec2(0.06711056, 0.00583715)))) + u_frame.jitter_and_dt.w * 0.61803399);
@@ -162,9 +204,10 @@ void main() {
         + vec3(0.008, 0.012, 0.024) * moon_weight;
     float time_s = u_frame.resolution_and_time.z;
 
-    const float SUN_OFFSETS[6] = float[6](45.0, 105.0, 210.0, 390.0, 680.0, 1150.0);
-    const float SUN_LENGTHS[6] = float[6](60.0, 90.0, 140.0, 210.0, 320.0, 480.0);
+    const float SUN_OFFSETS[5] = float[5](50.0, 130.0, 270.0, 510.0, 920.0);
+    const float SUN_LENGTHS[5] = float[5](70.0, 110.0, 170.0, 270.0, 420.0);
     const float INV_4PI = 1.0 / (4.0 * PI);
+    const float INV_SHELL_THICKNESS = 1.0 / (CLOUD_TOP - CLOUD_BOTTOM);
 
     vec3 scattered = vec3(0.0);
     float transmittance = 1.0;
@@ -176,61 +219,62 @@ void main() {
             break;
         }
         vec3 p = ro + rd * t;
-        float dens = sample_cloud_density(p, time_s, t);
+        float h = (length(ro_p + rd * t) - r_bottom) * INV_SHELL_THICKNESS;
+        float dens = sample_cloud_density(p, h, time_s, t, true);
         if (dens > 1e-4) {
-            // 6 exponential sun optical depth steps.
+            // Cheap 5-step exponential sun optical depth march (use_detail = false).
             float light_opt = 0.0;
-            for (int l = 0; l < 6; l++) {
+            for (int l = 0; l < 5; l++) {
                 float lt = SUN_OFFSETS[l];
-                light_opt += sample_cloud_density(p + sun_dir * lt, time_s, t + lt) * SUN_LENGTHS[l];
+                vec3 lp = p + sun_dir * lt;
+                float lh = (length(ro_p + rd * t + sun_dir * lt) - r_bottom) * INV_SHELL_THICKNESS;
+                light_opt += sample_cloud_density(lp, lh, time_s, t + lt, false) * SUN_LENGTHS[l];
             }
-            light_opt *= 0.58;
 
-            // Wrenninge (Oz) 4-octave multi-scattering + Frostbite TTHG + Nubis Beer-Powder.
+            // Wrenninge (Oz) 3-octave multi-scattering + Frostbite TTHG (no inverted Beer-Powder or silver-lining crush).
             float light_energy = 0.0;
             float ak = 1.0;
             float bk = 1.0;
             float ck = 1.0;
-            for (int k = 0; k < 4; k++) {
+            for (int k = 0; k < 3; k++) {
                 float tthg = mix(hg_phase(cos_theta, -0.30 * ck), hg_phase(cos_theta, 0.85 * ck), 0.80);
-                float phase_k = mix(tthg, INV_4PI, float(k) / 3.0);
+                float phase_k = mix(tthg, INV_4PI, float(k) / 2.0);
                 light_energy += ak * phase_k * exp(-bk * light_opt);
                 ak *= 0.5;
                 bk *= 0.5;
                 ck *= 0.5;
             }
-            float powder = mix(0.35, 1.0, 1.0 - exp(-2.0 * light_opt));
-            float powder_mod = clamp(mix(1.0, 1.65 * powder, smoothstep(0.05, 0.70, 1.0 - max(cos_theta, 0.0))), 0.52, 1.55);
-            light_energy *= powder_mod;
-            light_energy = light_energy / (1.0 + light_energy * 0.28);
 
-            float h = clamp((p.y - CLOUD_BOTTOM) / (CLOUD_TOP - CLOUD_BOTTOM), 0.0, 1.0);
             float shadow_depth = 1.0 - exp(-light_opt * 0.75);
-            vec3 cool_tint = mix(vec3(1.0), vec3(0.76, 0.88, 1.12), shadow_depth * (1.0 - low_sun) * sun_above);
-            vec3 base_amb = mix(sky_amb * 0.72, horiz_amb * 0.92, mix(0.40, 0.78, low_sun));
+            vec3 slate_tint = mix(vec3(1.0), vec3(0.45, 0.56, 0.74), shadow_depth * (1.0 - low_sun) * sun_above);
+            vec3 base_amb = mix(sky_amb * 0.65, horiz_amb * 0.85, mix(0.35, 0.72, low_sun));
             float precip_c = clamp(max(u_atmo.weather_and_season.y, u_atmo.weather_and_season.z), 0.0, 1.0);
             float rain_c = clamp(u_atmo.weather_and_season.y, 0.0, 1.0);
             float overcast_k = smoothstep(0.01, 0.35, precip_c);
             float weather_dark = mix(1.0, 0.44, overcast_k);
-            // Nubis (2017) in_scatter_prob for cloud undersides.
-            float depth_prob = 0.05 + pow(clamp(dens * 38.0, 0.0, 1.0), mix(0.5, 2.0, smoothstep(0.3, 0.85, h)));
-            float vert_prob = pow(smoothstep(0.07, 0.14, h), 0.8);
-            float in_scatter_prob = mix(0.42, 1.0, depth_prob * vert_prob);
-            vec3 amb = mix(base_amb, sky_amb * 1.38, h) * cool_tint * mix(weather_dark, 1.05, h);
-            amb *= mix(in_scatter_prob, 1.0, overcast_k * 0.45);
+
+            // Attenuate ambient sky light by optical depth with dark slate-blue undersides (floor 0.15).
+            float depth_prob = 0.15 + pow(clamp(dens * 22.0, 0.0, 1.0), mix(0.5, 1.8, smoothstep(0.25, 0.85, h)));
+            float vert_prob = pow(smoothstep(0.0, 0.18, h), 0.8);
+            float in_scatter_prob = clamp(mix(0.15, 1.0, depth_prob * vert_prob), 0.15, 1.0);
+            float amb_opt_atten = mix(0.28, 1.0, exp(-light_opt * 0.45));
+
+            vec3 amb = mix(base_amb, sky_amb * 1.25, h) * slate_tint * mix(weather_dark, 1.0, h);
+            amb *= mix(in_scatter_prob * amb_opt_atten, 1.0, overcast_k * 0.45);
             float luma_amb = dot(amb, vec3(0.2126, 0.7152, 0.0722));
-            float storm_base_lum = mix(0.20, 0.28, smoothstep(0.0, 0.35, h));
-            float storm_break_lum = mix(0.52, 0.64, smoothstep(0.25, 0.92, h));
-            vec3 overcast_under = vec3(storm_base_lum) * vec3(0.88, 0.94, 1.06);
-            vec3 overcast_break = vec3(storm_break_lum) * vec3(0.92, 0.97, 1.06);
+            float storm_base_lum = mix(0.16, 0.24, smoothstep(0.0, 0.35, h));
+            float storm_break_lum = mix(0.46, 0.58, smoothstep(0.25, 0.92, h));
+            vec3 overcast_under = vec3(storm_base_lum) * vec3(0.82, 0.90, 1.08);
+            vec3 overcast_break = vec3(storm_break_lum) * vec3(0.90, 0.96, 1.06);
             float break_mask = smoothstep(0.18, 0.78, h) * (1.0 - shadow_depth * 0.68);
             vec3 overcast_amb = mix(overcast_under, overcast_break, break_mask) * mix(0.85, 1.12, clamp(luma_amb * 1.4, 0.0, 1.0));
             amb = mix(amb, overcast_amb, overcast_k * mix(0.78, 0.96, rain_c));
-            // Suppress harsh direct sun glare under overcast while keeping sunny clouds unchanged.
+
+            // Suppress harsh direct sun glare under overcast while keeping sunny clouds crisp.
             vec3 sun_lit = sun_t * 20.0 * light_energy * sun_above * (1.0 - overcast_k * 0.96);
             if (moon_weight > 0.001) {
                 float moon_phase = mix(hg_phase(cos_moon, -0.2), hg_phase(cos_moon, 0.65), 0.65);
-                sun_lit += vec3(0.18, 0.25, 0.44) * moon_weight * moon_phase * powder_mod;
+                sun_lit += vec3(0.18, 0.25, 0.44) * moon_weight * moon_phase;
             }
 
             float step_trans = exp(-dens * step_len * 0.95);
@@ -283,13 +327,13 @@ void main() {
 
     vec4 curr = vec4(scattered, transmittance);
 
-    // Temporal reprojection with previous frame cloud history using 0.5-opacity cloud depth.
+    // Temporal reprojection with 3x3 neighborhood clamping using 0.5-opacity cloud depth.
     if (pc.history_valid == 1u) {
         vec3 world_far = ro + rd * clamp(cloud_depth, 1500.0, 24000.0);
         vec4 prev_clip = u_frame.prev_view_proj * vec4(world_far, 1.0);
         vec2 prev_uv = (prev_clip.xy / max(prev_clip.w, 1e-5)) * 0.5 + 0.5;
         if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0) {
-            vec4 hist = texture(u_cloud_history, prev_uv);
+            vec4 hist = clamp_history_3x3(prev_uv, curr, size);
             curr = mix(curr, hist, 0.82);
         }
     }
