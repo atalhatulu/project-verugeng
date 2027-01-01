@@ -768,61 +768,66 @@ pub fn resolve_body_collisions(bodies: &mut [FloatingBody]) {
     for i in 0..n_bodies {
         for j in (i + 1)..n_bodies {
             let (left, right) = bodies.split_at_mut(j);
-            let a = &mut left[i];
-            let b = &mut right[0];
-            if a.sleeping && b.sleeping {
-                continue;
+            resolve_body_pair(&mut left[i], &mut right[0]);
+        }
+    }
+}
+
+/// Resolves a single colliding pair in place. Split out so callers that store bodies alongside
+/// other fields (scene entity tables) can iterate with `split_at_mut` instead of cloning the
+/// whole list every tick.
+pub fn resolve_body_pair(a: &mut FloatingBody, b: &mut FloatingBody) {
+    if a.sleeping && b.sleeping {
+        return;
+    }
+    let delta = b.position - a.position;
+    let dist = delta.length();
+    let normal = if dist > 1e-4 { delta / dist } else { Vec3::X };
+    let r_a = obb_projected_radius(a, normal);
+    let r_b = obb_projected_radius(b, normal);
+    let min_dist = r_a + r_b;
+    if dist >= min_dist {
+        return;
+    }
+
+    let inv_ma = 1.0 / a.mass_kg.max(0.1);
+    let inv_mb = 1.0 / b.mass_kg.max(0.1);
+    let inv_sum = inv_ma + inv_mb;
+    let pen = (min_dist - dist).min(1.0);
+    let corr = ((pen - 0.01).max(0.0) * 0.8) / inv_sum;
+    a.position -= normal * (corr * inv_ma);
+    b.position += normal * (corr * inv_mb);
+    a.sleeping = false;
+    a.sleep_timer = 0.0;
+    b.sleeping = false;
+    b.sleep_timer = 0.0;
+
+    let rel_v = b.linear_velocity - a.linear_velocity;
+    let vn = rel_v.dot(normal);
+    if vn < 0.0 {
+        let jn = -(1.0 + 0.2) * vn / inv_sum;
+        let imp_n = normal * jn;
+        a.linear_velocity -= imp_n * inv_ma;
+        b.linear_velocity += imp_n * inv_mb;
+
+        let tangent_v = rel_v - normal * vn;
+        let t_len = tangent_v.length();
+        if t_len > 1e-4 {
+            let t_dir = tangent_v / t_len;
+            let jt = (-t_len / inv_sum).clamp(-jn * 0.35, jn * 0.35);
+            let imp_t = t_dir * jt;
+            a.linear_velocity -= imp_t * inv_ma;
+            b.linear_velocity += imp_t * inv_mb;
+
+            let r_ac = normal * r_a;
+            let r_bc = -normal * r_b;
+            let da = a.world_inv_inertia() * r_ac.cross(-imp_t);
+            let db = b.world_inv_inertia() * r_bc.cross(imp_t);
+            if da.is_finite() {
+                a.angular_velocity += da.clamp_length_max(2.0);
             }
-            let delta = b.position - a.position;
-            let dist = delta.length();
-            let normal = if dist > 1e-4 { delta / dist } else { Vec3::X };
-            let r_a = obb_projected_radius(a, normal);
-            let r_b = obb_projected_radius(b, normal);
-            let min_dist = r_a + r_b;
-            if dist >= min_dist {
-                continue;
-            }
-
-            let inv_ma = 1.0 / a.mass_kg.max(0.1);
-            let inv_mb = 1.0 / b.mass_kg.max(0.1);
-            let inv_sum = inv_ma + inv_mb;
-            let pen = (min_dist - dist).min(1.0);
-            let corr = ((pen - 0.01).max(0.0) * 0.8) / inv_sum;
-            a.position -= normal * (corr * inv_ma);
-            b.position += normal * (corr * inv_mb);
-            a.sleeping = false;
-            a.sleep_timer = 0.0;
-            b.sleeping = false;
-            b.sleep_timer = 0.0;
-
-            let rel_v = b.linear_velocity - a.linear_velocity;
-            let vn = rel_v.dot(normal);
-            if vn < 0.0 {
-                let jn = -(1.0 + 0.2) * vn / inv_sum;
-                let imp_n = normal * jn;
-                a.linear_velocity -= imp_n * inv_ma;
-                b.linear_velocity += imp_n * inv_mb;
-
-                let tangent_v = rel_v - normal * vn;
-                let t_len = tangent_v.length();
-                if t_len > 1e-4 {
-                    let t_dir = tangent_v / t_len;
-                    let jt = (-t_len / inv_sum).clamp(-jn * 0.35, jn * 0.35);
-                    let imp_t = t_dir * jt;
-                    a.linear_velocity -= imp_t * inv_ma;
-                    b.linear_velocity += imp_t * inv_mb;
-
-                    let r_ac = normal * r_a;
-                    let r_bc = -normal * r_b;
-                    let da = a.world_inv_inertia() * r_ac.cross(-imp_t);
-                    let db = b.world_inv_inertia() * r_bc.cross(imp_t);
-                    if da.is_finite() {
-                        a.angular_velocity += da.clamp_length_max(2.0);
-                    }
-                    if db.is_finite() {
-                        b.angular_velocity += db.clamp_length_max(2.0);
-                    }
-                }
+            if db.is_finite() {
+                b.angular_velocity += db.clamp_length_max(2.0);
             }
         }
     }
@@ -910,6 +915,58 @@ impl SplashPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_solver_matches_slice_solver() {
+        let make = || {
+            let mut bodies = vec![
+                FloatingBody::from_box_preset(
+                    Vec3::new(0.0, 1.0, 0.0),
+                    Vec3::splat(0.5),
+                    600.0,
+                    0.5,
+                    0.2,
+                    0.4,
+                ),
+                FloatingBody::from_box_preset(
+                    Vec3::new(0.6, 1.05, 0.0),
+                    Vec3::splat(0.5),
+                    700.0,
+                    0.5,
+                    0.2,
+                    0.4,
+                ),
+                FloatingBody::from_box_preset(
+                    Vec3::new(0.3, 1.0, 0.55),
+                    Vec3::splat(0.5),
+                    400.0,
+                    0.5,
+                    0.2,
+                    0.4,
+                ),
+            ];
+            bodies[0].linear_velocity = Vec3::new(1.2, 0.0, 0.0);
+            bodies[1].linear_velocity = Vec3::new(-0.8, 0.0, 0.3);
+            bodies
+        };
+        let mut slice_solved = make();
+        resolve_body_collisions(&mut slice_solved);
+
+        let mut pair_solved = make();
+        for i in 0..pair_solved.len() {
+            let (head, tail) = pair_solved.split_at_mut(i + 1);
+            let a = &mut head[i];
+            for other in tail.iter_mut() {
+                resolve_body_pair(a, other);
+            }
+        }
+
+        for (s, p) in slice_solved.iter().zip(pair_solved.iter()) {
+            assert!((s.position - p.position).length() < 1e-6);
+            assert!((s.linear_velocity - p.linear_velocity).length() < 1e-6);
+            assert!((s.angular_velocity - p.angular_velocity).length() < 1e-6);
+        }
+    }
 
     #[test]
     fn choppiness_inversion_recovers_exact_surface_height() {

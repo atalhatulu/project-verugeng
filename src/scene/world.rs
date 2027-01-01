@@ -1032,6 +1032,15 @@ impl SceneState {
 
     /// Applies terrain config, world seed, and all scene entities from a parsed `SceneAsset`.
     pub fn apply_terrain_scene_asset(&mut self, asset: &crate::scene::asset::SceneAsset) {
+        // Build the runtime first: if the asset is rejected (duplicate id, parent cycle, ...)
+        // the previous scene must stay intact instead of ending up half-applied.
+        let rt = match crate::scene::runtime::RuntimeScene::from_asset(asset) {
+            Ok(rt) => rt,
+            Err(err) => {
+                log::error!("scene asset rejected, keeping the previous scene: {err}");
+                return;
+            }
+        };
         if let Some(t) = asset.terrain.as_ref() {
             self.terrain.seed = t.seed;
             self.terrain.clipmap_rings = t.clipmap_rings;
@@ -1041,11 +1050,9 @@ impl SceneState {
             self.terrain.water_level_m = t.water_level_m;
             self.terrain.static_erosion_iterations = t.static_erosion_iterations;
         }
-        if let Ok(rt) = crate::scene::runtime::RuntimeScene::from_asset(asset) {
-            self.runtime = rt;
-            self.hovered_light = None;
-            self.held_light = None;
-        }
+        self.runtime = rt;
+        self.hovered_light = None;
+        self.held_light = None;
     }
 
     pub fn set_terrain_heights(&mut self, heights: TerrainHeightField) {
@@ -1262,14 +1269,13 @@ impl SceneState {
                 }
             }
             if self.floating_bodies.len() >= 2 {
-                let mut bodies: Vec<crate::scene::buoyancy::FloatingBody> = self
-                    .floating_bodies
-                    .iter()
-                    .map(|(_, _, b)| b.clone())
-                    .collect();
-                crate::scene::buoyancy::resolve_body_collisions(&mut bodies);
-                for ((_, _, dst), src) in self.floating_bodies.iter_mut().zip(bodies) {
-                    *dst = src;
+                let n_bodies = self.floating_bodies.len();
+                for i in 0..n_bodies {
+                    let (head, tail) = self.floating_bodies.split_at_mut(i + 1);
+                    let a = &mut head[i].2;
+                    for other in tail.iter_mut() {
+                        crate::scene::buoyancy::resolve_body_pair(a, &mut other.2);
+                    }
                 }
             }
             if self.pending_water_impulses.len() > 16 {
