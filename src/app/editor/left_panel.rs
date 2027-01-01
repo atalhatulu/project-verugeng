@@ -316,7 +316,7 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
         }
     } else if !any_down
         && !editor.chrome.add_node_menu_open
-        && hover_pos.map_or(true, |p| p.x > screen.left() + 260.0)
+        && hover_pos.is_none_or(|p| p.x > screen.left() + 260.0)
     {
         editor.chrome.left_hover_open = false;
     }

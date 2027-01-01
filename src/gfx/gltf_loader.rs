@@ -138,8 +138,7 @@ pub fn load_gltf_node(
                 .unwrap_or_else(|| (0..positions.len() as u32).collect());
 
             let mut vertices = Vec::with_capacity(positions.len());
-            for i in 0..positions.len() {
-                let p = positions[i];
+            for (i, &p) in positions.iter().enumerate() {
                 for c in 0..3 {
                     min_b[c] = min_b[c].min(p[c]);
                     max_b[c] = max_b[c].max(p[c]);
@@ -198,14 +197,14 @@ fn image_data_to_rgba8(img: &gltf::image::Data) -> (Vec<u8>, u32, u32) {
         gltf::image::Format::R8G8B8A8 => img.pixels.clone(),
         gltf::image::Format::R8G8B8 => {
             let mut out = Vec::with_capacity(px * 4);
-            for chunk in img.pixels.chunks_exact(3) {
+            for chunk in img.pixels.as_chunks::<3>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
             out
         }
         gltf::image::Format::R8G8 => {
             let mut out = Vec::with_capacity(px * 4);
-            for chunk in img.pixels.chunks_exact(2) {
+            for chunk in img.pixels.as_chunks::<2>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
             }
             out

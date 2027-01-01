@@ -1444,7 +1444,7 @@ fn push_broadleaf_cross(
     }
     // 3rd gently tilted horizontal canopy cap card so top/side views read as lush 3D volume.
     {
-        let az = yaw + 0.785_398;
+        let az = yaw + std::f32::consts::FRAC_PI_4;
         let (sa, ca) = az.sin_cos();
         let right = Vec3::new(ca * hw, 0.0, sa * hw);
         let fwd_cap = Vec3::new(-sa, 0.32, ca).normalize_or_zero() * hh;

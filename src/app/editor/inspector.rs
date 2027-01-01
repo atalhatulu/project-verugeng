@@ -104,7 +104,7 @@ pub fn draw_inspector_panel(
         }
     } else if !any_down
         && !ctx.egui_wants_keyboard_input()
-        && hover_pos.map_or(true, |p| p.x < screen.right() - 320.0)
+        && hover_pos.is_none_or(|p| p.x < screen.right() - 320.0)
     {
         editor.chrome.right_hover_open = false;
     }
@@ -142,6 +142,7 @@ pub fn draw_inspector_panel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_godot_vec3_group(
     ui: &mut egui::Ui,
     label: &str,
@@ -299,26 +300,27 @@ fn draw_godot_vec3_group(
             });
         });
 
-    if let (Some(axis), true) = (changed_axis, changed) {
-        if ui
+    if let (Some(axis), true) = (changed_axis, changed)
+        && ui
             .ctx()
             .data(|d| d.get_temp::<bool>(egui::Id::new("inspector_scale_linked")))
             .unwrap_or(false)
-            && label == "Scale"
+        && label == "Scale"
+    {
         {
             let old = old_v[axis];
             let new = v[axis];
             if old.abs() > 1e-4 {
                 let ratio = new / old;
-                for j in 0..3 {
+                for (j, slot) in v.iter_mut().enumerate() {
                     if j != axis {
-                        v[j] = old_v[j] * ratio;
+                        *slot = old_v[j] * ratio;
                     }
                 }
             } else {
-                for j in 0..3 {
+                for (j, slot) in v.iter_mut().enumerate() {
                     if j != axis {
-                        v[j] = new;
+                        *slot = new;
                     }
                 }
             }

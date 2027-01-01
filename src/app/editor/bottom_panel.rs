@@ -26,7 +26,7 @@ pub fn draw_bottom_panel(
         {
             editor.chrome.drawer_open = true;
         }
-    } else if !any_down && hover_pos.map_or(true, |p| p.y < screen.bottom() - 148.0) {
+    } else if !any_down && hover_pos.is_none_or(|p| p.y < screen.bottom() - 148.0) {
         editor.chrome.drawer_open = false;
     }
 

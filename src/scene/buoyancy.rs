@@ -97,7 +97,7 @@ impl FftDisplacementGrid {
 
     fn decode_layer_rgba16f(bytes: &[u8], expected_cells: usize) -> Vec<Vec3> {
         let mut next = Vec::with_capacity(expected_cells);
-        for chunk in bytes[..expected_cells * 8].chunks_exact(8) {
+        for chunk in bytes[..expected_cells * 8].as_chunks::<8>().0 {
             let x = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])).clamp(-2.5, 2.5);
             let y = f16_to_f32(u16::from_le_bytes([chunk[2], chunk[3]])).clamp(-2.5, 2.5);
             let z = f16_to_f32(u16::from_le_bytes([chunk[4], chunk[5]])).clamp(-2.5, 2.5);
