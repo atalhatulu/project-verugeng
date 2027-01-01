@@ -254,6 +254,7 @@ pub struct RuntimeScene {
     pub local_transforms: Vec<TransformData>,
     pub world_transforms: Vec<Mat4>,
     pub visible: Vec<bool>,
+    pub locked: Vec<bool>,
     pub buttons: Vec<Option<ButtonState>>,
     pub doors: Vec<Option<DoorState>>,
     pub lights: Vec<Option<PointLightState>>,
@@ -705,6 +706,19 @@ impl RuntimeScene {
         let _ = self.compute_world_transforms();
     }
 
+    pub fn is_locked(&self, h: EntityHandle) -> bool {
+        self.is_alive(h) && self.locked.get(h.index as usize).copied().unwrap_or(false)
+    }
+
+    pub fn set_locked(&mut self, h: EntityHandle, locked: bool) {
+        if self.is_alive(h) {
+            let idx = h.index as usize;
+            if idx < self.locked.len() {
+                self.locked[idx] = locked;
+            }
+        }
+    }
+
     pub fn set_name(&mut self, h: EntityHandle, name: String) {
         if self.is_alive(h) {
             self.names[h.index as usize] = name;
@@ -786,6 +800,7 @@ impl RuntimeScene {
         let light = self.lights[sidx];
         let mesh = self.meshes[sidx];
         let feature = self.features[sidx];
+        let locked = self.locked.get(sidx).copied().unwrap_or(false);
         let pid = self.next_unique_pid(&copy_name);
         let dst = self
             .alloc_entity(pid, copy_name, t)
@@ -797,6 +812,9 @@ impl RuntimeScene {
         self.lights[didx] = light;
         self.meshes[didx] = mesh;
         self.features[didx] = feature;
+        if didx < self.locked.len() {
+            self.locked[didx] = locked;
+        }
 
         let children = self.children_of(Some(src));
         for child in children {
@@ -1026,6 +1044,7 @@ impl RuntimeScene {
         self.local_transforms.push(local_transform);
         self.world_transforms.push(Mat4::IDENTITY);
         self.visible.push(true);
+        self.locked.push(false);
         self.buttons.push(None);
         self.doors.push(None);
         self.lights.push(None);
@@ -1722,5 +1741,19 @@ mod tests {
         let loaded_legacy = RuntimeScene::from_asset(&legacy).unwrap();
         assert_eq!(loaded_legacy.meshes[0], Some(PrimitiveKind::Cube));
         assert!(loaded_legacy.colliders[0].is_some());
+    }
+
+    #[test]
+    fn locked_flag_defaults_false_toggles_and_duplicates() {
+        let mut rt = RuntimeScene::default();
+        let h = rt.create_entity("Lockable", None, TransformData::default());
+        assert!(!rt.is_locked(h));
+        rt.set_locked(h, true);
+        assert!(rt.is_locked(h));
+        let copy = rt.duplicate_entity(h).expect("duplicate");
+        assert!(rt.is_locked(copy));
+        rt.set_locked(h, false);
+        assert!(!rt.is_locked(h));
+        assert!(rt.is_locked(copy));
     }
 }

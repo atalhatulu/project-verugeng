@@ -319,7 +319,105 @@ pub fn draw_top_bar(
                     editor.chrome.add_empty_tab(EmptyBackground::Dark, scene);
                 }
 
+                // Remaining horizontal space acts as a custom window drag bar.
+                let controls_reserve = 210.0_f32;
+                let drag_w = (ui.available_width() - controls_reserve).max(40.0);
+                let (_drag_r, drag_resp) =
+                    ui.allocate_exact_size(egui::vec2(drag_w, HEIGHT_BAR_BTN), egui::Sense::click_and_drag());
+                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    actions.start_window_drag = true;
+                }
+                if drag_resp.double_clicked() {
+                    actions.toggle_maximize_window = true;
+                }
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+
+                    // Window controls: × (close), □ (maximize), — (minimize)
+                    let btn_size = egui::vec2(28.0, 24.0);
+                    let (close_r, close_resp) =
+                        ui.allocate_exact_size(btn_size, egui::Sense::click());
+                    if close_resp.hovered() {
+                        ui.painter().rect_filled(
+                            close_r,
+                            egui::CornerRadius::same(RADIUS_BUTTON),
+                            egui::Color32::from_rgba_unmultiplied(210, 62, 62, 220),
+                        );
+                    }
+                    let cc = close_r.center();
+                    let close_col = if close_resp.hovered() {
+                        egui::Color32::WHITE
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    let cs = egui::Stroke::new(1.3, close_col);
+                    ui.painter().line_segment(
+                        [egui::pos2(cc.x - 4.0, cc.y - 4.0), egui::pos2(cc.x + 4.0, cc.y + 4.0)],
+                        cs,
+                    );
+                    ui.painter().line_segment(
+                        [egui::pos2(cc.x - 4.0, cc.y + 4.0), egui::pos2(cc.x + 4.0, cc.y - 4.0)],
+                        cs,
+                    );
+                    if close_resp.on_hover_text("Close").clicked() {
+                        actions.quit_requested = true;
+                    }
+
+                    let (max_r, max_resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
+                    if max_resp.hovered() {
+                        ui.painter().rect_filled(
+                            max_r,
+                            egui::CornerRadius::same(RADIUS_BUTTON),
+                            BG_HOVER,
+                        );
+                    }
+                    let max_col = if max_resp.hovered() {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    ui.painter().rect_stroke(
+                        egui::Rect::from_center_size(max_r.center(), egui::vec2(8.5, 8.5)),
+                        1.0,
+                        egui::Stroke::new(1.2, max_col),
+                        egui::StrokeKind::Inside,
+                    );
+                    if max_resp.on_hover_text("Maximize / Restore").clicked() {
+                        actions.toggle_maximize_window = true;
+                    }
+
+                    let (min_r, min_resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
+                    if min_resp.hovered() {
+                        ui.painter().rect_filled(
+                            min_r,
+                            egui::CornerRadius::same(RADIUS_BUTTON),
+                            BG_HOVER,
+                        );
+                    }
+                    let min_col = if min_resp.hovered() {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    let mc = min_r.center();
+                    ui.painter().line_segment(
+                        [egui::pos2(mc.x - 4.5, mc.y + 2.5), egui::pos2(mc.x + 4.5, mc.y + 2.5)],
+                        egui::Stroke::new(1.3, min_col),
+                    );
+                    if min_resp.on_hover_text("Minimize").clicked() {
+                        actions.minimize_window = true;
+                    }
+
+                    ui.add_space(SPACE_SM);
+                    let (sep_r, _) =
+                        ui.allocate_exact_size(egui::vec2(1.0, HEIGHT_BAR_BTN - 8.0), egui::Sense::hover());
+                    ui.painter().line_segment(
+                        [sep_r.center_top(), sep_r.center_bottom()],
+                        egui::Stroke::new(1.0, HAIRLINE),
+                    );
+                    ui.add_space(SPACE_SM);
+
                     let active_play = editor.runtime.play_state == PlayState::Playing;
                     let active_pause = editor.runtime.play_state == PlayState::Paused;
                     if let Some(action) = transport_group(ui, active_play, active_pause) {

@@ -228,7 +228,7 @@ fn draw_translation_gizmo(
     selected: Option<crate::scene::runtime::EntityHandle>,
 ) {
     runtime.gizmo_hovered = false;
-    let Some(handle) = selected.filter(|&h| scene.runtime.is_alive(h)) else {
+    let Some(handle) = selected.filter(|&h| scene.runtime.is_alive(h) && !scene.runtime.is_locked(h)) else {
         runtime.gizmo_dragging_axis = None;
         return;
     };

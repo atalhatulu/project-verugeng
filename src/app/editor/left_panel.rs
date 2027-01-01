@@ -9,7 +9,7 @@ use super::theme::{
     ACCENT, BG_CANVAS, BG_PANEL, RADIUS_PANEL, SPACE_SM, SPACE_XS, TEXT_MUTED, TEXT_ON_ACCENT,
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use super::widgets::{action_button, draw_fs_icon, draw_node_icon, filter_input};
+use super::widgets::{action_button, draw_fs_icon, draw_node_icon, filter_input, pin_button};
 use super::{EditorState, FsEntry, HierarchyNode, focus_camera_on_entity};
 
 pub fn scan_dir(path: &Path, depth: usize, max_depth: usize) -> Option<FsEntry> {
@@ -122,154 +122,236 @@ fn draw_fs_tree(
     }
 }
 
-pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut SceneState) {
-    let panel_resp = egui::Panel::left("verugeng_left_panel")
-        .resizable(true)
-        .default_size(244.0)
-        .size_range(210.0..=360.0)
-        .frame(
-            egui::Frame::NONE
-                .fill(BG_CANVAS)
-                .inner_margin(egui::Margin::same(SPACE_XS as i8)),
-        )
+fn draw_left_panel_contents(
+    ui: &mut egui::Ui,
+    editor: &mut EditorState,
+    scene: &mut SceneState,
+    total_h: f32,
+) {
+    let splitter_h = 8.0;
+    let split_id = egui::Id::new("left_panel_scene_fs_split");
+    let mut ratio = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(split_id))
+        .unwrap_or(0.50)
+        .clamp(0.22, 0.78);
+    let avail_for_boxes = (total_h - splitter_h).max(240.0);
+    let scene_h = (avail_for_boxes * ratio).clamp(130.0, avail_for_boxes - 110.0);
+    let fs_h = (avail_for_boxes - scene_h).max(110.0);
+
+    // Box 1: Scene hierarchy (own card + own scroll)
+    egui::Frame::NONE
+        .fill(BG_PANEL)
+        .corner_radius(egui::CornerRadius::same(RADIUS_PANEL))
+        .inner_margin(egui::Margin::same(SPACE_SM as i8))
         .show(ui, |ui| {
-            let total_h = ui.available_height();
-            let splitter_h = 8.0;
-            let split_id = egui::Id::new("left_panel_scene_fs_split");
-            let mut ratio = ui
-                .ctx()
-                .data(|d| d.get_temp::<f32>(split_id))
-                .unwrap_or(0.50)
-                .clamp(0.22, 0.78);
-            let avail_for_boxes = (total_h - splitter_h).max(240.0);
-            let scene_h = (avail_for_boxes * ratio).clamp(130.0, avail_for_boxes - 110.0);
-            let fs_h = (avail_for_boxes - scene_h).max(110.0);
-
-            // Box 1: Scene hierarchy (own card + own scroll)
-            egui::Frame::NONE
-                .fill(BG_PANEL)
-                .corner_radius(egui::CornerRadius::same(RADIUS_PANEL))
-                .inner_margin(egui::Margin::same(SPACE_SM as i8))
-                .show(ui, |ui| {
-                    ui.set_min_height(scene_h - SPACE_SM * 2.0);
-                    ui.set_max_height(scene_h - SPACE_SM * 2.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("Scene")
-                                .strong()
-                                .size(12.0)
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if action_button(ui, "+", editor.chrome.add_node_menu_open, 24.0)
-                                .clicked()
-                            {
-                                editor.chrome.add_node_menu_open = true;
-                                editor.chrome.add_node_just_opened = true;
-                                editor.chrome.add_node_search.clear();
-                            }
-                        });
-                    });
-                    filter_input(ui, &mut editor.chrome.search_query, "Filter Nodes...");
-                    ui.add_space(SPACE_XS);
-                    let q = editor.chrome.search_query.to_ascii_lowercase();
-                    egui::ScrollArea::vertical()
-                        .id_salt("scene_tree_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let roots = scene.runtime.children_of(None);
-                            if roots.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("Empty scene — click + to add nodes.")
-                                        .size(11.0)
-                                        .color(TEXT_MUTED),
-                                );
-                            } else {
-                                for root in roots {
-                                    draw_runtime_node_tree(ui, editor, scene, root, &q, 0);
-                                }
-                            }
-                        });
+            ui.set_min_height(scene_h - SPACE_SM * 2.0);
+            ui.set_max_height(scene_h - SPACE_SM * 2.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Scene")
+                        .strong()
+                        .size(12.0)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let tip = if editor.chrome.left_pinned {
+                        "Unpin left panel (auto-hide)"
+                    } else {
+                        "Pin left panel open"
+                    };
+                    if pin_button(ui, editor.chrome.left_pinned, tip) {
+                        editor.chrome.left_pinned = !editor.chrome.left_pinned;
+                        editor.chrome.left_hover_open = !editor.chrome.left_pinned;
+                    }
+                    if action_button(ui, "+", editor.chrome.add_node_menu_open, 24.0).clicked() {
+                        editor.chrome.add_node_menu_open = true;
+                        editor.chrome.add_node_just_opened = true;
+                        editor.chrome.add_node_search.clear();
+                    }
                 });
-
-            // Box 2: FileSystem browser (own card + own scroll)
-            let (sr, sresp) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), splitter_h),
-                egui::Sense::drag(),
-            );
-            if sresp.hovered() || sresp.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-            }
-            if sresp.dragged() {
-                ratio = ((scene_h + sresp.drag_delta().y) / avail_for_boxes).clamp(0.22, 0.78);
-                ui.ctx().data_mut(|d| d.insert_temp(split_id, ratio));
-            }
-            let bar_col = if sresp.dragged() {
-                ACCENT
-            } else if sresp.hovered() {
-                TEXT_SECONDARY
-            } else {
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28)
-            };
-            let pill = egui::Rect::from_center_size(sr.center(), egui::vec2(38.0, 2.5));
-            ui.painter().rect_filled(pill, egui::CornerRadius::same(2), bar_col);
-            egui::Frame::NONE
-                .fill(BG_PANEL)
-                .corner_radius(egui::CornerRadius::same(RADIUS_PANEL))
-                .inner_margin(egui::Margin::same(SPACE_SM as i8))
+            });
+            filter_input(ui, &mut editor.chrome.search_query, "Filter Nodes...");
+            ui.add_space(SPACE_XS);
+            let q = editor.chrome.search_query.to_ascii_lowercase();
+            egui::ScrollArea::vertical()
+                .id_salt("scene_tree_scroll")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_min_height((fs_h - SPACE_SM * 2.0).max(80.0));
-                    ui.set_max_height((fs_h - SPACE_SM * 2.0).max(80.0));
-                    ui.horizontal(|ui| {
+                    let roots = scene.runtime.children_of(None);
+                    if roots.is_empty() {
                         ui.label(
-                            egui::RichText::new("FileSystem")
-                                .strong()
-                                .size(12.0)
-                                .color(TEXT_PRIMARY),
+                            egui::RichText::new("Empty scene — click + to add nodes.")
+                                .size(11.0)
+                                .color(TEXT_MUTED),
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if action_button(ui, "Refresh", false, 60.0).clicked() {
-                                editor.chrome.refresh_fs_cache();
-                            }
-                        });
-                    });
-                    filter_input(ui, &mut editor.chrome.fs_filter, "Filter Files...");
-                    ui.add_space(SPACE_XS);
-                    let fqf = editor.chrome.fs_filter.to_ascii_lowercase();
-                    egui::ScrollArea::vertical()
-                        .id_salt("fs_tree_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let mut open_scene_path: Option<String> = None;
-                            egui::CollapsingHeader::new(
-                                egui::RichText::new("res://")
-                                    .strong()
-                                    .size(11.5)
-                                    .color(ACCENT),
-                            )
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                draw_fs_tree(
-                                    ui,
-                                    &editor.chrome.fs_cache,
-                                    &fqf,
-                                    &mut editor.chrome.selected_fs_path,
-                                    &mut open_scene_path,
-                                );
-                            });
-                            if let Some(path) = open_scene_path {
-                                editor.chrome.load_scene_from_path(&path, scene);
-                            }
-                            ui.add_space(SPACE_SM);
-                        });
+                    } else {
+                        for root in roots {
+                            draw_runtime_node_tree(ui, editor, scene, root, &q, 0);
+                        }
+                    }
+                    let rem = ui.available_size();
+                    if rem.y > 4.0 {
+                        let (_, bg_resp) = ui.allocate_exact_size(
+                            egui::vec2(rem.x.max(1.0), rem.y),
+                            egui::Sense::click(),
+                        );
+                        if bg_resp.clicked() {
+                            editor.chrome.selected_entity = None;
+                        }
+                    }
                 });
         });
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(
-            egui::Id::new("left_panel_live_w"),
-            panel_resp.response.rect.width(),
-        );
+
+    // Box 2: FileSystem browser (own card + own scroll)
+    let (sr, sresp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), splitter_h),
+        egui::Sense::drag(),
+    );
+    if sresp.hovered() || sresp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    if sresp.dragged() {
+        ratio = ((scene_h + sresp.drag_delta().y) / avail_for_boxes).clamp(0.22, 0.78);
+        ui.ctx().data_mut(|d| d.insert_temp(split_id, ratio));
+    }
+    let bar_col = if sresp.dragged() {
+        ACCENT
+    } else if sresp.hovered() {
+        TEXT_SECONDARY
+    } else {
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+    };
+    let pill = egui::Rect::from_center_size(sr.center(), egui::vec2(38.0, 2.5));
+    ui.painter()
+        .rect_filled(pill, egui::CornerRadius::same(2), bar_col);
+    egui::Frame::NONE
+        .fill(BG_PANEL)
+        .corner_radius(egui::CornerRadius::same(RADIUS_PANEL))
+        .inner_margin(egui::Margin::same(SPACE_SM as i8))
+        .show(ui, |ui| {
+            ui.set_min_height((fs_h - SPACE_SM * 2.0).max(80.0));
+            ui.set_max_height((fs_h - SPACE_SM * 2.0).max(80.0));
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("FileSystem")
+                        .strong()
+                        .size(12.0)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button(ui, "Refresh", false, 60.0).clicked() {
+                        editor.chrome.refresh_fs_cache();
+                    }
+                });
+            });
+            filter_input(ui, &mut editor.chrome.fs_filter, "Filter Files...");
+            ui.add_space(SPACE_XS);
+            let fqf = editor.chrome.fs_filter.to_ascii_lowercase();
+            egui::ScrollArea::vertical()
+                .id_salt("fs_tree_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let mut open_scene_path: Option<String> = None;
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new("res://")
+                            .strong()
+                            .size(11.5)
+                            .color(ACCENT),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        draw_fs_tree(
+                            ui,
+                            &editor.chrome.fs_cache,
+                            &fqf,
+                            &mut editor.chrome.selected_fs_path,
+                            &mut open_scene_path,
+                        );
+                    });
+                    if let Some(path) = open_scene_path {
+                        editor.chrome.load_scene_from_path(&path, scene);
+                    }
+                    ui.add_space(SPACE_SM);
+                });
+        });
+}
+
+pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut SceneState) {
+    if editor.chrome.left_pinned {
+        let panel_resp = egui::Panel::left("verugeng_left_panel")
+            .resizable(true)
+            .default_size(244.0)
+            .size_range(210.0..=360.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_CANVAS)
+                    .inner_margin(egui::Margin::same(SPACE_XS as i8)),
+            )
+            .show(ui, |ui| {
+                let total_h = ui.available_height();
+                draw_left_panel_contents(ui, editor, scene, total_h);
+            });
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("left_panel_live_w"),
+                panel_resp.response.rect.width(),
+            );
+        });
+        return;
+    }
+
+    let ctx = ui.ctx().clone();
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("left_panel_live_w"), 0.0_f32);
     });
+    let screen = ctx.content_rect();
+    let (hover_pos, any_down) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down()));
+    if !editor.chrome.left_hover_open {
+        if let Some(p) = hover_pos
+            && p.x <= screen.left() + 14.0
+            && p.y > screen.top() + 36.0
+        {
+            editor.chrome.left_hover_open = true;
+        }
+    } else if !any_down
+        && !editor.chrome.add_node_menu_open
+        && hover_pos.map_or(true, |p| p.x > screen.left() + 260.0)
+    {
+        editor.chrome.left_hover_open = false;
+    }
+
+    if editor.chrome.left_hover_open {
+        let bottom_h = if editor.chrome.drawer_open { 136.0 } else { 26.0 };
+        let h = (screen.height() - 36.0 - bottom_h).max(160.0);
+        egui::Area::new(egui::Id::new("left_panel_autohide_overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(screen.left(), screen.top() + 36.0))
+            .show(&ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(BG_CANVAS)
+                    .inner_margin(egui::Margin::same(SPACE_XS as i8))
+                    .show(ui, |ui| {
+                        ui.set_width(236.0);
+                        ui.set_min_height(h - SPACE_XS * 2.0);
+                        ui.set_max_height(h - SPACE_XS * 2.0);
+                        draw_left_panel_contents(ui, editor, scene, h - SPACE_XS * 2.0);
+                    });
+            });
+    } else {
+        egui::Area::new(egui::Id::new("left_panel_autohide_handle"))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .fixed_pos(egui::pos2(screen.left() + 2.0, screen.center().y - 22.0))
+            .show(&ctx, |ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(4.0, 44.0), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    r,
+                    egui::CornerRadius::same(2),
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 48),
+                );
+            });
+    }
 }
 
 fn node_matches_filter(
@@ -341,11 +423,13 @@ fn draw_runtime_node_tree(
         .data(|d| d.get_temp::<bool>(expand_id))
         .unwrap_or(true);
     let node_vis = scene.runtime.visible.get(idx).copied().unwrap_or(true);
+    let node_locked = scene.runtime.is_locked(handle);
     let mut menu_focus = false;
     let mut menu_duplicate = false;
     let mut menu_delete = false;
     let mut menu_add_child = false;
     let mut toggle_vis = false;
+    let mut toggle_lock = false;
 
     let row = ui.horizontal(|ui| {
         if depth > 0 {
@@ -395,7 +479,33 @@ fn draw_runtime_node_tree(
         let mut clicked = false;
         let mut double_clicked = false;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (er, eresp) = ui.allocate_exact_size(egui::vec2(18.0, 14.0), egui::Sense::click());
+            // Lock icon (far right)
+            let (lr, lresp) = ui.allocate_exact_size(egui::vec2(16.0, 14.0), egui::Sense::click());
+            let lock_col = if node_locked {
+                egui::Color32::from_rgb(0xE8, 0xA8, 0x4A)
+            } else if lresp.hovered() {
+                TEXT_PRIMARY
+            } else {
+                egui::Color32::from_rgba_unmultiplied(150, 155, 165, 110)
+            };
+            let lc = lr.center();
+            let lp = ui.painter();
+            let body = egui::Rect::from_center_size(
+                egui::pos2(lc.x, lc.y + 1.8),
+                egui::vec2(7.0, 5.2),
+            );
+            lp.rect_stroke(body, 1.0, egui::Stroke::new(1.1, lock_col), egui::StrokeKind::Inside);
+            let shackle_shift = if node_locked { 0.0 } else { 1.4 };
+            lp.circle_stroke(
+                egui::pos2(lc.x + shackle_shift, lc.y - 2.0),
+                2.2,
+                egui::Stroke::new(1.1, lock_col),
+            );
+            if lresp.on_hover_text(if node_locked { "Unlock" } else { "Lock" }).clicked() {
+                toggle_lock = true;
+            }
+
+            let (er, eresp) = ui.allocate_exact_size(egui::vec2(16.0, 14.0), egui::Sense::click());
             let eye_col = if node_vis {
                 if eresp.hovered() {
                     TEXT_PRIMARY
@@ -448,6 +558,9 @@ fn draw_runtime_node_tree(
         (clicked, double_clicked)
     });
     let (clicked, double_clicked) = row.inner;
+    if toggle_lock {
+        scene.runtime.set_locked(handle, !node_locked);
+    }
     if toggle_vis {
         let next = !node_vis;
         scene.runtime.set_visible(handle, next);

@@ -602,10 +602,14 @@ impl PrimitiveMeshSystem {
         color_target: &GpuImage,
         depth_target: &GpuImage,
         runtime: &RuntimeScene,
+        splash_pool: &crate::scene::buoyancy::SplashPool,
         use_editor_light: bool,
         wireframe: bool,
     ) {
-        if runtime.iter_meshes().next().is_none() && self.cloth_index_count == 0 {
+        if runtime.iter_meshes().next().is_none()
+            && self.cloth_index_count == 0
+            && splash_pool.active_splash_count() == 0
+        {
             return;
         }
         let extent = color_target.extent;
@@ -626,7 +630,16 @@ impl PrimitiveMeshSystem {
         };
         let flags = (use_editor_light as u32) | ((wireframe as u32) << 2);
         self.draw_meshes(
-            device, cmd, frame_idx, extent, &color_att, &depth_att, pipe, runtime, flags,
+            device,
+            cmd,
+            frame_idx,
+            extent,
+            &color_att,
+            &depth_att,
+            pipe,
+            runtime,
+            Some(splash_pool),
+            flags,
         );
     }
 
@@ -669,7 +682,7 @@ impl PrimitiveMeshSystem {
         };
         let flags = 1u32 | ((white_bg as u32) << 1) | ((wireframe as u32) << 2) | (1u32 << 3);
         self.draw_meshes(
-            device, cmd, frame_idx, extent, &color_att, &depth_att, pipe, runtime, flags,
+            device, cmd, frame_idx, extent, &color_att, &depth_att, pipe, runtime, None, flags,
         );
     }
 
@@ -684,6 +697,7 @@ impl PrimitiveMeshSystem {
         depth_att: &vk::RenderingAttachmentInfo<'_>,
         pipeline: vk::Pipeline,
         runtime: &RuntimeScene,
+        splash_pool: Option<&crate::scene::buoyancy::SplashPool>,
         flags: u32,
     ) {
         let viewport = [vk::Viewport {
@@ -753,6 +767,40 @@ impl PrimitiveMeshSystem {
                 device.cmd_bind_vertex_buffers(cmd, 0, &[bufs.vb.buffer], &[0]);
                 device.cmd_bind_index_buffer(cmd, bufs.ib.buffer, 0, vk::IndexType::UINT32);
                 device.cmd_draw_indexed(cmd, bufs.index_count, 1, 0, 0, 0);
+            }
+            if let Some(pool) = splash_pool
+                && pool.active_splash_count() > 0
+            {
+                let sphere_bufs = self.buffers_for(PrimitiveKind::Sphere);
+                device.cmd_bind_vertex_buffers(cmd, 0, &[sphere_bufs.vb.buffer], &[0]);
+                device.cmd_bind_index_buffer(cmd, sphere_bufs.ib.buffer, 0, vk::IndexType::UINT32);
+                for p in &pool.particles {
+                    if p.age >= p.max_age {
+                        continue;
+                    }
+                    let life = (1.0 - p.age / p.max_age.max(0.01)).clamp(0.25, 1.0);
+                    let d = (p.radius * 2.0 * life).clamp(0.04, 0.45);
+                    let world = glam::Mat4::from_scale_rotation_translation(
+                        glam::Vec3::splat(d),
+                        glam::Quat::IDENTITY,
+                        p.pos,
+                    );
+                    let push = MeshPush {
+                        model: world.to_cols_array_2d(),
+                        normal_col0: [1.0, 0.0, 0.0, flags as f32],
+                        normal_col1: [0.0, 1.0, 0.0, 0.0],
+                        normal_col2: [0.0, 0.0, 1.0, 0.0],
+                        albedo_roughness: [0.92, 0.96, 1.0, 0.25],
+                    };
+                    device.cmd_push_constants(
+                        cmd,
+                        self.pipeline_layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        bytemuck::bytes_of(&push),
+                    );
+                    device.cmd_draw_indexed(cmd, sphere_bufs.index_count, 1, 0, 0, 0);
+                }
             }
             if self.cloth_index_count > 0 {
                 let cloth_flags = flags | 16u32;

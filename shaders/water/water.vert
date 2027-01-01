@@ -22,19 +22,28 @@ layout(push_constant) uniform WaterPush {
     float swe_world_size_m;
     float swe_strength;
     uint debug_mode;
-    uvec3 _pad;
+    float wave_amplitude;
+    float clarity;
+    float foam_intensity;
+    vec4 deep_color_refl;
+    vec4 shallow_color_ext;
 } pc;
 
 const float L_CASCADE[3] = float[3](240.0, 64.0, 12.0);
 
 void main() {
-    // Camera-centered snapped radial warping: near-camera ~0.5-1.5 m spacing stretching to ocean horizon.
-    vec2 cam_snap = floor(u_frame.camera_pos_and_near.xz / 4.0) * 4.0;
+    // Camera-centered snapped radial warping for infinite ocean, or uniform grid for bounded area.
     vec2 g_norm = i_grid_pos / 128.0; // [-1, +1] for 256x256 grid
-    float r = length(g_norm);
-    vec2 dir = (r > 1e-5) ? (g_norm / r) : vec2(0.0);
-    float dist_m = mix(r * 180.0, r * r * r * 6800.0, smoothstep(0.0, 1.0, r));
-    vec2 world_xz = cam_snap + dir * dist_m;
+    vec2 world_xz;
+    if (pc.shallow_color_ext.w > 0.5) {
+        world_xz = pc.water_origin_xz + g_norm * (pc.shallow_color_ext.w * 0.5);
+    } else {
+        vec2 cam_snap = floor(u_frame.camera_pos_and_near.xz / 4.0) * 4.0;
+        float r = length(g_norm);
+        vec2 dir = (r > 1e-5) ? (g_norm / r) : vec2(0.0);
+        float dist_m = mix(r * 180.0, r * r * r * 6800.0, smoothstep(0.0, 1.0, r));
+        world_xz = cam_snap + dir * dist_m;
+    }
 
     float world_size = u_terrain.world_size_and_elevation.x;
     vec2 raw_uv = world_xz / world_size + 0.5;
@@ -55,7 +64,7 @@ void main() {
     vec4 d1 = texture(u_fft_disp, vec3(world_xz / L_CASCADE[1], 1.0));
     vec4 d2 = texture(u_fft_disp, vec3(world_xz / L_CASCADE[2], 2.0));
 
-    vec3 disp = (d0.xyz * 1.0 * c0_fade + d1.xyz * 0.85 * c1_fade + d2.xyz * 0.55 * c2_fade) * shore_damp * weather_boost;
+    vec3 disp = (d0.xyz * 1.0 * c0_fade + d1.xyz * 0.85 * c1_fade + d2.xyz * 0.55 * c2_fade) * shore_damp * weather_boost * clamp(pc.wave_amplitude, 0.0, 3.0);
     disp = clamp(disp, vec3(-2.5, -2.5, -2.5), vec3(2.5, 2.5, 2.5));
 
     if (pc.swe_strength > 0.001) {

@@ -31,7 +31,11 @@ layout(push_constant) uniform WaterPush {
     float swe_world_size_m;
     float swe_strength;
     uint debug_mode;
-    uvec3 _pad;
+    float wave_amplitude;
+    float clarity;
+    float foam_intensity;
+    vec4 deep_color_refl;
+    vec4 shallow_color_ext;
 } pc;
 
 const float L_CASCADE[3] = float[3](240.0, 64.0, 12.0);
@@ -361,11 +365,14 @@ void main() {
     float sun_above = smoothstep(-0.02, 0.03, l.y);
 
     // Shallow-readable clear coastal/alpine water -> turbid overcast rain absorption.
-    vec3 k_clear = vec3(0.26, 0.14, 0.16);
-    vec3 k_overcast = vec3(0.450, 0.110, 0.220) + 0.150;
+    float clarity_scale = 1.0 / clamp(pc.clarity, 0.1, 5.0);
+    vec3 k_clear = vec3(0.26, 0.14, 0.16) * clarity_scale;
+    vec3 k_overcast = (vec3(0.450, 0.110, 0.220) + 0.150) * clarity_scale;
     vec3 absorption = exp(-water_depth * mix(k_clear, k_overcast, precip_w_top));
     float water_light = clamp(max(l.y, 0.0) * 2.2, 0.0, 1.0) * sun_above + 0.06 * moon_weight + 0.015;
-    vec3 deep_scatter = mix(vec3(0.007, 0.018, 0.019), vec3(0.006, 0.012, 0.015), precip_w_top * 0.92) * water_light;
+    float shallow_t = exp(-water_depth * 0.35);
+    vec3 base_scatter = mix(pc.deep_color_refl.rgb, pc.shallow_color_ext.rgb, shallow_t);
+    vec3 deep_scatter = mix(base_scatter, vec3(0.006, 0.012, 0.015), precip_w_top * 0.92) * water_light;
     vec3 refracted = mix(deep_scatter, bed_color, absorption);
 
     vec3 color;
@@ -515,7 +522,7 @@ void main() {
             sun_spec += vec3(0.35, 0.48, 0.78) * m_spec * moon_weight * shadow;
         }
 
-        float refl_fresnel = clamp(fresnel * max(u_atmo.tuning_b.z, 0.0) * 1.12, 0.03, 0.96);
+        float refl_fresnel = clamp(fresnel * max(u_atmo.tuning_b.z, 0.0) * 1.12 * clamp(pc.deep_color_refl.a, 0.0, 2.5), 0.03, 0.96);
         float mist_refl_atten = mix(1.0, 0.55, local_fog);
         color = mix(refracted, reflected, refl_fresnel * mist_refl_atten) + sun_spec * mix(1.0, 0.08, precip_w_top) * mist_refl_atten;
         color *= mix(1.0, 0.68, water_cloud_sh * sun_above * (1.0 - precip_w_top * 0.8));
@@ -559,16 +566,17 @@ void main() {
         float foam_inner = smoothstep(0.0, max(0.18, depth_aa * 1.8), water_depth);
         float foam_band = exp(-water_depth * 2.8) * foam_inner;
         float foam_dist_fade = mix(0.10, 0.04, smoothstep(80.0, 480.0, dist));
-        float shore_foam = foam_band * smoothstep(0.38, 0.80, foam_pat) * foam_dist_fade;
-        float contact_foam = exp(-water_depth * 6.5) * smoothstep(0.0, 0.06, water_depth) * smoothstep(0.35, 0.78, foam_pat) * 0.36;
+        float foam_mult = clamp(pc.foam_intensity, 0.0, 3.5);
+        float shore_foam = foam_band * smoothstep(0.38, 0.80, foam_pat) * foam_dist_fade * foam_mult;
+        float contact_foam = exp(-water_depth * 6.5) * smoothstep(0.0, 0.06, water_depth) * smoothstep(0.35, 0.78, foam_pat) * 0.36 * foam_mult;
         float crest_foam = max(
             smoothstep(0.75, 0.98, v_wave_crest) * smoothstep(0.50, 0.85, foam_noise) * 0.08,
             fft_foam * smoothstep(0.32, 0.80, foam_pat) * mix(0.10, 0.28, precip_w_top)
-        );
+        ) * foam_mult;
         vec3 foam_day = mix(vec3(0.45, 0.52, 0.58), vec3(0.90, 0.94, 0.97), max(l.y, 0.2) * shadow);
         vec3 foam_night = vec3(0.06, 0.09, 0.15) * max(moon_weight, 0.25);
         vec3 foam_col = mix(foam_night, foam_day, sun_above);
-        float swe_foam = swe_foam_grad * smoothstep(0.40, 0.82, foam_pat) * 0.42;
+        float swe_foam = swe_foam_grad * smoothstep(0.40, 0.82, foam_pat) * 0.42 * foam_mult;
         if (pc.debug_mode > 0u) {
             vec2 dbg_uv = (v_world_pos.xz - pc.swe_origin_xz) / max(pc.swe_world_size_m, 1.0) + 0.5;
             bool in_swe = dbg_uv.x > 0.005 && dbg_uv.x < 0.995 && dbg_uv.y > 0.005 && dbg_uv.y < 0.995;

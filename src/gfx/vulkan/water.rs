@@ -44,7 +44,11 @@ struct WaterPush {
     swe_world_size_m: f32,
     swe_strength: f32,
     debug_mode: u32,
-    _pad: [u32; 3],
+    wave_amplitude: f32,
+    clarity: f32,
+    foam_intensity: f32,
+    deep_color_refl: [f32; 4],
+    shallow_color_ext: [f32; 4],
 }
 
 pub struct WaterSystem {
@@ -660,6 +664,8 @@ impl WaterSystem {
         swe_world_size_m: f32,
         swe_strength: f32,
         debug_mode: u32,
+        water_origin_xz: [f32; 2],
+        settings: crate::scene::world::WaterSettings,
     ) {
         // 3-cascade 128x128 GPU FFT spectrum init (first frame) + time step + 2D IFFT.
         let first_frame = !self.fft_initialized.get();
@@ -1018,14 +1024,32 @@ impl WaterSystem {
         }];
         let cell_size = (self.world_size_m * 4.5) / WATER_GRID_CELLS as f32;
         let push = WaterPush {
-            water_origin_xz: [0.0, 0.0],
+            water_origin_xz,
             cell_size,
             water_level_m,
             swe_origin_xz,
             swe_world_size_m,
             swe_strength,
             debug_mode,
-            _pad: [0; 3],
+            wave_amplitude: settings.wave_amplitude.clamp(0.0, 3.0),
+            clarity: settings.clarity.clamp(0.1, 5.0),
+            foam_intensity: settings.foam_intensity.clamp(0.0, 3.5),
+            deep_color_refl: [
+                settings.deep_color[0].clamp(0.0, 1.0),
+                settings.deep_color[1].clamp(0.0, 1.0),
+                settings.deep_color[2].clamp(0.0, 1.0),
+                settings.reflection_strength.clamp(0.0, 2.5),
+            ],
+            shallow_color_ext: [
+                settings.shallow_color[0].clamp(0.0, 1.0),
+                settings.shallow_color[1].clamp(0.0, 1.0),
+                settings.shallow_color[2].clamp(0.0, 1.0),
+                if settings.infinite_ocean {
+                    0.0
+                } else {
+                    settings.extent_m.clamp(8.0, 4000.0)
+                },
+            ],
         };
 
         unsafe {

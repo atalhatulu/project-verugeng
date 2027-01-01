@@ -1295,7 +1295,9 @@ impl VulkanRenderer {
                         | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
                 );
             }
-            if scene.runtime.iter_meshes().next().is_some() {
+            if scene.runtime.iter_meshes().next().is_some()
+                || scene.splash_pool.active_splash_count() > 0
+            {
                 cmd_image_barrier(
                     device,
                     cmd,
@@ -1320,6 +1322,7 @@ impl VulkanRenderer {
                     &self.hdr_color,
                     &self.depth,
                     &scene.runtime,
+                    &scene.splash_pool,
                     !has_sky,
                     scene.wireframe_mode,
                 );
@@ -1353,6 +1356,17 @@ impl VulkanRenderer {
             // 5d. Water.
             write_ts(20);
             if !scene.tree_lab_mode && has_water {
+                let mut water_origin_xz = [0.0_f32, 0.0_f32];
+                for i in 0..scene.runtime.ids.len() {
+                    if scene.runtime.alive[i]
+                        && scene.runtime.features[i]
+                            == Some(crate::scene::runtime::SceneFeature::Water)
+                    {
+                        let wp = scene.runtime.world_transforms[i].w_axis.truncate();
+                        water_origin_xz = [wp.x, wp.z];
+                        break;
+                    }
+                }
                 self.water.record_water(
                     device,
                     cmd,
@@ -1366,6 +1380,8 @@ impl VulkanRenderer {
                     128.0,
                     if scene.water_sim_enabled { 1.0 } else { 0.0 },
                     scene.water_debug_mode,
+                    water_origin_xz,
+                    scene.water_settings,
                 );
             }
             write_ts(21);

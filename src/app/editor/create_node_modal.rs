@@ -205,16 +205,16 @@ pub fn spawn_node_template(
             ..Default::default()
         }
     } else {
-        let p = scene.camera.position + scene.camera.forward() * 4.0;
-        let y = if scene.runtime.has_feature(SceneFeature::Terrain)
-            && !scene.terrain_heights.is_empty()
-        {
-            scene.terrain_heights.sample_height_m(p.x, p.z)
-        } else {
-            p.y
-        };
+        let fwd = scene.camera.forward().normalize_or(glam::Vec3::NEG_Z);
+        let mut p = scene.camera.position + fwd * 6.0;
+        if scene.runtime.has_feature(SceneFeature::Terrain) && !scene.terrain_heights.is_empty() {
+            let ground_y = scene.terrain_heights.sample_height_m(p.x, p.z);
+            if ground_y.is_finite() {
+                p.y = p.y.max(ground_y + 0.5);
+            }
+        }
         TransformData {
-            position: [p.x, y, p.z],
+            position: [p.x, p.y, p.z],
             ..Default::default()
         }
     };

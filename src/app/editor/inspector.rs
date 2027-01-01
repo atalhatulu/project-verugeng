@@ -6,13 +6,68 @@ use crate::scene::runtime::{EntityHandle, PointLightState, SceneFeature};
 use crate::scene::world::SceneState;
 
 use super::theme::{
-    AXIS_X, AXIS_Y, AXIS_Z, BG_CANVAS, BG_PANEL, RADIUS_PANEL, SPACE_SM, SPACE_XS, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, card_frame,
+    AXIS_X, AXIS_Y, AXIS_Z, BG_CANVAS, BG_HOVER, BG_INPUT, BG_PANEL, HAIRLINE, RADIUS_BUTTON,
+    RADIUS_PANEL, SPACE_SM, SPACE_XS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, card_frame,
 };
 use super::widgets::{
-    action_button, section_block, segmented_row, slider_row_float, slider_row_hhmm,
+    action_button, pin_button, section_block, segmented_row, slider_row_float, slider_row_hhmm,
 };
 use super::{EditorMetrics, EditorState};
+
+fn draw_inspector_contents(
+    ui: &mut egui::Ui,
+    editor: &mut EditorState,
+    scene: &mut SceneState,
+    inner_h: f32,
+) {
+    egui::Frame::NONE
+        .fill(BG_PANEL)
+        .corner_radius(egui::CornerRadius::same(RADIUS_PANEL))
+        .inner_margin(egui::Margin::same(SPACE_SM as i8))
+        .show(ui, |ui| {
+            ui.set_min_height((inner_h - SPACE_SM * 2.0).max(100.0));
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Inspector")
+                        .strong()
+                        .size(12.0)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let tip = if editor.chrome.right_pinned {
+                        "Unpin Inspector (auto-hide)"
+                    } else {
+                        "Pin Inspector open"
+                    };
+                    if pin_button(ui, editor.chrome.right_pinned, tip) {
+                        editor.chrome.right_pinned = !editor.chrome.right_pinned;
+                        editor.chrome.right_hover_open = !editor.chrome.right_pinned;
+                    }
+                });
+            });
+            ui.add_space(SPACE_XS);
+            let selected_live = editor
+                .chrome
+                .selected_entity
+                .filter(|&h| scene.runtime.is_alive(h));
+            if let Some(h) = selected_live {
+                draw_entity_inspector(ui, editor, scene, h);
+            } else {
+                editor.chrome.selected_entity = None;
+                ui.add_space(SPACE_SM);
+                ui.label(
+                    egui::RichText::new("No node selected.")
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.label(
+                    egui::RichText::new("Click a node in the Scene tree or viewport.")
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                );
+            }
+        });
+}
 
 pub fn draw_inspector_panel(
     ui: &mut egui::Ui,
@@ -20,77 +75,256 @@ pub fn draw_inspector_panel(
     scene: &mut SceneState,
     _metrics: &EditorMetrics,
 ) {
-    egui::Panel::right("verugeng_inspector")
-        .resizable(true)
-        .default_size(304.0)
-        .size_range(260.0..=420.0)
-        .frame(
-            egui::Frame::NONE
-                .fill(BG_CANVAS)
-                .inner_margin(egui::Margin::same(SPACE_XS as i8)),
-        )
-        .show(ui, |ui| {
-            let inner_h = ui.available_height();
-            egui::Frame::NONE
-                .fill(BG_PANEL)
-                .corner_radius(egui::CornerRadius::same(RADIUS_PANEL))
-                .inner_margin(egui::Margin::same(SPACE_SM as i8))
-                .show(ui, |ui| {
-                    ui.set_min_height((inner_h - SPACE_SM * 2.0).max(100.0));
-                    ui.label(
-                        egui::RichText::new("Inspector")
-                            .strong()
-                            .size(12.0)
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(SPACE_XS);
-                    let selected_live = editor
-                        .chrome
-                        .selected_entity
-                        .filter(|&h| scene.runtime.is_alive(h));
-                    if let Some(h) = selected_live {
-                        draw_entity_inspector(ui, editor, scene, h);
-                    } else {
-                        editor.chrome.selected_entity = None;
-                        ui.label(
-                            egui::RichText::new("No node selected — Scene Environment")
-                                .size(11.0)
-                                .color(TEXT_MUTED),
-                        );
-                        ui.add_space(SPACE_XS);
-                        draw_scene_environment(ui, editor, scene);
-                    }
-                });
-        });
+    if editor.chrome.right_pinned {
+        egui::Panel::right("verugeng_inspector")
+            .resizable(true)
+            .default_size(304.0)
+            .size_range(260.0..=420.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_CANVAS)
+                    .inner_margin(egui::Margin::same(SPACE_XS as i8)),
+            )
+            .show(ui, |ui| {
+                let inner_h = ui.available_height();
+                draw_inspector_contents(ui, editor, scene, inner_h);
+            });
+        return;
+    }
+
+    let ctx = ui.ctx().clone();
+    let screen = ctx.content_rect();
+    let (hover_pos, any_down) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down()));
+    if !editor.chrome.right_hover_open {
+        if let Some(p) = hover_pos
+            && p.x >= screen.right() - 14.0
+            && p.y > screen.top() + 36.0
+        {
+            editor.chrome.right_hover_open = true;
+        }
+    } else if !any_down
+        && !ctx.egui_wants_keyboard_input()
+        && hover_pos.map_or(true, |p| p.x < screen.right() - 320.0)
+    {
+        editor.chrome.right_hover_open = false;
+    }
+
+    if editor.chrome.right_hover_open {
+        let bottom_h = if editor.chrome.drawer_open { 136.0 } else { 26.0 };
+        let h = (screen.height() - 36.0 - bottom_h).max(160.0);
+        egui::Area::new(egui::Id::new("inspector_autohide_overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(screen.right() - 304.0, screen.top() + 36.0))
+            .show(&ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(BG_CANVAS)
+                    .inner_margin(egui::Margin::same(SPACE_XS as i8))
+                    .show(ui, |ui| {
+                        ui.set_width(296.0);
+                        ui.set_min_height(h - SPACE_XS * 2.0);
+                        ui.set_max_height(h - SPACE_XS * 2.0);
+                        draw_inspector_contents(ui, editor, scene, h - SPACE_XS * 2.0);
+                    });
+            });
+    } else {
+        egui::Area::new(egui::Id::new("inspector_autohide_handle"))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .fixed_pos(egui::pos2(screen.right() - 6.0, screen.center().y - 22.0))
+            .show(&ctx, |ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(4.0, 44.0), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    r,
+                    egui::CornerRadius::same(2),
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 48),
+                );
+            });
+    }
 }
 
-fn draw_vec3_row(ui: &mut egui::Ui, label: &str, v: &mut [f32; 3], speed: f32) -> bool {
+fn draw_godot_vec3_group(
+    ui: &mut egui::Ui,
+    label: &str,
+    v: &mut [f32; 3],
+    default: [f32; 3],
+    speed: f32,
+    decimals: usize,
+    suffix: &str,
+    show_rot_track: bool,
+    scale_link: Option<&mut bool>,
+) -> bool {
     let mut changed = false;
+    let is_modified = (0..3).any(|i| (v[i] - default[i]).abs() > 1e-3);
+
+    // Label row + optional reset arrow on the right
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(egui::RichText::new(label).size(11.0).color(TEXT_SECONDARY));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            for (axis_idx, letter, color) in [
-                (2usize, "Z", AXIS_Z),
-                (1usize, "Y", AXIS_Y),
-                (0usize, "X", AXIS_X),
-            ] {
-                let resp = ui.add(
-                    egui::DragValue::new(&mut v[axis_idx])
-                        .speed(speed)
-                        .fixed_decimals(2)
-                        .max_decimals(2),
+        if is_modified {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (rr, rresp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+                if rresp.hovered() {
+                    ui.painter().rect_filled(
+                        rr,
+                        egui::CornerRadius::same(3),
+                        BG_HOVER,
+                    );
+                }
+                let col = if rresp.hovered() { TEXT_PRIMARY } else { TEXT_MUTED };
+                let c = rr.center();
+                let st = egui::Stroke::new(1.2, col);
+                ui.painter().circle_stroke(c, 4.2, st);
+                // Small top-right arrow head
+                ui.painter().line_segment(
+                    [egui::pos2(c.x + 1.5, c.y - 4.2), egui::pos2(c.x + 4.5, c.y - 4.2)],
+                    st,
                 );
-                changed |= resp.changed();
-                ui.label(
-                    egui::RichText::new(letter)
-                        .size(9.5)
-                        .strong()
-                        .color(color),
+                ui.painter().line_segment(
+                    [egui::pos2(c.x + 4.5, c.y - 4.2), egui::pos2(c.x + 4.5, c.y - 1.2)],
+                    st,
                 );
-            }
-        });
+                if rresp.on_hover_text(format!("Reset {label}")).clicked() {
+                    *v = default;
+                    changed = true;
+                }
+            });
+        }
     });
+
+    // Single full-width rounded dark box containing x | y | z (+ optional link toggle)
+    let link_reserve = if scale_link.is_some() { 22.0 } else { 0.0 };
+    let old_v = *v;
+    let mut changed_axis: Option<usize> = None;
+
+    egui::Frame::NONE
+        .fill(BG_INPUT)
+        .stroke(egui::Stroke::new(1.0, HAIRLINE))
+        .corner_radius(egui::CornerRadius::same(RADIUS_BUTTON))
+        .inner_margin(egui::Margin::symmetric(6, 4))
+        .show(ui, |ui| {
+            let total_w = (ui.available_width() - link_reserve).max(120.0);
+            let col_w = (total_w - 8.0) / 3.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (axis_idx, letter, color) in [
+                    (0usize, "x", AXIS_X),
+                    (1usize, "y", AXIS_Y),
+                    (2usize, "z", AXIS_Z),
+                ] {
+                    let (resp_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(col_w, if show_rot_track { 22.0 } else { 18.0 }),
+                        egui::Sense::hover(),
+                    );
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(resp_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Min)),
+                    );
+                    child.set_clip_rect(resp_rect);
+                    let vmut = child.visuals_mut();
+                    vmut.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                    vmut.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
+                    vmut.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                    vmut.widgets.hovered.weak_bg_fill =
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18);
+                    vmut.widgets.hovered.bg_fill =
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18);
+                    vmut.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+                    vmut.widgets.active.weak_bg_fill =
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26);
+                    vmut.widgets.active.bg_fill =
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26);
+                    vmut.widgets.active.bg_stroke = egui::Stroke::NONE;
+
+                    child.spacing_mut().item_spacing.x = 2.0;
+                    child.add_sized(
+                        [10.0, 18.0],
+                        egui::Label::new(
+                            egui::RichText::new(letter)
+                                .size(10.5)
+                                .strong()
+                                .color(color),
+                        ),
+                    );
+                    let val_w = (col_w - 13.0).max(28.0);
+                    let dv = egui::DragValue::new(&mut v[axis_idx])
+                        .speed(speed)
+                        .fixed_decimals(decimals)
+                        .max_decimals(decimals)
+                        .suffix(suffix);
+                    if child.add_sized([val_w, 18.0], dv).changed() {
+                        changed = true;
+                        changed_axis = Some(axis_idx);
+                    }
+                    if show_rot_track {
+                        let y = resp_rect.bottom() - 1.0;
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(resp_rect.left() + 1.0, y),
+                                egui::pos2(resp_rect.right() - 2.0, y),
+                            ],
+                            egui::Stroke::new(
+                                1.0,
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 48),
+                            ),
+                        );
+                        let mid = (resp_rect.left() + resp_rect.right()) * 0.5;
+                        ui.painter().rect_filled(
+                            egui::Rect::from_center_size(egui::pos2(mid, y), egui::vec2(3.0, 3.0)),
+                            0.5,
+                            TEXT_SECONDARY,
+                        );
+                    }
+                }
+                if let Some(linked) = scale_link {
+                    let (lr, lresp) =
+                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                    let lcol = if *linked {
+                        super::theme::ACCENT
+                    } else if lresp.hovered() {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_MUTED
+                    };
+                    let lc = lr.center();
+                    let lst = egui::Stroke::new(1.2, lcol);
+                    ui.painter().circle_stroke(egui::pos2(lc.x - 2.6, lc.y + 1.8), 2.6, lst);
+                    ui.painter().circle_stroke(egui::pos2(lc.x + 2.6, lc.y - 1.8), 2.6, lst);
+                    if lresp
+                        .on_hover_text(if *linked { "Uniform scale ON" } else { "Uniform scale OFF" })
+                        .clicked()
+                    {
+                        *linked = !*linked;
+                    }
+                }
+            });
+        });
+
+    if let (Some(axis), true) = (changed_axis, changed) {
+        if ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(egui::Id::new("inspector_scale_linked")))
+            .unwrap_or(false)
+            && label == "Scale"
+        {
+            let old = old_v[axis];
+            let new = v[axis];
+            if old.abs() > 1e-4 {
+                let ratio = new / old;
+                for j in 0..3 {
+                    if j != axis {
+                        v[j] = old_v[j] * ratio;
+                    }
+                }
+            } else {
+                for j in 0..3 {
+                    if j != axis {
+                        v[j] = new;
+                    }
+                }
+            }
+        }
+    }
+    ui.add_space(2.0);
     changed
 }
 
@@ -213,6 +447,30 @@ fn draw_sun_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
                     }
                 });
             });
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Time Speed")
+                        .size(11.0)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let lbl = format!("{:.0}x", scene.time_speed_multiplier());
+                    if action_button(ui, &lbl, false, 92.0).clicked() {
+                        scene.cycle_time_speed();
+                    }
+                });
+            });
+            slider_row_float(ui, "Rain", &mut scene.rain_intensity, 0.0..=1.0, 2);
+            slider_row_float(ui, "Snow", &mut scene.snow_intensity, 0.0..=1.0, 2);
+            ui.label(
+                egui::RichText::new(format!(
+                    "Sun Elev {:.1}°",
+                    scene.sun.elevation_rad.to_degrees()
+                ))
+                .monospace()
+                .size(10.0)
+                .color(TEXT_MUTED),
+            );
         });
     });
 }
@@ -246,6 +504,10 @@ fn draw_cloud_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
                 0.0..=4.0,
                 2,
             );
+            if action_button(ui, "Reset", false, 58.0).clicked() {
+                scene.tuning.cloud_coverage_offset = 0.0;
+                scene.tuning.cloud_speed_scale = 1.0;
+            }
         });
     });
 }
@@ -267,6 +529,18 @@ fn draw_fog_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
                 -60.0..=80.0,
                 1,
             );
+            slider_row_float(
+                ui,
+                "Blur Scale",
+                &mut scene.tuning.fog_blur_scale,
+                0.0..=2.0,
+                2,
+            );
+            if action_button(ui, "Reset", false, 58.0).clicked() {
+                scene.tuning.fog_density_scale = 1.0;
+                scene.tuning.fog_height_bias = 0.0;
+                scene.tuning.fog_blur_scale = 1.0;
+            }
         });
     });
 }
@@ -297,10 +571,72 @@ fn draw_water_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
                     let _ = scene.runtime.compute_world_transforms();
                 }
             }
+            ui.add_space(SPACE_XS);
+            if let Some(inf) = segmented_row(
+                ui,
+                &[(true, "Infinite"), (false, "Bounded")],
+                scene.water_settings.infinite_ocean,
+            ) {
+                scene.water_settings.infinite_ocean = inf;
+            }
+            if !scene.water_settings.infinite_ocean {
+                slider_row_float(
+                    ui,
+                    "Size (m)",
+                    &mut scene.water_settings.extent_m,
+                    16.0..=2000.0,
+                    0,
+                );
+            }
+            ui.add_space(SPACE_XS);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Deep").size(11.0).color(TEXT_SECONDARY));
+                ui.color_edit_button_rgb(&mut scene.water_settings.deep_color);
+                ui.add_space(SPACE_SM);
+                ui.label(egui::RichText::new("Shallow").size(11.0).color(TEXT_SECONDARY));
+                ui.color_edit_button_rgb(&mut scene.water_settings.shallow_color);
+            });
+            slider_row_float(
+                ui,
+                "Clarity",
+                &mut scene.water_settings.clarity,
+                0.15..=4.0,
+                2,
+            );
+            slider_row_float(
+                ui,
+                "Wave Amp",
+                &mut scene.water_settings.wave_amplitude,
+                0.0..=2.5,
+                2,
+            );
+            slider_row_float(
+                ui,
+                "Foam",
+                &mut scene.water_settings.foam_intensity,
+                0.0..=3.0,
+                2,
+            );
+            slider_row_float(
+                ui,
+                "Reflection",
+                &mut scene.water_settings.reflection_strength,
+                0.0..=2.0,
+                2,
+            );
+            slider_row_float(
+                ui,
+                "Density",
+                &mut scene.water_settings.density_kg_m3,
+                500.0..=2000.0,
+                0,
+            );
+            ui.checkbox(&mut scene.water_sim_enabled, "Interactive Ripples & Splash");
         });
     });
 }
 
+#[allow(dead_code)]
 fn draw_scene_environment(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut SceneState) {
     egui::ScrollArea::vertical()
         .id_salt("scene_env_scroll")
@@ -431,55 +767,64 @@ fn draw_entity_inspector(
                 section_block(ui, "ent_transform", "Transform", |ui| {
                     if let Some(mut tr) = scene.runtime.local_transform(handle) {
                         let mut changed = false;
-                        changed |= draw_vec3_row(ui, "Position", &mut tr.position, 0.05);
-                        changed |= draw_vec3_row(ui, "Rotation", &mut tr.rotation_deg, 0.5);
-                        changed |= draw_vec3_row(ui, "Scale", &mut tr.scale, 0.02);
+                        changed |= draw_godot_vec3_group(
+                            ui,
+                            "Position",
+                            &mut tr.position,
+                            [0.0; 3],
+                            0.05,
+                            2,
+                            " m",
+                            false,
+                            None,
+                        );
+                        changed |= draw_godot_vec3_group(
+                            ui,
+                            "Rotation",
+                            &mut tr.rotation_deg,
+                            [0.0; 3],
+                            0.5,
+                            1,
+                            "°",
+                            true,
+                            None,
+                        );
+                        let link_id = egui::Id::new("inspector_scale_linked");
+                        let mut scale_linked = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<bool>(link_id))
+                            .unwrap_or(false);
+                        changed |= draw_godot_vec3_group(
+                            ui,
+                            "Scale",
+                            &mut tr.scale,
+                            [1.0; 3],
+                            0.02,
+                            2,
+                            "",
+                            false,
+                            Some(&mut scale_linked),
+                        );
+                        ui.ctx().data_mut(|d| d.insert_temp(link_id, scale_linked));
                         if changed {
                             apply_inspector_transform(scene, handle, tr);
                         }
-                        let mut reset = false;
-                        let mut drop_to_ground = false;
-                        let can_drop = scene
-                            .runtime
-                            .has_feature(SceneFeature::Terrain)
+                        let can_drop = scene.runtime.has_feature(SceneFeature::Terrain)
                             && !scene.terrain_heights.is_empty();
-                        ui.add_space(SPACE_XS);
-                        ui.horizontal(|ui| {
-                            if action_button(ui, "Reset", false, 58.0).clicked() {
-                                reset = true;
-                            }
-                            if can_drop
-                                && action_button(ui, "Drop to Ground", false, 104.0).clicked()
+                        if can_drop {
+                            ui.add_space(SPACE_XS);
+                            if action_button(ui, "Drop to Ground", false, 104.0).clicked()
+                                && let Some(pos) = scene.runtime.world_position(handle)
                             {
-                                drop_to_ground = true;
+                                let ground = scene.terrain_heights.sample_height_m(pos.x, pos.z);
+                                scene.runtime.translate_world_delta(
+                                    handle,
+                                    glam::Vec3::new(0.0, ground - pos.y, 0.0),
+                                );
+                                if let Some(updated) = scene.runtime.local_transform(handle) {
+                                    apply_inspector_transform(scene, handle, updated);
+                                }
                             }
-                        });
-                        if reset {
-                            apply_inspector_transform(scene, handle, TransformData::default());
-                            editor.push_log("Reset transform.");
-                        }
-                        if drop_to_ground
-                            && let Some(pos) = scene.runtime.world_position(handle)
-                        {
-                            let ground = scene.terrain_heights.sample_height_m(pos.x, pos.z);
-                            scene.runtime.translate_world_delta(
-                                handle,
-                                glam::Vec3::new(0.0, ground - pos.y, 0.0),
-                            );
-                            if let Some(updated) = scene.runtime.local_transform(handle) {
-                                apply_inspector_transform(scene, handle, updated);
-                            }
-                        }
-                        if let Some(world_pos) = scene.runtime.world_position(handle) {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "World  {:.2}, {:.2}, {:.2}",
-                                    world_pos.x, world_pos.y, world_pos.z
-                                ))
-                                .monospace()
-                                .size(10.0)
-                                .color(TEXT_MUTED),
-                            );
                         }
                     }
                 });
@@ -566,7 +911,6 @@ fn draw_entity_inspector(
                             scene.runtime.set_mesh_material(handle, mat);
                         }
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut scene.wireframe_mode, "Wireframe");
                             if ui.small_button("Remove").clicked() {
                                 remove_mesh = true;
                             }
@@ -667,7 +1011,6 @@ fn draw_entity_inspector(
             if let Some(mut light) = scene.runtime.lights[idx] {
                 card_frame().show(ui, |ui| {
                     section_block(ui, "ent_light", "Point Light", |ui| {
-                        ui.checkbox(&mut scene.point_lights_enabled, "Lights Enabled");
                         let mut changed = false;
                         changed |= ui.color_edit_button_rgb(&mut light.color).changed();
                         changed |=
@@ -686,15 +1029,28 @@ fn draw_entity_inspector(
                     SceneFeature::SunAndSky => draw_sun_card(ui, scene, "ent_sky"),
                     SceneFeature::Clouds => draw_cloud_card(ui, scene, "ent_clouds"),
                     SceneFeature::VolumetricFog => draw_fog_card(ui, scene, "ent_fog"),
-                    SceneFeature::Water => draw_water_card(ui, scene, "ent_water"),
+                    SceneFeature::Water => {
+                        draw_water_card(ui, scene, "ent_water");
+                        if scene.water_lab_mode || scene.water_sim_enabled {
+                            super::workbench::draw_workbench_inspector(ui, editor, scene);
+                        }
+                    }
                     SceneFeature::Terrain => {
                         card_frame().show(ui, |ui| {
                             section_block(ui, "ent_terrain", "Terrain & Erosion", |ui| {
                                 ui.checkbox(&mut scene.show_terrain, "Visible");
-                                ui.checkbox(&mut scene.wireframe_mode, "Wireframe");
+                                slider_row_float(
+                                    ui,
+                                    "Wetness",
+                                    &mut scene.ground_wetness,
+                                    0.0..=1.0,
+                                    2,
+                                );
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Seed {}  |  {} rings x {}  |  erosion {} it",
+                                        "Cell {:.1}m | Max H {:.0}m | Seed {} | {}x{} | er {} it",
+                                        scene.terrain.base_cell_size_m,
+                                        scene.terrain.max_elevation_m,
                                         scene.terrain.seed,
                                         scene.terrain.clipmap_rings,
                                         scene.terrain.ring_grid_size,
@@ -711,6 +1067,30 @@ fn draw_entity_inspector(
                         card_frame().show(ui, |ui| {
                             section_block(ui, "ent_foliage", "Foliage", |ui| {
                                 ui.checkbox(&mut scene.show_foliage, "Visible");
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Season")
+                                            .size(11.0)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if action_button(ui, scene.season.label(), false, 92.0)
+                                                .clicked()
+                                            {
+                                                scene.set_season(scene.season.next());
+                                            }
+                                        },
+                                    );
+                                });
+                                slider_row_float(
+                                    ui,
+                                    "Wind Speed",
+                                    &mut scene.tuning.cloud_speed_scale,
+                                    0.0..=4.0,
+                                    2,
+                                );
                             });
                         });
                     }
@@ -757,6 +1137,7 @@ fn draw_entity_inspector(
                                 }
                             });
                         });
+                        super::workbench::draw_camera_script_panel(ui, scene);
                     }
                     SceneFeature::PlayerStart => {
                         card_frame().show(ui, |ui| {
@@ -773,9 +1154,6 @@ fn draw_entity_inspector(
                     }
                 }
             }
-            super::workbench::draw_workbench_inspector(ui, editor, scene);
-            super::workbench::draw_cloth_lab_panel(ui, scene);
-            super::workbench::draw_camera_script_panel(ui, scene);
                 });
         });
 }

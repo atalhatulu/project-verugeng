@@ -474,6 +474,7 @@ impl ApplicationHandler for VerugengApp {
         }
         let attrs = Window::default_attributes()
             .with_title(&self.config.window.title)
+            .with_decorations(false)
             .with_inner_size(LogicalSize::new(
                 self.config.window.width as f64,
                 self.config.window.height as f64,
@@ -1204,6 +1205,15 @@ impl ApplicationHandler for VerugengApp {
                             self.capture_validation_and_exit(event_loop);
                             return;
                         }
+                        if editor_actions.minimize_window {
+                            w.set_minimized(true);
+                        }
+                        if editor_actions.toggle_maximize_window {
+                            w.set_maximized(!w.is_maximized());
+                        }
+                        if editor_actions.start_window_drag {
+                            let _ = w.drag_window();
+                        }
                         if editor_actions.enter_play {
                             self.editor.runtime.gizmo_dragging_axis = None;
                             self.editor.runtime.watchdog_paused = false;
@@ -1321,7 +1331,6 @@ impl ApplicationHandler for VerugengApp {
             std::time::Duration::from_millis(4)
         } else if self.editor.editor_mode
             && self.editor.runtime.play_state != crate::app::editor::PlayState::Playing
-            && !self.editor.runtime.live_sim
         {
             std::time::Duration::from_micros(33_333)
         } else {
@@ -1434,6 +1443,9 @@ fn pick_mesh_at_cursor(
 
     let mut best: Option<(f32, crate::scene::runtime::EntityHandle)> = None;
     for (handle, _kind, world_mat) in scene.runtime.iter_meshes() {
+        if scene.runtime.is_locked(handle) {
+            continue;
+        }
         if world_mat.determinant().abs() <= 1e-8 {
             continue;
         }
@@ -1472,28 +1484,134 @@ fn pick_mesh_at_cursor(
     if let Some((_, h)) = best {
         return Some(h);
     }
-    // Fallback: picking open water selects the `FFT Water` node in the Inspector.
-    if ray_dir.y < -1e-4 {
+
+    // Ray-sphere test helper for non-mesh gizmo handles (lights, cameras, player start)
+    let ray_sphere = |center: glam::Vec3, radius: f32| -> Option<f32> {
+        let oc = ray_orig - center;
+        let b = oc.dot(ray_dir);
+        let c = oc.length_squared() - radius * radius;
+        let disc = b * b - c;
+        if disc < 0.0 {
+            return None;
+        }
+        let t = -b - disc.sqrt();
+        (t > 0.1).then_some(t)
+    };
+
+    for (handle, pos, _light) in scene.runtime.iter_point_lights() {
+        if scene.runtime.is_locked(handle) {
+            continue;
+        }
+        let dist = (pos - ray_orig).length().max(0.5);
+        let r = (dist * 0.035).clamp(0.45, 3.5);
+        if let Some(t) = ray_sphere(pos, r)
+            && best.is_none_or(|(bt, _)| t < bt)
+        {
+            best = Some((t, handle));
+        }
+    }
+
+    for i in 0..scene.runtime.ids.len() {
+        if !scene.runtime.alive[i] {
+            continue;
+        }
+        let feat = scene.runtime.features[i];
+        if !matches!(
+            feat,
+            Some(
+                crate::scene::runtime::SceneFeature::Camera
+                    | crate::scene::runtime::SceneFeature::PlayerStart
+            )
+        ) {
+            continue;
+        }
+        let handle = crate::scene::runtime::EntityHandle {
+            index: i as u32,
+            generation: scene.runtime.generations[i],
+        };
+        if scene.runtime.is_locked(handle) || !scene.runtime.visible.get(i).copied().unwrap_or(true) {
+            continue;
+        }
+        let pos = scene.runtime.world_transforms[i].w_axis.truncate();
+        let dist = (pos - ray_orig).length();
+        if dist < 0.8 {
+            continue;
+        }
+        let r = (dist * 0.04).clamp(0.5, 3.5);
+        if let Some(t) = ray_sphere(pos, r)
+            && best.is_none_or(|(bt, _)| t < bt)
+        {
+            best = Some((t, handle));
+        }
+    }
+
+    if let Some((_, h)) = best {
+        return Some(h);
+    }
+
+    // Test Water vs. Terrain and pick whichever surface is closer along the ray.
+    let mut best_env: Option<(f32, crate::scene::runtime::EntityHandle)> = None;
+    let find_feature = |target: crate::scene::runtime::SceneFeature| -> Option<crate::scene::runtime::EntityHandle> {
+        for i in 0..scene.runtime.ids.len() {
+            if scene.runtime.alive[i]
+                && scene.runtime.features[i] == Some(target)
+                && scene.runtime.visible.get(i).copied().unwrap_or(true)
+                && !scene.runtime.locked.get(i).copied().unwrap_or(false)
+            {
+                return Some(crate::scene::runtime::EntityHandle {
+                    index: i as u32,
+                    generation: scene.runtime.generations[i],
+                });
+            }
+        }
+        None
+    };
+
+    if ray_dir.y < -1e-4
+        && let Some(wh) = find_feature(crate::scene::runtime::SceneFeature::Water)
+    {
         let wl = scene.terrain.water_level_m;
         let t = (wl - ray_orig.y) / ray_dir.y;
-        if t > 0.1 && t < 1200.0 {
+        if t > 0.1 && t < 1600.0 {
             let hit_p = ray_orig + ray_dir * t;
             if scene.terrain_heights.sample_height_m(hit_p.x, hit_p.z) <= wl + 0.5 {
-                for i in 0..scene.runtime.ids.len() {
-                    if scene.runtime.alive[i]
-                        && scene.runtime.features[i]
-                            == Some(crate::scene::runtime::SceneFeature::Water)
-                    {
-                        return Some(crate::scene::runtime::EntityHandle {
-                            index: i as u32,
-                            generation: scene.runtime.generations[i],
-                        });
-                    }
-                }
+                best_env = Some((t, wh));
             }
         }
     }
-    None
+
+    if scene.show_terrain
+        && !scene.terrain_heights.is_empty()
+        && let Some(th) = find_feature(crate::scene::runtime::SceneFeature::Terrain)
+    {
+        let mut t = 1.0_f32;
+        let mut prev_t = t;
+        while t < 1200.0 {
+            let p = ray_orig + ray_dir * t;
+            let ty = scene.terrain_heights.sample_height_m(p.x, p.z);
+            if p.y <= ty {
+                let mut lo = prev_t;
+                let mut hi = t;
+                for _ in 0..5 {
+                    let mid = 0.5 * (lo + hi);
+                    let mp = ray_orig + ray_dir * mid;
+                    if mp.y <= scene.terrain_heights.sample_height_m(mp.x, mp.z) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                if best_env.is_none_or(|(bt, _)| hi < bt) {
+                    best_env = Some((hi, th));
+                }
+                break;
+            }
+            prev_t = t;
+            t += (t * 0.02).clamp(0.5, 16.0);
+        }
+    }
+
+    best_env.map(|(_, h)| h)
 }
 
 fn build_menu_items(

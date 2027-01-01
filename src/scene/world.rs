@@ -482,6 +482,35 @@ impl Default for WaterWorkbenchState {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct WaterSettings {
+    pub infinite_ocean: bool,
+    pub extent_m: f32,
+    pub deep_color: [f32; 3],
+    pub shallow_color: [f32; 3],
+    pub clarity: f32,
+    pub wave_amplitude: f32,
+    pub foam_intensity: f32,
+    pub reflection_strength: f32,
+    pub density_kg_m3: f32,
+}
+
+impl Default for WaterSettings {
+    fn default() -> Self {
+        Self {
+            infinite_ocean: true,
+            extent_m: 256.0,
+            deep_color: [0.007, 0.018, 0.019],
+            shallow_color: [0.04, 0.14, 0.16],
+            clarity: 1.0,
+            wave_amplitude: 1.0,
+            foam_intensity: 1.0,
+            reflection_strength: 1.0,
+            density_kg_m3: 1025.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SceneState {
     pub camera: FreeCamera,
@@ -495,6 +524,7 @@ pub struct SceneState {
     pub water_lab_mode: bool,
     pub water_sim_enabled: bool,
     pub water_debug_mode: u32,
+    pub water_settings: WaterSettings,
     pub water_lab_spawned: bool,
     pub active_preset: Option<crate::scene::presets::ScenePreset>,
     pub preset_spawned: bool,
@@ -570,6 +600,7 @@ impl SceneState {
             water_lab_mode: false,
             water_sim_enabled: false,
             water_debug_mode: 0,
+            water_settings: WaterSettings::default(),
             water_lab_spawned: false,
             active_preset: None,
             preset_spawned: false,
@@ -1297,11 +1328,22 @@ impl SceneState {
                 .unwrap_or(fog.wind_vel * self.tuning.cloud_speed_scale.max(0.2));
             fog.step(self.elapsed_sec as f32, dt_f, ext_wind);
         }
-        // General gravity + ground contact step for Dynamic RigidBody3D entities not owned by floating_bodies.
+        // General gravity + buoyancy + ground contact step for Dynamic RigidBody3D entities not owned by floating_bodies.
         {
             let has_terrain = self
                 .runtime
                 .has_feature(crate::scene::runtime::SceneFeature::Terrain);
+            let has_water = self
+                .runtime
+                .has_feature(crate::scene::runtime::SceneFeature::Water);
+            if has_water {
+                self.fft_water_grid.water_level_m = self.terrain.water_level_m;
+                if self.floating_bodies.is_empty() {
+                    self.pending_water_impulses.clear();
+                }
+            }
+            let rho_water = self.water_settings.density_kg_m3.clamp(500.0, 2000.0);
+            let t_now = self.elapsed_sec as f32;
             let mut moved = false;
             let count = self.runtime.ids.len();
             for i in 0..count {
@@ -1339,15 +1381,86 @@ impl SceneState {
                 };
                 vel.y -= 9.81 * g * dt_f;
                 vel *= (1.0 - drag * dt_f).max(0.0);
-                vel = vel.clamp_length_max(60.0);
-                pos += vel * dt_f;
 
-                let half_y = (self.runtime.local_transforms[i].scale[1].abs() * 0.5).max(0.05);
+                let scale = self.runtime.local_transforms[i].scale;
+                let half_y = (scale[1].abs() * 0.5).max(0.05);
                 let ground_y = if has_terrain {
                     self.terrain_heights.sample_height_m(pos.x, pos.z)
                 } else {
                     0.0
                 };
+
+                if has_water && rb.use_buoyancy {
+                    use crate::scene::buoyancy::WaterSurface;
+                    let ws = self.fft_water_grid.sample(pos.x, pos.z, t_now, ground_y);
+                    let water_y = if ws.height_m.is_finite() {
+                        ws.height_m
+                    } else {
+                        self.terrain.water_level_m
+                    };
+                    if !has_terrain || water_y > ground_y + 0.05 {
+                        let sub = ((water_y - (pos.y - half_y)) / (2.0 * half_y)).clamp(0.0, 1.0);
+                        if sub > 0.0 {
+                            let rho_body = if rb.density_kg_m3.is_finite() {
+                                rb.density_kg_m3.clamp(50.0, 10000.0)
+                            } else {
+                                600.0
+                            };
+                            let buoy_acc = 9.81 * g.max(0.0) * (rho_water / rho_body) * sub;
+                            vel.y += buoy_acc * dt_f;
+                            vel.y *= (1.0 - (2.8 * sub) * dt_f).clamp(0.0, 1.0);
+                            vel.x *= (1.0 - (1.8 * sub) * dt_f).clamp(0.0, 1.0);
+                            vel.z *= (1.0 - (1.8 * sub) * dt_f).clamp(0.0, 1.0);
+
+                            // Live surface ripple impulse & splash burst for any dynamic RigidBody3D
+                            let entry_speed = (-vel.y).max(0.0);
+                            let horiz_speed = glam::Vec2::new(vel.x, vel.z).length();
+                            if entry_speed > 0.35 || horiz_speed > 0.45 {
+                                self.water_sim_enabled = true;
+                                if !self.water_lab_mode
+                                    && ((pos.x - self.swe_origin_xz[0]).abs() > 48.0
+                                        || (pos.z - self.swe_origin_xz[1]).abs() > 48.0)
+                                {
+                                    self.swe_origin_xz = [pos.x, pos.z];
+                                }
+                                let imp_r = (scale[0].abs().max(scale[2].abs()) * 0.75).clamp(0.45, 3.5);
+                                let dh = (-(entry_speed * 0.055 + horiz_speed * 0.025)
+                                    * self.workbench.swe_impulse_gain)
+                                    .clamp(-0.18, -0.015);
+                                self.pending_water_impulses
+                                    .push(crate::scene::buoyancy::WaterImpulse {
+                                        world_xz: [pos.x, pos.z],
+                                        radius_m: imp_r,
+                                        delta_h: dh,
+                                    });
+                                self.total_water_impulses =
+                                    self.total_water_impulses.saturating_add(1);
+                            }
+                            if entry_speed > 1.2 || horiz_speed > 2.0 {
+                                self.splash_pool.spawn_burst(
+                                    glam::Vec3::new(pos.x, water_y + 0.05, pos.z),
+                                    (entry_speed + horiz_speed * 0.5).clamp(1.5, 8.0),
+                                    8,
+                                    self.total_water_impulses as u32,
+                                );
+                            }
+
+                            // Gentle wave-slope rocking from surface normal
+                            if ws.normal.is_finite() {
+                                let target_pitch = (ws.normal.z).atan2(ws.normal.y.max(0.1)).to_degrees().clamp(-28.0, 28.0);
+                                let target_roll = (-ws.normal.x).atan2(ws.normal.y.max(0.1)).to_degrees().clamp(-28.0, 28.0);
+                                let k = (3.5 * sub * dt_f).clamp(0.0, 1.0);
+                                let rot = &mut self.runtime.local_transforms[i].rotation_deg;
+                                rot[0] += (target_pitch - rot[0]) * k;
+                                rot[2] += (target_roll - rot[2]) * k;
+                            }
+                        }
+                    }
+                }
+
+                vel = vel.clamp_length_max(60.0);
+                pos += vel * dt_f;
+
                 if pos.y - half_y < ground_y {
                     pos.y = ground_y + half_y;
                     if vel.y < 0.0 {
@@ -1366,6 +1479,9 @@ impl SceneState {
             }
             if moved {
                 let _ = self.runtime.compute_world_transforms();
+            }
+            if has_water && self.floating_bodies.is_empty() && self.splash_pool.active_splash_count() > 0 {
+                self.splash_pool.step(dt_f, self.terrain.water_level_m);
             }
         }
         if self.in_play_mode && self.camera_rig.is_script_controlling() {
@@ -1668,5 +1784,80 @@ mod tests {
         assert!(pos.iter().all(|v| v.is_finite()) && vel.is_finite());
         assert!(pos[1] < 1.0, "expected box to land near ground, got y={}", pos[1]);
         assert!(vel.y.abs() < 0.1);
+    }
+
+    #[test]
+    fn rigidbody3d_buoyancy_floats_light_and_sinks_heavy() {
+        let mut scene = SceneState::new(1);
+        let water_h = scene.runtime.create_entity(
+            "FFT Water",
+            None,
+            crate::scene::asset::TransformData::default(),
+        );
+        scene
+            .runtime
+            .set_feature(water_h, Some(crate::scene::runtime::SceneFeature::Water));
+        scene.terrain.water_level_m = 195.0;
+        scene.fft_water_grid.water_level_m = 195.0;
+
+        let light = scene.runtime.create_entity(
+            "Light Cube",
+            None,
+            crate::scene::asset::TransformData {
+                position: [0.0, 198.0, 0.0],
+                rotation_deg: [0.0; 3],
+                scale: [1.0; 3],
+            },
+        );
+        scene.runtime.set_rigid_body(
+            light,
+            Some(crate::scene::asset::RigidBody3DData {
+                body_type: crate::scene::asset::BodyType::Dynamic,
+                gravity_scale: 1.0,
+                density_kg_m3: 500.0,
+                linear_drag: 0.15,
+                use_buoyancy: true,
+            }),
+        );
+
+        let heavy = scene.runtime.create_entity(
+            "Heavy Cube",
+            None,
+            crate::scene::asset::TransformData {
+                position: [3.0, 198.0, 0.0],
+                rotation_deg: [0.0; 3],
+                scale: [1.0; 3],
+            },
+        );
+        scene.runtime.set_rigid_body(
+            heavy,
+            Some(crate::scene::asset::RigidBody3DData {
+                body_type: crate::scene::asset::BodyType::Dynamic,
+                gravity_scale: 1.0,
+                density_kg_m3: 2400.0,
+                linear_drag: 0.15,
+                use_buoyancy: true,
+            }),
+        );
+
+        for _ in 0..240 {
+            scene.step_fixed(1.0 / 60.0);
+        }
+
+        let ly = scene.runtime.local_transforms[light.index as usize].position[1];
+        let hy = scene.runtime.local_transforms[heavy.index as usize].position[1];
+        assert!(ly.is_finite() && hy.is_finite());
+        assert!(
+            ly > 193.5 && ly < 196.5,
+            "expected light cube to float near 195.0, got y={ly}"
+        );
+        assert!(
+            hy < 190.0,
+            "expected heavy cube to sink below water, got y={hy}"
+        );
+        assert!(
+            scene.total_water_impulses > 0,
+            "expected water impact to emit ripple impulses"
+        );
     }
 }
