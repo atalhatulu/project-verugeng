@@ -27,6 +27,24 @@ const CLOUD_COMP_FRAG_SPV: &[u8] = include_bytes!(concat!(
     "/shaders/clouds/cloud_composite.frag.spv"
 ));
 
+/// Replacement cloud history built by [`CloudSystem::prepare_resize`]; the live history stays
+/// untouched until [`CloudSystem::commit_resize`] swaps it in.
+pub struct PreparedCloudResize([GpuImage; 2]);
+
+impl PreparedCloudResize {
+    /// Releases a prepared history that will not be installed (a later pass failed to prepare).
+    pub fn discard(
+        self,
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        budget: &mut VramBudgetTracker,
+    ) {
+        for mut img in self.0 {
+            img.destroy(device, allocator, budget);
+        }
+    }
+}
+
 pub struct CloudSystem {
     pub shape_3d: GpuImage,
     pub detail_3d: GpuImage,
@@ -518,28 +536,42 @@ impl CloudSystem {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn resize(
-        &mut self,
+    /// Builds the replacement cloud history for `extent` without touching the live images.
+    pub fn prepare_resize(
+        &self,
         device: &ash::Device,
         allocator: &mut Allocator,
         budget: &mut VramBudgetTracker,
         extent: vk::Extent2D,
+    ) -> Result<PreparedCloudResize, EngineError> {
+        Ok(PreparedCloudResize(create_cloud_history(
+            device,
+            allocator,
+            budget,
+            half_extent(extent),
+        )?))
+    }
+
+    /// Installs a prepared history and releases the images it replaces.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_resize(
+        &mut self,
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        budget: &mut VramBudgetTracker,
+        prepared: PreparedCloudResize,
         frame_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         atmo_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         depth_view: vk::ImageView,
         transmittance_view: vk::ImageView,
         sky_view_view: vk::ImageView,
         sky_sampler: vk::Sampler,
-    ) -> Result<(), EngineError> {
-        let half = half_extent(extent);
-        // Build the new history before destroying the old one: a failure here leaves the cloud
-        // pass usable instead of holding destroyed images.
-        let new_history = create_cloud_history(device, allocator, budget, half)?;
-        for img in &mut self.cloud_history {
+    ) {
+        let mut old_history = prepared.0;
+        std::mem::swap(&mut self.cloud_history, &mut old_history);
+        for img in &mut old_history {
             img.destroy(device, allocator, budget);
         }
-        self.cloud_history = new_history;
         self.write_idx = 0;
         self.history_valid = false;
         self.write_dynamic_descriptors(
@@ -551,7 +583,6 @@ impl CloudSystem {
             sky_view_view,
             sky_sampler,
         );
-        Ok(())
     }
 
     pub fn record_clouds(

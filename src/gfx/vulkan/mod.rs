@@ -690,20 +690,93 @@ impl VulkanRenderer {
         let mut new_swapchain =
             SwapchainState::new(&self.context, width, height, self.vsync, old_swapchain)?;
 
-        // Build the new render targets before destroying the old ones: a failure here must
-        // leave the renderer exactly as it was instead of half torn down.
-        let (new_hdr_color, new_depth) = match create_render_targets(
-            &mut self.context,
+        let extent = new_swapchain.extent;
+        // Phase 1: build every replacement resource. Nothing live is destroyed until every
+        // allocation succeeded, so a failure (VRAM budget included) leaves the renderer at its
+        // previous size instead of half transitioned.
+        let (new_hdr_color, new_depth) =
+            match create_render_targets(&mut self.context, &mut self.budget, extent) {
+                Ok(targets) => targets,
+                Err(err) => {
+                    new_swapchain.destroy(&self.context.device);
+                    return Err(err);
+                }
+            };
+        let new_clouds = match self.clouds.prepare_resize(
+            &self.context.device,
+            &mut self.context.allocator,
             &mut self.budget,
-            new_swapchain.extent,
+            extent,
         ) {
-            Ok(targets) => targets,
+            Ok(prepared) => prepared,
             Err(err) => {
-                new_swapchain.destroy(&self.context.device);
+                discard_new_resize_targets(
+                    &self.context.device,
+                    &mut self.context.allocator,
+                    &mut self.budget,
+                    new_swapchain,
+                    new_hdr_color,
+                    new_depth,
+                );
+                return Err(err);
+            }
+        };
+        let new_post = match self.post.prepare_resize(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+            extent,
+        ) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                new_clouds.discard(
+                    &self.context.device,
+                    &mut self.context.allocator,
+                    &mut self.budget,
+                );
+                discard_new_resize_targets(
+                    &self.context.device,
+                    &mut self.context.allocator,
+                    &mut self.budget,
+                    new_swapchain,
+                    new_hdr_color,
+                    new_depth,
+                );
+                return Err(err);
+            }
+        };
+        let new_water = match self.water.prepare_resize(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+            extent,
+        ) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                new_post.discard(
+                    &self.context.device,
+                    &mut self.context.allocator,
+                    &mut self.budget,
+                );
+                new_clouds.discard(
+                    &self.context.device,
+                    &mut self.context.allocator,
+                    &mut self.budget,
+                );
+                discard_new_resize_targets(
+                    &self.context.device,
+                    &mut self.context.allocator,
+                    &mut self.budget,
+                    new_swapchain,
+                    new_hdr_color,
+                    new_depth,
+                );
                 return Err(err);
             }
         };
 
+        // Phase 2: commit. Nothing below can fail except semaphore creation, and every target is
+        // already built.
         self.swapchain.destroy(&self.context.device);
         self.swapchain = new_swapchain;
         self.sync
@@ -723,24 +796,24 @@ impl VulkanRenderer {
         self.hdr_color = new_hdr_color;
         self.depth = new_depth;
 
-        self.clouds.resize(
+        self.clouds.commit_resize(
             &self.context.device,
             &mut self.context.allocator,
             &mut self.budget,
-            self.swapchain.extent,
+            new_clouds,
             &self.frame_ubos,
             &self.atmo_ubos,
             self.depth.view,
             self.sky.transmittance_view(),
             self.sky.sky_view_view(),
             self.sky.sampler(),
-        )?;
+        );
 
-        self.post.resize(
+        self.post.commit_resize(
             &self.context.device,
             &mut self.context.allocator,
             &mut self.budget,
-            self.swapchain.extent,
+            new_post,
             &self.frame_ubos,
             &self.atmo_ubos,
             &self.terrain_ubos,
@@ -754,13 +827,13 @@ impl VulkanRenderer {
             self.sky.sampler(),
             self.shadows.csm_map.view,
             self.shadows.sampler,
-        )?;
+        );
 
-        self.water.resize(
+        self.water.commit_resize(
             &self.context.device,
             &mut self.context.allocator,
             &mut self.budget,
-            self.swapchain.extent,
+            new_water,
             &self.frame_ubos,
             &self.atmo_ubos,
             &self.terrain_ubos,
@@ -777,7 +850,7 @@ impl VulkanRenderer {
             self.post.linear_sampler,
             self.clouds.weather_2d.view,
             self.clouds.repeat_sampler,
-        )?;
+        );
 
         self.terrain.update_ao_view(
             &self.context.device,
@@ -1857,6 +1930,21 @@ impl Drop for VulkanRenderer {
         self.sync.destroy(&self.context.device);
         self.context.drop_allocator();
     }
+}
+
+/// Releases the swapchain and render targets built for a resize that cannot be committed because
+/// a later pass failed to prepare its own targets.
+fn discard_new_resize_targets(
+    device: &ash::Device,
+    allocator: &mut gpu_allocator::vulkan::Allocator,
+    budget: &mut VramBudgetTracker,
+    mut swapchain: SwapchainState,
+    mut hdr_color: GpuImage,
+    mut depth: GpuImage,
+) {
+    swapchain.destroy(device);
+    hdr_color.destroy(device, allocator, budget);
+    depth.destroy(device, allocator, budget);
 }
 
 fn create_render_targets(

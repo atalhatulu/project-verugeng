@@ -525,13 +525,61 @@ impl PostProcessSystem {
         Ok(sys)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn resize(
-        &mut self,
+    /// Builds every replacement render target for `extent` without destroying the live ones.
+    pub fn prepare_resize(
+        &self,
         device: &ash::Device,
         allocator: &mut Allocator,
         budget: &mut VramBudgetTracker,
         extent: vk::Extent2D,
+    ) -> Result<PreparedPostResize, EngineError> {
+        let half = half_extent(extent);
+        let (ao_raw, ao_blur) = create_ao_images(device, allocator, budget, half)?;
+        let taa_history =
+            match create_taa_images(device, allocator, budget, extent, self.hdr_format) {
+                Ok(images) => images,
+                Err(err) => {
+                    free_images(device, allocator, budget, &mut [ao_raw, ao_blur]);
+                    return Err(err);
+                }
+            };
+        let mut taa_history = taa_history;
+        let bloom_chain = match create_bloom_image(device, allocator, budget, half, self.hdr_format)
+        {
+            Ok(image) => image,
+            Err(err) => {
+                free_images(device, allocator, budget, &mut taa_history);
+                free_images(device, allocator, budget, &mut [ao_raw, ao_blur]);
+                return Err(err);
+            }
+        };
+        let dof_bokeh = match create_dof_bokeh_image(device, allocator, budget, half) {
+            Ok(image) => image,
+            Err(err) => {
+                free_images(device, allocator, budget, &mut [bloom_chain]);
+                free_images(device, allocator, budget, &mut taa_history);
+                free_images(device, allocator, budget, &mut [ao_raw, ao_blur]);
+                return Err(err);
+            }
+        };
+        Ok(PreparedPostResize {
+            ao_raw,
+            ao_blur,
+            taa_history,
+            bloom_chain,
+            dof_bokeh,
+        })
+    }
+
+    /// Installs a prepared set of targets, releases the ones they replace and rewrites the
+    /// descriptors that point at them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_resize(
+        &mut self,
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        budget: &mut VramBudgetTracker,
+        prepared: PreparedPostResize,
         frame_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         atmo_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         terrain_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
@@ -545,51 +593,28 @@ impl PostProcessSystem {
         sky_sampler: vk::Sampler,
         csm_view: vk::ImageView,
         csm_sampler: vk::Sampler,
-    ) -> Result<(), EngineError> {
-        let half = half_extent(extent);
-        // Build every replacement target before destroying the ones in use: a failure at any step
-        // frees what was already built and leaves the post stack exactly as it was.
-        let (new_ao_raw, new_ao_blur) = create_ao_images(device, allocator, budget, half)?;
-        let mut new_taa_history =
-            match create_taa_images(device, allocator, budget, extent, self.hdr_format) {
-                Ok(images) => images,
-                Err(err) => {
-                    free_images(device, allocator, budget, &mut [new_ao_raw, new_ao_blur]);
-                    return Err(err);
-                }
-            };
-        let new_bloom_chain =
-            match create_bloom_image(device, allocator, budget, half, self.hdr_format) {
-                Ok(image) => image,
-                Err(err) => {
-                    free_images(device, allocator, budget, &mut new_taa_history);
-                    free_images(device, allocator, budget, &mut [new_ao_raw, new_ao_blur]);
-                    return Err(err);
-                }
-            };
-        let new_dof_bokeh = match create_dof_bokeh_image(device, allocator, budget, half) {
-            Ok(image) => image,
-            Err(err) => {
-                free_images(device, allocator, budget, &mut [new_bloom_chain]);
-                free_images(device, allocator, budget, &mut new_taa_history);
-                free_images(device, allocator, budget, &mut [new_ao_raw, new_ao_blur]);
-                return Err(err);
-            }
-        };
+    ) {
+        let PreparedPostResize {
+            ao_raw,
+            ao_blur,
+            taa_history,
+            bloom_chain,
+            dof_bokeh,
+        } = prepared;
+        let (mut old_ao_raw, mut old_ao_blur) = (std::mem::replace(&mut self.ao_raw, ao_raw), {
+            std::mem::replace(&mut self.ao_blur, ao_blur)
+        });
+        let mut old_taa_history = std::mem::replace(&mut self.taa_history, taa_history);
+        let mut old_bloom_chain = std::mem::replace(&mut self.bloom_chain, bloom_chain);
+        let mut old_dof_bokeh = std::mem::replace(&mut self.dof_bokeh, dof_bokeh);
 
-        self.dof_bokeh.destroy(device, allocator, budget);
-        self.bloom_chain.destroy(device, allocator, budget);
-        for img in &mut self.taa_history {
+        old_dof_bokeh.destroy(device, allocator, budget);
+        old_bloom_chain.destroy(device, allocator, budget);
+        for img in &mut old_taa_history {
             img.destroy(device, allocator, budget);
         }
-        self.ao_blur.destroy(device, allocator, budget);
-        self.ao_raw.destroy(device, allocator, budget);
-
-        self.ao_raw = new_ao_raw;
-        self.ao_blur = new_ao_blur;
-        self.taa_history = new_taa_history;
-        self.bloom_chain = new_bloom_chain;
-        self.dof_bokeh = new_dof_bokeh;
+        old_ao_blur.destroy(device, allocator, budget);
+        old_ao_raw.destroy(device, allocator, budget);
         self.taa_history_valid = false;
         self.froxel_history_valid.set(false);
         self.dof_bokeh_initialized = false;
@@ -611,7 +636,6 @@ impl PostProcessSystem {
             csm_view,
             csm_sampler,
         );
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1572,6 +1596,36 @@ fn half_extent(e: vk::Extent2D) -> vk::Extent2D {
     vk::Extent2D {
         width: (e.width / 2).max(1),
         height: (e.height / 2).max(1),
+    }
+}
+
+/// Replacement post-processing targets built by [`PostSystem::prepare_resize`]; the live images
+/// stay untouched until [`PostSystem::commit_resize`] swaps them in.
+pub struct PreparedPostResize {
+    ao_raw: GpuImage,
+    ao_blur: GpuImage,
+    taa_history: [GpuImage; 2],
+    bloom_chain: GpuImage,
+    dof_bokeh: GpuImage,
+}
+
+impl PreparedPostResize {
+    /// Releases a prepared set that will not be installed (a later pass failed to prepare).
+    pub fn discard(
+        self,
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        budget: &mut VramBudgetTracker,
+    ) {
+        let PreparedPostResize {
+            ao_raw,
+            ao_blur,
+            taa_history: [taa_a, taa_b],
+            bloom_chain,
+            dof_bokeh,
+        } = self;
+        let mut images = [ao_raw, ao_blur, taa_a, taa_b, bloom_chain, dof_bokeh];
+        free_images(device, allocator, budget, &mut images);
     }
 }
 

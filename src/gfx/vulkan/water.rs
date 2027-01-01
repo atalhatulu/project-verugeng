@@ -51,6 +51,22 @@ struct WaterPush {
     shallow_color_ext: [f32; 4],
 }
 
+/// Replacement scene-colour copy built by [`WaterSystem::prepare_resize`]; the live image stays
+/// untouched until [`WaterSystem::commit_resize`] swaps it in.
+pub struct PreparedWaterResize(GpuImage);
+
+impl PreparedWaterResize {
+    /// Releases a prepared image that will not be installed (a later pass failed to prepare).
+    pub fn discard(
+        mut self,
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        budget: &mut VramBudgetTracker,
+    ) {
+        self.0.destroy(device, allocator, budget);
+    }
+}
+
 pub struct WaterSystem {
     pub scene_color_copy: GpuImage,
     sampler: vk::Sampler,
@@ -568,13 +584,31 @@ impl WaterSystem {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn resize(
-        &mut self,
+    /// Builds the replacement scene-colour copy for `extent` without touching the live image.
+    pub fn prepare_resize(
+        &self,
         device: &ash::Device,
         allocator: &mut Allocator,
         budget: &mut VramBudgetTracker,
         extent: vk::Extent2D,
+    ) -> Result<PreparedWaterResize, EngineError> {
+        Ok(PreparedWaterResize(create_scene_copy(
+            device,
+            allocator,
+            budget,
+            extent,
+            self.hdr_format,
+        )?))
+    }
+
+    /// Installs a prepared scene-colour copy and releases the image it replaces.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_resize(
+        &mut self,
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        budget: &mut VramBudgetTracker,
+        prepared: PreparedWaterResize,
         frame_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         atmo_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         terrain_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
@@ -591,12 +625,10 @@ impl WaterSystem {
         post_sampler: vk::Sampler,
         weather_view: vk::ImageView,
         weather_sampler: vk::Sampler,
-    ) -> Result<(), EngineError> {
-        // Build the replacement before destroying the one in use, so an allocation failure
-        // leaves the water pass intact instead of resized-and-empty.
-        let new_copy = create_scene_copy(device, allocator, budget, extent, self.hdr_format)?;
-        self.scene_color_copy.destroy(device, allocator, budget);
-        self.scene_color_copy = new_copy;
+    ) {
+        let mut old_copy = prepared.0;
+        std::mem::swap(&mut self.scene_color_copy, &mut old_copy);
+        old_copy.destroy(device, allocator, budget);
         self.write_descriptors(
             device,
             frame_ubos,
@@ -616,7 +648,6 @@ impl WaterSystem {
             weather_view,
             weather_sampler,
         );
-        Ok(())
     }
 
     pub fn attach_swe_state(
