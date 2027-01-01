@@ -644,7 +644,7 @@ impl SceneState {
             wind_storm_mode: false,
             debug_view: DebugViewMode::Off,
             raw_materials: false,
-            fix_triplanar: false,
+            fix_triplanar: true,
             fix_sky_sh: true,
             cloud_preset: CloudCoverPreset::Cloudy,
             season: Season::Summer,
