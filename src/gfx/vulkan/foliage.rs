@@ -34,7 +34,7 @@ const FOLIAGE_SHADOW_FRAG_SPV: &[u8] = include_bytes!(concat!(
     "/shaders/foliage/foliage_shadow.frag.spv"
 ));
 
-pub const MAX_INSTANCES_PER_TYPE: u32 = 16384;
+pub const MAX_INSTANCES_PER_TYPE: u32 = 32768;
 const ARCHETYPE_COUNT: usize = 11;
 const INDIRECT_CMD_COUNT: usize = 16;
 
@@ -1022,10 +1022,12 @@ impl FoliageSystem {
 
         // (archetype, grid_spacing_m, grid_side)
         let passes = [
-            (0u32, 6.2_f32, 256u32),
-            (6u32, 8.0_f32, 144u32),
-            (7u32, 5.0_f32, 168u32),
-            (8u32, 0.36_f32, 192u32),
+            (0u32, 6.2_f32, 256u32),  // trees
+            (6u32, 8.0_f32, 144u32),  // macro boulders
+            (6u32, 2.3_f32, 160u32),  // small/medium broken hillside & shoreline scree rocks
+            (7u32, 3.6_f32, 168u32),  // denser low Nordic shrubs
+            (8u32, 0.55_f32, 160u32), // near dense grass (±44 m)
+            (8u32, 1.35_f32, 224u32), // mid-field 3D grass tussocks (±151 m)
         ];
         for (archetype, spacing, side) in passes {
             if archetype == 8 && !include_grass {
@@ -3768,13 +3770,13 @@ fn push_grass_clump(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
 
         let radial = if i < 6 {
             // Denser basal core blades near center
-            0.02 + 0.14 * h1
+            0.03 + 0.18 * h1
         } else {
-            0.08 + 0.30 * h1
+            0.10 + 0.42 * h1
         };
         let root = outward * radial;
-        let height = 0.24 + 0.50 * h2;
-        let base_half_w = (0.024 + 0.015 * h3) * 0.5;
+        let height = 0.32 + 0.52 * h2;
+        let base_half_w = (0.048 + 0.034 * h3) * 0.5;
         let bend = 0.08 + 0.32 * h0;
 
         let normal = (outward * 0.45 + Vec3::Y * 0.9).normalize().to_array();

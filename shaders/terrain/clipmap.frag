@@ -617,8 +617,10 @@ void main() {
         if (raw_mat) {
             scree_col = scree_lin;
         } else {
-            float scree_macro = mix(0.84, 1.16, fbm3(v_world_pos.xz * 0.018));
-            scree_col = mix(scree_col, scree_lin * 1.10, 0.86) * scree_macro;
+            float scree_luma = dot(scree_lin, vec3(0.2126, 0.7152, 0.0722));
+            vec3 cool_scree = mix(scree_lin, vec3(scree_luma), 0.45) * vec3(0.92, 0.96, 1.03);
+            float scree_macro = mix(0.80, 1.18, fbm3(v_world_pos.xz * 0.018));
+            scree_col = mix(scree_col, cool_scree * 1.06, 0.88) * scree_macro;
         }
         scree_pbr_rg = pbr_s_no.rg;
         scree_ao = pbr_s_no.b;
@@ -632,10 +634,10 @@ void main() {
     // Physical basalt cliff [0.07, 0.07, 0.08] vs dry granite [0.22, 0.22, 0.23].
     vec3 rock_dark = vec3(0.07, 0.07, 0.08);
     vec3 rock_light = vec3(0.22, 0.22, 0.23);
-    float rock_cavity_mod = mix(0.72, 1.16, dip_band)
-        * mix(0.42, 1.0, pow(smoothstep(0.18, 0.76, couloir), 1.35))
-        * mix(0.55, 1.0, cracks)
-        * mix(1.0, 1.16, ridge_mask);
+    float rock_cavity_mod = mix(0.68, 1.18, dip_band)
+        * mix(0.32, 1.0, pow(smoothstep(0.18, 0.76, couloir), 1.35))
+        * mix(0.45, 1.0, cracks)
+        * mix(1.0, 1.18, ridge_mask);
     vec3 rock_col = mix(rock_dark, rock_light, mix(strata, geo_band, 0.35) * mix(0.70, 1.15, micro_grain))
         * rock_cavity_mod;
     vec3 rock_pbr_pert = vec3(0.0);
@@ -771,14 +773,14 @@ void main() {
         }
         rock_ao = pbr_no.b;
         float iron_stain = fbm3(v_world_pos.xz * 0.011 + vec2(v_world_pos.y * 0.008));
-        vec3 rock_macro_tint = mix(vec3(0.92, 0.95, 1.03), vec3(1.06, 1.00, 0.94), iron_stain);
-        // Remove double AO multiply (pbr_ao modulates ao below) and cool warm sandstone toward Nordic granite.
+        vec3 rock_macro_tint = mix(vec3(0.84, 0.89, 0.98), vec3(1.04, 1.02, 0.98), iron_stain);
+        // Remove double AO multiply (pbr_ao modulates ao below) and grade warm sandstone to cool Nordic granite.
         vec3 rock_pbr_lin = srgb_to_linear(pbr_r.rgb);
         if (raw_mat) {
             rock_col = rock_pbr_lin;
         } else {
             float rock_luma = dot(rock_pbr_lin, vec3(0.2126, 0.7152, 0.0722));
-            rock_pbr_lin = mix(rock_pbr_lin, vec3(rock_luma), 0.20) * vec3(0.92, 0.96, 1.04);
+            rock_pbr_lin = mix(rock_pbr_lin, vec3(rock_luma), 0.58) * vec3(0.91, 0.96, 1.05);
             rock_col = mix(rock_col, rock_pbr_lin * rock_cavity_mod, 0.85) * rock_macro_tint;
         }
         rock_rough = mix(rock_rough, clamp(pbr_no.a, 0.60, 0.85), 0.70);
@@ -941,13 +943,15 @@ void main() {
         roughness = clamp(roughness + 0.10 * mr_n, 0.02, 1.0);
     }
 
-    if (wet > 0.005) {
-        float wet_dry = wet * (1.0 - effective_snow);
+    float shore_wet = smoothstep(water_level + 1.6, water_level - 0.1, elev);
+    float eff_wet = max(wet, shore_wet * 0.85);
+    if (eff_wet > 0.005) {
+        float wet_dry = eff_wet * (1.0 - effective_snow);
         float wet_share = 1.0 - (1.0 - 0.60) * (1.0 - exp(-3.0 * wet_dry)) / (1.0 - exp(-3.0));
         albedo *= wet_share;
         roughness = mix(roughness, roughness * 0.30, wet_dry * 0.88);
         mat_f0 = mix(mat_f0, 0.020, wet_dry * 0.75);
-        float wet_snow = wet * effective_snow;
+        float wet_snow = eff_wet * effective_snow;
         albedo = mix(albedo, vec3(0.60, 0.65, 0.68), wet_snow * 0.55);
         roughness = mix(roughness, 0.35, wet_snow * 0.75);
         float puddle_n = noise2d(v_world_pos.xz * 0.28 + vec2(3.1, 7.4));
@@ -983,12 +987,15 @@ void main() {
     if (grad_len > 2.4) {
         surf_grad *= 2.4 / grad_len;
     }
-    float pbr_n_fade = raw_mat ? 1.0 : mix(0.50, 1.0, mid_fade);
-    // Analytical world-space geological strata normal perturbation keeps distant rock cliffs
-    // crisp past 1450 m where screen-space derivatives lose micro-contrast.
-    float far_rock_w = smoothstep(220.0, 650.0, dist) * b_rock * (1.0 - b_snow * 0.85);
-    float strata_dy = cos((elev + v_world_pos.x * 0.14 - v_world_pos.z * 0.10) * 0.28) * 0.22;
-    vec3 strata_n_pert = vec3(0.0, strata_dy, 0.0) * far_rock_w;
+    float pbr_n_fade = raw_mat ? 1.0 : mix(0.78, 1.0, mid_fade);
+    // Analytical 3D world-space geological strata + cross-fracture normal perturbation keeps
+    // mid-ground peninsula and distant rock cliffs crisp past 1450 m.
+    float far_rock_w = smoothstep(45.0, 260.0, dist) * clamp(b_rock + b_scree * 0.55, 0.0, 1.0) * (1.0 - b_snow * 0.85);
+    float bed_p = (elev + v_world_pos.x * 0.14 - v_world_pos.z * 0.10) * 0.28;
+    float frac_p = (v_world_pos.x * 0.09 + v_world_pos.z * 0.13 + elev * 0.06) * 0.34;
+    float strata_dy = cos(bed_p) * 0.24;
+    float frac_d = cos(frac_p) * 0.18;
+    vec3 strata_n_pert = vec3(frac_d * 0.68, strata_dy, -frac_d * 0.73) * far_rock_w;
     vec3 n = raw_mat
         ? normalize(macro_n + pbr_pert)
         : normalize(macro_n + pbr_pert * pbr_n_fade + strata_n_pert - surf_grad * (bump_scale * 0.45));

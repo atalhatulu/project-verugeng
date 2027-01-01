@@ -510,10 +510,10 @@ void main() {
         float moss = smoothstep(2.4, 0.25, v_local_pos.y) * smoothstep(0.35, 0.72, fissure);
         base_color = mix(base_color, vec3(0.032, 0.062, 0.022), moss * 0.65);
     } else if (v_archetype > 7.5) {
-        // Opaque lush Nordic meadow grass (zero discard): root -> mid -> sunlit tip.
-        vec3 g_root = vec3(0.038, 0.062, 0.022);
-        vec3 g_mid = mix(vec3(0.078, 0.128, 0.036), vec3(0.135, 0.118, 0.042), smoothstep(0.35, 0.90, v_biome_var));
-        vec3 g_tip = mix(vec3(0.165, 0.205, 0.058), vec3(0.235, 0.182, 0.064), smoothstep(0.30, 0.88, v_biome_var));
+        // Opaque dry Nordic golden-olive meadow tussocks (zero discard): dark root AO -> sunlit tip.
+        vec3 g_root = vec3(0.020, 0.026, 0.013);
+        vec3 g_mid = mix(vec3(0.068, 0.088, 0.026), vec3(0.145, 0.115, 0.036), smoothstep(0.25, 0.85, v_biome_var));
+        vec3 g_tip = mix(vec3(0.160, 0.168, 0.048), vec3(0.255, 0.195, 0.065), smoothstep(0.20, 0.82, v_biome_var));
         vec3 grass_col = (v_tip_weight < 0.5)
             ? mix(g_root, g_mid, v_tip_weight * 2.0)
             : mix(g_mid, g_tip, (v_tip_weight - 0.5) * 2.0);
