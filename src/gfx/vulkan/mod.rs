@@ -46,6 +46,10 @@ use crate::gfx::vulkan::context::VulkanContext;
 use crate::gfx::vulkan::fog_lab::FogLabPass;
 use crate::gfx::vulkan::foliage::FoliageSystem;
 use crate::gfx::vulkan::gltf_mesh::{GltfBenchConfig, GltfMeshSystem};
+use crate::gfx::vulkan::graph::{
+    Access, FrameGraph, GraphRegistry, IMG_CSM_MAP, IMG_DEPTH, IMG_HDR_COLOR, IMG_SWAPCHAIN,
+    IMG_SWE, IMG_WIND, ImageId, ImageIo, Lifetime, PassDesc, PassId, Timestamps,
+};
 use crate::gfx::vulkan::hot_reload::compile_glsl_to_spv;
 use crate::gfx::vulkan::hud::{GpuPassTimings, HudMetrics, HudSystem};
 use crate::gfx::vulkan::image::GpuImage;
@@ -69,6 +73,57 @@ pub struct EguiFrameData {
     pub textures_delta: egui::TexturesDelta,
     pub pixels_per_point: f32,
 }
+
+// ---- Render graph pass declarations (see docs/RENDER_GRAPH_PLAN.md) ----
+const PHYSICS_WRITES: &[ImageIo] = &[
+    ImageIo {
+        id: IMG_WIND,
+        access: Access::Manual(vk::ImageLayout::GENERAL),
+    },
+    ImageIo {
+        id: IMG_SWE,
+        access: Access::Manual(vk::ImageLayout::GENERAL),
+    },
+];
+const CSM_MAP_WRITE: &[ImageIo] = &[ImageIo {
+    id: IMG_CSM_MAP,
+    access: Access::Manual(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+}];
+const DEPTH_WRITE: &[ImageIo] = &[ImageIo {
+    id: IMG_DEPTH,
+    access: Access::DepthWrite,
+}];
+
+const PASS_SKY_LUTS: PassDesc = PassDesc {
+    id: PassId::SkyLuts,
+    reads: &[],
+    writes: &[],
+    timestamps: Timestamps::both(0, 1),
+};
+const PASS_PHYSICS: PassDesc = PassDesc {
+    id: PassId::PhysicsStep,
+    reads: &[],
+    writes: PHYSICS_WRITES,
+    timestamps: Timestamps::NONE,
+};
+const PASS_SHADOW_CSM: PassDesc = PassDesc {
+    id: PassId::ShadowCsm,
+    reads: &[],
+    writes: CSM_MAP_WRITE,
+    timestamps: Timestamps::both(2, 3),
+};
+const PASS_TERRAIN_DEPTH: PassDesc = PassDesc {
+    id: PassId::TerrainDepthPrepass,
+    reads: &[],
+    writes: DEPTH_WRITE,
+    timestamps: Timestamps::both(4, 5),
+};
+const GRAPH_PASSES_STAGE1: &[PassDesc] = &[
+    PASS_SKY_LUTS,
+    PASS_PHYSICS,
+    PASS_SHADOW_CSM,
+    PASS_TERRAIN_DEPTH,
+];
 
 pub struct VulkanRenderer {
     context: VulkanContext,
@@ -102,6 +157,8 @@ pub struct VulkanRenderer {
     timestamp_period_ms: f64,
     query_written: [bool; FRAMES_IN_FLIGHT],
     gpu_timings: GpuPassTimings,
+    graph: FrameGraph,
+    render_graph: bool,
     prev_view_proj: Mat4,
     frame_counter: u64,
     vsync: bool,
@@ -471,6 +528,61 @@ impl VulkanRenderer {
             swapchain.extent.height,
         );
 
+        // Render graph registry: ids are assigned in the fixed order of graph::IMG_*.
+        let mut registry = GraphRegistry::new();
+        import_graph_image(
+            &mut registry,
+            &hdr_color,
+            vk::ImageAspectFlags::COLOR,
+            Lifetime::PerFrameWrite,
+            IMG_HDR_COLOR,
+        );
+        import_graph_image(
+            &mut registry,
+            &depth,
+            vk::ImageAspectFlags::DEPTH,
+            Lifetime::PerFrameWrite,
+            IMG_DEPTH,
+        );
+        import_graph_image(
+            &mut registry,
+            &shadows.csm_map,
+            vk::ImageAspectFlags::DEPTH,
+            Lifetime::PerFrameWrite,
+            IMG_CSM_MAP,
+        );
+        let sc_id = registry.import(
+            swapchain.images[0],
+            swapchain.views[0],
+            swapchain.extent,
+            swapchain.format,
+            vk::ImageAspectFlags::COLOR,
+            Lifetime::PerFrameWrite,
+        );
+        assert_eq!(
+            sc_id, IMG_SWAPCHAIN,
+            "render graph image import order changed"
+        );
+        import_graph_image(
+            &mut registry,
+            &physics.wind_field,
+            vk::ImageAspectFlags::COLOR,
+            Lifetime::Retained,
+            IMG_WIND,
+        );
+        import_graph_image(
+            &mut registry,
+            &physics.swe_state[0],
+            vk::ImageAspectFlags::COLOR,
+            Lifetime::Retained,
+            IMG_SWE,
+        );
+        let graph = FrameGraph::new(registry);
+        let render_graph = match std::env::var("VERUGENG_RENDER_GRAPH") {
+            Ok(v) => v == "1",
+            Err(_) => false,
+        };
+
         Ok(Self {
             context,
             budget,
@@ -502,6 +614,8 @@ impl VulkanRenderer {
             timestamp_period_ms,
             query_written: [false; FRAMES_IN_FLIGHT],
             gpu_timings: GpuPassTimings::default(),
+            graph,
+            render_graph,
             prev_view_proj,
             frame_counter: 0,
             vsync: config.window.vsync,
@@ -945,57 +1059,12 @@ impl VulkanRenderer {
         }
         let query_pool = self.query_pools[frame_idx];
         if self.query_written[frame_idx] {
-            let mut ts = [0u64; 24];
-            let res = unsafe {
-                self.context.device.get_query_pool_results(
-                    query_pool,
-                    0,
-                    &mut ts,
-                    vk::QueryResultFlags::TYPE_64,
-                )
-            };
-            if res.is_ok() {
-                let dt = |a: usize, b: usize| -> f32 {
-                    (ts[b].saturating_sub(ts[a]) as f64 * self.timestamp_period_ms) as f32
-                };
-                let sample = GpuPassTimings {
-                    sky_ms: dt(0, 1) + dt(14, 15),
-                    shadow_ms: dt(2, 3),
-                    terrain_ms: dt(4, 5) + dt(12, 13),
-                    aof_ms: dt(6, 7),
-                    clouds_ms: dt(8, 9) + dt(18, 19),
-                    foliage_ms: dt(10, 11) + dt(16, 17),
-                    foliage_setup_ms: dt(10, 11),
-                    foliage_draw_ms: dt(16, 17),
-                    water_ms: dt(20, 21),
-                    post_ms: dt(22, 23),
-                    total_gpu_ms: dt(0, 23),
-                };
-                if self.gpu_timings.total_gpu_ms == 0.0 {
-                    self.gpu_timings = sample;
-                } else {
-                    let blend = |old: f32, new: f32| old * 0.85 + new * 0.15;
-                    self.gpu_timings = GpuPassTimings {
-                        sky_ms: blend(self.gpu_timings.sky_ms, sample.sky_ms),
-                        shadow_ms: blend(self.gpu_timings.shadow_ms, sample.shadow_ms),
-                        terrain_ms: blend(self.gpu_timings.terrain_ms, sample.terrain_ms),
-                        aof_ms: blend(self.gpu_timings.aof_ms, sample.aof_ms),
-                        clouds_ms: blend(self.gpu_timings.clouds_ms, sample.clouds_ms),
-                        foliage_ms: blend(self.gpu_timings.foliage_ms, sample.foliage_ms),
-                        foliage_setup_ms: blend(
-                            self.gpu_timings.foliage_setup_ms,
-                            sample.foliage_setup_ms,
-                        ),
-                        foliage_draw_ms: blend(
-                            self.gpu_timings.foliage_draw_ms,
-                            sample.foliage_draw_ms,
-                        ),
-                        water_ms: blend(self.gpu_timings.water_ms, sample.water_ms),
-                        post_ms: blend(self.gpu_timings.post_ms, sample.post_ms),
-                        total_gpu_ms: blend(self.gpu_timings.total_gpu_ms, sample.total_gpu_ms),
-                    };
-                }
-            }
+            self.graph.collect_timings(
+                &self.context.device,
+                query_pool,
+                self.timestamp_period_ms,
+                &mut self.gpu_timings,
+            );
         }
         let image_available = self.sync.frames[frame_idx].image_available;
         let cmd = self.sync.frames[frame_idx].command_buffer;
@@ -1053,6 +1122,9 @@ impl VulkanRenderer {
         self.terrain_ubos[frame_idx].write_pod(&terrain_uniform)?;
         self.shadow_ubos[frame_idx].write_pod(&shadow_uniform)?;
 
+        let has_procedural = scene.tree_lab_mode || scene.runtime.has_any_procedural_feature();
+        let use_graph = self.render_graph && has_procedural;
+
         let device = &self.context.device;
         unsafe {
             device
@@ -1066,6 +1138,13 @@ impl VulkanRenderer {
                 )
                 .map_err(|e| EngineError::Vulkan(format!("begin_command_buffer failed: {e}")))?;
             device.cmd_reset_query_pool(cmd, query_pool, 0, 24);
+        }
+        if use_graph {
+            // The planner emits the frame-start ALL_COMMANDS barrier only when a retained
+            // image touched last frame is written again this frame.
+            self.graph
+                .begin_frame(device, cmd, query_pool, GRAPH_PASSES_STAGE1);
+        } else {
             // Frame-start barrier: single-copy render targets (hdr_color, depth, CSM, TAA/bloom/AO/froxel
             // histories) are rewritten every frame while the previous frame may still be reading them.
             // Submission only waits on the swapchain acquire semaphore, so without this the frame N writes
@@ -1076,7 +1155,9 @@ impl VulkanRenderer {
                 .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
             let frame_start_dep = vk::DependencyInfo::default().memory_barriers(&frame_start);
-            device.cmd_pipeline_barrier2(cmd, &frame_start_dep);
+            unsafe {
+                device.cmd_pipeline_barrier2(cmd, &frame_start_dep);
+            }
         }
         let write_ts = |idx: u32| unsafe {
             device.cmd_write_timestamp2(
@@ -1094,6 +1175,9 @@ impl VulkanRenderer {
                 match $expr {
                     Ok(value) => value,
                     Err(err) => {
+                        if use_graph {
+                            self.graph.abort_frame(device, cmd);
+                        }
                         unsafe {
                             let _ = device.end_command_buffer(cmd);
                         }
@@ -1104,8 +1188,15 @@ impl VulkanRenderer {
         }
 
         // 1. Sky LUTs + optional Phase 3 GPU physics step.
-        write_ts(0);
+        if use_graph {
+            self.graph.begin_pass(device, cmd, PassId::SkyLuts);
+        } else {
+            write_ts(0);
+        }
         self.sky.record_luts(device, cmd, frame_idx);
+        if use_graph {
+            self.graph.begin_pass(device, cmd, PassId::PhysicsStep);
+        }
         self.physics.ensure_swe_ready(device, cmd);
         // Wind (foliage sway, cloud drift, cloth) and branch fracture must step every frame;
         // the SWE shallow-water step is gated by the scene flag inside.
@@ -1129,11 +1220,15 @@ impl VulkanRenderer {
                 water_step: scene.water_sim_enabled,
             },
         );
-        write_ts(1);
+        if use_graph {
+            self.graph.end_pass(device, cmd, PassId::PhysicsStep);
+            self.graph.end_pass(device, cmd, PassId::SkyLuts);
+        } else {
+            write_ts(1);
+        }
 
         let sc_image = self.swapchain.images[image_index as usize];
         let sc_view = self.swapchain.views[image_index as usize];
-        let has_procedural = scene.tree_lab_mode || scene.runtime.has_any_procedural_feature();
         if !has_procedural {
             let rgb = match scene.environment_mode {
                 crate::scene::asset::EnvironmentMode::Empty { background } => {
@@ -1249,7 +1344,11 @@ impl VulkanRenderer {
                 .has_feature(crate::scene::runtime::SceneFeature::Foliage);
             // Full procedural landscape render passes (gated per RuntimeScene node).
             // 2. 3-cascade texel-snapped shadow map (CSM).
-            write_ts(2);
+            if use_graph {
+                self.graph.begin_pass(device, cmd, PassId::ShadowCsm);
+            } else {
+                write_ts(2);
+            }
             let updated_csm = self.shadows.record_csm(
                 device,
                 cmd,
@@ -1273,23 +1372,32 @@ impl VulkanRenderer {
                 &scene.runtime,
                 updated_csm,
             );
-            write_ts(3);
+            if use_graph {
+                self.graph.end_pass(device, cmd, PassId::ShadowCsm);
+            } else {
+                write_ts(3);
+            }
 
             // 3. Terrain depth pre-pass + GTAO + Froxels.
-            write_ts(4);
-            cmd_image_barrier(
-                device,
-                cmd,
-                self.depth.image,
-                vk::ImageAspectFlags::DEPTH,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags2::TOP_OF_PIPE,
-                vk::AccessFlags2::NONE,
-                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            );
+            if use_graph {
+                self.graph
+                    .begin_pass(device, cmd, PassId::TerrainDepthPrepass);
+            } else {
+                write_ts(4);
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    self.depth.image,
+                    vk::ImageAspectFlags::DEPTH,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                );
+            }
             self.terrain.record_depth_prepass(
                 device,
                 cmd,
@@ -1298,7 +1406,12 @@ impl VulkanRenderer {
                 [scene.camera.position.x, scene.camera.position.z],
                 has_terrain && scene.show_terrain && !scene.tree_lab_mode,
             );
-            write_ts(5);
+            if use_graph {
+                self.graph
+                    .end_pass(device, cmd, PassId::TerrainDepthPrepass);
+            } else {
+                write_ts(5);
+            }
 
             write_ts(6);
             cmd_image_barrier(
@@ -1950,6 +2063,25 @@ impl Drop for VulkanRenderer {
         self.sync.destroy(&self.context.device);
         self.context.drop_allocator();
     }
+}
+
+/// Imports a renderer-owned image into the graph registry and asserts the fixed id order.
+fn import_graph_image(
+    registry: &mut GraphRegistry,
+    image: &GpuImage,
+    aspect: vk::ImageAspectFlags,
+    lifetime: Lifetime,
+    want: ImageId,
+) {
+    let id = registry.import(
+        image.image,
+        image.view,
+        image.extent,
+        image.format,
+        aspect,
+        lifetime,
+    );
+    assert_eq!(id, want, "render graph image import order changed");
 }
 
 /// Releases the swapchain and render targets built for a resize that cannot be committed because

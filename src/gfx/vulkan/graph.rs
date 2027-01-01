@@ -542,6 +542,213 @@ pub fn sample_timings(ts: &[u64; 24], timestamp_period_ms: f64) -> GpuPassTiming
     }
 }
 
+struct PlannedPass {
+    id: PassId,
+    begin_ts: Option<u8>,
+    end_ts: Option<u8>,
+    ops: Vec<Op<'static>>,
+}
+
+/// Executes a planned frame: emits the frame-start barrier at `begin_frame`, each pass's
+/// planned barriers and timestamps at `begin_pass`/`end_pass`, and keeps `record_*`
+/// signatures untouched (the graph is a separate field, so callers take disjoint borrows).
+pub struct FrameGraph {
+    reg: GraphRegistry,
+    steps: Vec<Step<'static>>,
+    planned: Vec<PlannedPass>,
+    next_pass: usize,
+    active: Vec<(PassId, Option<u8>)>,
+    query_pool: vk::QueryPool,
+}
+
+impl FrameGraph {
+    pub fn new(reg: GraphRegistry) -> Self {
+        Self {
+            reg,
+            steps: Vec::new(),
+            planned: Vec::new(),
+            next_pass: 0,
+            active: Vec::new(),
+            query_pool: vk::QueryPool::null(),
+        }
+    }
+
+    /// Called once per frame after `begin_command_buffer`. Plans the declared passes and
+    /// emits the frame-start barrier (if the plan produced one).
+    pub fn begin_frame(
+        &mut self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        query_pool: vk::QueryPool,
+        passes: &[PassDesc],
+    ) {
+        self.query_pool = query_pool;
+        self.next_pass = 0;
+        self.active.clear();
+        self.planned.clear();
+        plan_into(passes, &mut self.reg, &mut self.steps);
+
+        let mut pending_ops: Vec<Vec<Op<'static>>> =
+            (0..passes.len()).map(|_| Vec::new()).collect();
+        let mut pending_begin: Vec<Option<u8>> = vec![None; passes.len()];
+        let mut next_index = 0usize;
+        for step in self.steps.drain(..) {
+            match step {
+                Step::Barrier { pass, ops } if pass == FRAME_START => {
+                    record_ops(device, cmd, &ops);
+                }
+                Step::Barrier { pass, ops } => {
+                    if let Some(dst) = pending_ops.get_mut(pass as usize) {
+                        dst.extend(ops);
+                    }
+                }
+                Step::Timestamp {
+                    slot,
+                    at: TimestampAt::Before,
+                } => {
+                    if let Some(dst) = pending_begin.get_mut(next_index) {
+                        *dst = Some(slot);
+                    }
+                }
+                Step::Timestamp {
+                    slot,
+                    at: TimestampAt::After,
+                } => {
+                    if let Some(p) = self.planned.last_mut() {
+                        p.end_ts = Some(slot);
+                    }
+                }
+                Step::BeginPass(id) => {
+                    let ops = pending_ops
+                        .get_mut(next_index)
+                        .map(std::mem::take)
+                        .unwrap_or_default();
+                    let begin_ts = pending_begin.get(next_index).copied().flatten();
+                    self.planned.push(PlannedPass {
+                        id,
+                        begin_ts,
+                        end_ts: None,
+                        ops,
+                    });
+                    next_index += 1;
+                }
+            }
+        }
+    }
+
+    /// Emits the begin timestamp and planned barriers for `id`, asserts it is the next
+    /// planned pass, and returns its start timestamp slot (0 when none).
+    pub fn begin_pass(&mut self, device: &ash::Device, cmd: vk::CommandBuffer, id: PassId) -> u8 {
+        assert!(
+            self.next_pass < self.planned.len(),
+            "render graph: pass {id:?} has no plan slot"
+        );
+        let idx = self.next_pass;
+        assert_eq!(
+            self.planned[idx].id, id,
+            "render graph: pass order mismatch (planned {:?}, got {id:?})",
+            self.planned[idx].id
+        );
+        let begin = self.planned[idx].begin_ts;
+        if let Some(b) = begin {
+            write_ts(device, cmd, self.query_pool, b);
+        }
+        let ops = std::mem::take(&mut self.planned[idx].ops);
+        if !ops.is_empty() {
+            record_ops(device, cmd, &ops);
+        }
+        let end = self.planned[idx].end_ts;
+        self.active.push((id, end));
+        self.next_pass = idx + 1;
+        begin.unwrap_or(0)
+    }
+
+    /// Emits the end timestamp for `id`.
+    pub fn end_pass(&mut self, device: &ash::Device, cmd: vk::CommandBuffer, id: PassId) {
+        let Some(pos) = self.active.iter().rposition(|(active, _)| *active == id) else {
+            debug_assert!(false, "render graph: end_pass({id:?}) without begin_pass");
+            return;
+        };
+        let (_, end) = self.active.remove(pos);
+        if let Some(e) = end {
+            write_ts(device, cmd, self.query_pool, e);
+        }
+    }
+
+    /// Abandons an in-progress frame after a recording error. Emits nothing further; the next
+    /// `begin_frame` re-derives everything from the pass declarations.
+    pub fn abort_frame(&mut self, _device: &ash::Device, _cmd: vk::CommandBuffer) {
+        self.active.clear();
+        self.next_pass = self.planned.len();
+    }
+
+    /// Reads the query pool's timestamps, samples them and folds them into `out` with the
+    /// existing 0.85/0.15 blend so the log line stays byte-identical.
+    pub fn collect_timings(
+        &self,
+        device: &ash::Device,
+        pool: vk::QueryPool,
+        timestamp_period_ms: f64,
+        out: &mut GpuPassTimings,
+    ) {
+        let mut ts = [0u64; 24];
+        let res = unsafe {
+            device.get_query_pool_results(pool, 0, &mut ts, vk::QueryResultFlags::TYPE_64)
+        };
+        if res.is_err() {
+            return;
+        }
+        let sample = sample_timings(&ts, timestamp_period_ms);
+        if out.total_gpu_ms == 0.0 {
+            *out = sample;
+        } else {
+            let blend = |old: f32, new: f32| old * 0.85 + new * 0.15;
+            *out = GpuPassTimings {
+                sky_ms: blend(out.sky_ms, sample.sky_ms),
+                shadow_ms: blend(out.shadow_ms, sample.shadow_ms),
+                terrain_ms: blend(out.terrain_ms, sample.terrain_ms),
+                aof_ms: blend(out.aof_ms, sample.aof_ms),
+                clouds_ms: blend(out.clouds_ms, sample.clouds_ms),
+                foliage_ms: blend(out.foliage_ms, sample.foliage_ms),
+                foliage_setup_ms: blend(out.foliage_setup_ms, sample.foliage_setup_ms),
+                foliage_draw_ms: blend(out.foliage_draw_ms, sample.foliage_draw_ms),
+                water_ms: blend(out.water_ms, sample.water_ms),
+                post_ms: blend(out.post_ms, sample.post_ms),
+                total_gpu_ms: blend(out.total_gpu_ms, sample.total_gpu_ms),
+            };
+        }
+    }
+}
+
+fn write_ts(device: &ash::Device, cmd: vk::CommandBuffer, pool: vk::QueryPool, slot: u8) {
+    unsafe {
+        device.cmd_write_timestamp2(
+            cmd,
+            vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+            pool,
+            slot as u32,
+        );
+    }
+}
+
+fn record_ops(device: &ash::Device, cmd: vk::CommandBuffer, ops: &[Op<'static>]) {
+    let mut images: Vec<vk::ImageMemoryBarrier2<'static>> = Vec::new();
+    let mut buffers: Vec<vk::BufferMemoryBarrier2<'static>> = Vec::new();
+    let mut globals: Vec<vk::MemoryBarrier2<'static>> = Vec::new();
+    for op in ops {
+        match op {
+            Op::Image(b) => images.push(*b),
+            Op::Buffer(b) => buffers.push(*b),
+            Op::Global(b) => globals.push(*b),
+        }
+    }
+    let dep = vk::DependencyInfo::default()
+        .memory_barriers(&globals)
+        .buffer_memory_barriers(&buffers)
+        .image_memory_barriers(&images);
+    unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
