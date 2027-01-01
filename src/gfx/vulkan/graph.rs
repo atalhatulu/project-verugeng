@@ -198,24 +198,29 @@ pub enum Lifetime {
 }
 
 /// Query-pool slots a pass owns. `begin` is written at `begin_pass`, `end` at `end_pass`;
-/// `None` lets two passes share one timestamp run exactly like the old `write_ts` calls
-/// (PostTaa owns 22, Tonemap owns 23).
+/// `burst` writes every slot in the inclusive range at `end_pass` in one instant, which is
+/// how the studio path reproduces the old `for idx in 2..=22 { write_ts(idx) }` burst so
+/// all 24 queries of the pool have a value (an unwritten query makes the whole
+/// `get_query_pool_results` call return `VK_NOT_READY`).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Timestamps {
     pub begin: Option<u8>,
     pub end: Option<u8>,
+    pub burst: Option<(u8, u8)>,
 }
 
 impl Timestamps {
     pub const NONE: Self = Self {
         begin: None,
         end: None,
+        burst: None,
     };
 
     pub const fn both(begin: u8, end: u8) -> Self {
         Self {
             begin: Some(begin),
             end: Some(end),
+            burst: None,
         }
     }
 
@@ -223,6 +228,7 @@ impl Timestamps {
         Self {
             begin: Some(begin),
             end: None,
+            burst: None,
         }
     }
 
@@ -230,6 +236,16 @@ impl Timestamps {
         Self {
             begin: None,
             end: Some(end),
+            burst: None,
+        }
+    }
+
+    /// Writes `first..=last` at `end_pass`, all at the same instant.
+    pub const fn burst(first: u8, last: u8) -> Self {
+        Self {
+            begin: None,
+            end: None,
+            burst: Some((first, last)),
         }
     }
 }
@@ -546,6 +562,7 @@ struct PlannedPass {
     id: PassId,
     begin_ts: Option<u8>,
     end_ts: Option<u8>,
+    burst: Option<(u8, u8)>,
     ops: Vec<Op<'static>>,
 }
 
@@ -557,7 +574,7 @@ pub struct FrameGraph {
     steps: Vec<Step<'static>>,
     planned: Vec<PlannedPass>,
     next_pass: usize,
-    active: Vec<(PassId, Option<u8>)>,
+    active: Vec<(PassId, Option<u8>, Option<(u8, u8)>)>,
     query_pool: vk::QueryPool,
 }
 
@@ -635,10 +652,12 @@ impl FrameGraph {
                         .map(std::mem::take)
                         .unwrap_or_default();
                     let begin_ts = pending_begin.get(next_index).copied().flatten();
+                    let burst = passes.get(next_index).and_then(|p| p.timestamps.burst);
                     self.planned.push(PlannedPass {
                         id,
                         begin_ts,
                         end_ts: None,
+                        burst,
                         ops,
                     });
                     next_index += 1;
@@ -669,20 +688,26 @@ impl FrameGraph {
             record_ops(device, cmd, &ops);
         }
         let end = self.planned[idx].end_ts;
-        self.active.push((id, end));
+        let burst = self.planned[idx].burst;
+        self.active.push((id, end, burst));
         self.next_pass = idx + 1;
         begin.unwrap_or(0)
     }
 
-    /// Emits the end timestamp for `id`.
+    /// Emits the end timestamp for `id` (and any folded burst slots it owns).
     pub fn end_pass(&mut self, device: &ash::Device, cmd: vk::CommandBuffer, id: PassId) {
-        let Some(pos) = self.active.iter().rposition(|(active, _)| *active == id) else {
+        let Some(pos) = self.active.iter().rposition(|(active, _, _)| *active == id) else {
             debug_assert!(false, "render graph: end_pass({id:?}) without begin_pass");
             return;
         };
-        let (_, end) = self.active.remove(pos);
+        let (_, end, burst) = self.active.remove(pos);
         if let Some(e) = end {
             write_ts(device, cmd, self.query_pool, e);
+        }
+        if let Some((first, last)) = burst {
+            for slot in first..=last {
+                write_ts(device, cmd, self.query_pool, slot);
+            }
         }
     }
 
@@ -1181,5 +1206,149 @@ mod tests {
         assert_eq!(t.water_ms, dt(20, 21));
         assert_eq!(t.post_ms, dt(22, 23));
         assert_eq!(t.total_gpu_ms, dt(0, 23));
+    }
+
+    #[test]
+    fn procedural_then_studio_then_procedural() {
+        // Two slots: id0 is a per-frame target (swapchain / hdr_color stand-in), id1 is a
+        // retained history image (TAA / cloud history stand-in).
+        let mut reg = GraphRegistry::new();
+        let per_frame = reg.import(
+            vk::Image::from_raw(1),
+            vk::ImageView::from_raw(1),
+            vk::Extent2D {
+                width: 64,
+                height: 64,
+            },
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageAspectFlags::COLOR,
+            Lifetime::PerFrameWrite,
+        );
+        let retained = reg.import(
+            vk::Image::from_raw(2),
+            vk::ImageView::from_raw(2),
+            vk::Extent2D {
+                width: 64,
+                height: 64,
+            },
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageAspectFlags::COLOR,
+            Lifetime::Retained,
+        );
+        assert_eq!(per_frame, ImageId(0));
+        assert_eq!(retained, ImageId(1));
+
+        let procedural = [
+            PassDesc {
+                id: PassId::TerrainForward,
+                reads: &[],
+                writes: &[
+                    ImageIo {
+                        id: ImageId(0),
+                        access: Access::ColorWrite,
+                    },
+                    ImageIo {
+                        id: ImageId(1),
+                        access: Access::Manual(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                    },
+                ],
+                timestamps: Timestamps::NONE,
+            },
+            PassDesc {
+                id: PassId::PostTaa,
+                reads: &[
+                    ImageIo {
+                        id: ImageId(0),
+                        access: Access::SampledRead,
+                    },
+                    ImageIo {
+                        id: ImageId(1),
+                        access: Access::SampledRead,
+                    },
+                ],
+                writes: &[],
+                timestamps: Timestamps::NONE,
+            },
+        ];
+        let studio = [
+            PassDesc {
+                id: PassId::StudioMeshes,
+                reads: &[],
+                writes: &[ImageIo {
+                    id: ImageId(0),
+                    access: Access::ColorWrite,
+                }],
+                timestamps: Timestamps::NONE,
+            },
+            PassDesc {
+                id: PassId::Present,
+                reads: &[],
+                writes: &[ImageIo {
+                    id: ImageId(0),
+                    access: Access::Present,
+                }],
+                timestamps: Timestamps::NONE,
+            },
+        ];
+
+        // Frame 1: procedural. Both slots start undefined; the per-frame target is
+        // transitioned once, the retained history is left SHADER_READ_ONLY by the Manual write.
+        let proc1 = plan(&procedural, &mut reg);
+        let b = image_barriers(&proc1, 0);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].old_layout, vk::ImageLayout::UNDEFINED);
+        assert_eq!(b[0].new_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        assert_eq!(b[0].image, vk::Image::from_raw(1));
+        assert_eq!(
+            reg.slot(ImageId(0)).layout,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        );
+        assert_eq!(
+            reg.slot(ImageId(1)).layout,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        );
+
+        // Frame 2: studio. The per-frame target restarts from UNDEFINED (PerFrameWrite) so
+        // the frame discards last frame's contents; the retained slot is not part of the
+        // studio frame and must keep its committed layout.
+        let studio_steps = plan(&studio, &mut reg);
+        assert_eq!(barrier_steps(&studio_steps, FRAME_START), 0);
+        let b = image_barriers(&studio_steps, 0);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].old_layout, vk::ImageLayout::UNDEFINED);
+        assert_eq!(b[0].new_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        assert_eq!(
+            reg.slot(ImageId(0)).layout,
+            vk::ImageLayout::PRESENT_SRC_KHR
+        );
+        assert_eq!(
+            reg.slot(ImageId(1)).layout,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            "studio frame must not reset a retained slot's layout"
+        );
+
+        // Frame 3: procedural again. The per-frame target re-enters at UNDEFINED even though
+        // the studio frame left it as PRESENT_SRC_KHR, and the untouched-from-studio
+        // retained slot needs no frame-start global barrier and no read barrier.
+        let proc2 = plan(&procedural, &mut reg);
+        assert_eq!(
+            barrier_steps(&proc2, FRAME_START),
+            0,
+            "retained slot was not touched by the studio frame: no global barrier"
+        );
+        let b = image_barriers(&proc2, 0);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].old_layout, vk::ImageLayout::UNDEFINED);
+        assert_eq!(b[0].new_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        assert_eq!(b[0].src_stage_mask, vk::PipelineStageFlags2::TOP_OF_PIPE);
+        // Pass 1 reads the retained slot again with an unchanged layout: the only barrier it
+        // gets is the RAW one on the per-frame target it also samples, never one on id1.
+        let p1 = image_barriers(&proc2, 1);
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].image, vk::Image::from_raw(1));
+        assert_eq!(
+            reg.slot(ImageId(1)).layout,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        );
     }
 }

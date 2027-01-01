@@ -251,7 +251,7 @@ const PASS_TONEMAP: PassDesc = PassDesc {
     id: PassId::Tonemap,
     reads: &[],
     writes: SWAPCHAIN_WRITE_IO,
-    timestamps: Timestamps::end(23),
+    timestamps: Timestamps::NONE,
 };
 const PASS_SCREENSHOT_COPY: PassDesc = PassDesc {
     id: PassId::ScreenshotCopy,
@@ -259,14 +259,75 @@ const PASS_SCREENSHOT_COPY: PassDesc = PassDesc {
     writes: &[],
     timestamps: Timestamps::NONE,
 };
+// The frame closes on `Present`: it emits the swapchain -> PRESENT_SRC_KHR transition and
+// writes the frame's final timestamp, exactly where the hand-written path wrote ts 23
+// (after HUD/egui, before the present transition).
 const PASS_PRESENT: PassDesc = PassDesc {
     id: PassId::Present,
     reads: &[],
     writes: SWAPCHAIN_PRESENT_IO,
+    timestamps: Timestamps::end(23),
+};
+
+// ---- Studio (non-procedural) path: swapchain preview, cleared depth / CSM ----
+// The pass owns the swapchain clear, the depth clear and `record_clear_cascades`'s
+// UNDEFINED -> DEPTH_ATTACHMENT -> SHADER_READ_ONLY dance per cascade, so csm_map is
+// declared Manual with the layout the pass leaves it in.
+const STUDIO_WRITES: &[ImageIo] = &[
+    ImageIo {
+        id: IMG_SWAPCHAIN,
+        access: Access::ColorWrite,
+    },
+    ImageIo {
+        id: IMG_DEPTH,
+        access: Access::DepthWrite,
+    },
+    ImageIo {
+        id: IMG_CSM_MAP,
+        access: Access::Manual(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+    },
+];
+const PASS_STUDIO: PassDesc = PassDesc {
+    id: PassId::StudioMeshes,
+    reads: &[],
+    writes: STUDIO_WRITES,
+    // The studio path has no per-pass buckets: it writes slots 2..=22 at one instant, the
+    // same burst the hand-written path emitted (a partially written query pool makes
+    // `get_query_pool_results` return VK_NOT_READY for the whole frame).
+    timestamps: Timestamps::burst(2, 22),
+};
+// Same pass when FogLab follows: FogLab owns the burst so it lands after both passes,
+// exactly like the old burst after the fog draw.
+const PASS_STUDIO_FOG: PassDesc = PassDesc {
+    id: PassId::StudioMeshes,
+    reads: &[],
+    writes: STUDIO_WRITES,
+    timestamps: Timestamps::NONE,
+};
+const PASS_FOG_LAB: PassDesc = PassDesc {
+    id: PassId::FogLab,
+    reads: DEPTH_READ_IO,
+    writes: SWAPCHAIN_WRITE_IO,
+    timestamps: Timestamps::burst(2, 22),
+};
+// HUD and egui draw with LOAD onto the frame's colour: both declare a swapchain
+// ColorWrite so the planner tracks the layout into `Present`.
+const PASS_HUD: PassDesc = PassDesc {
+    id: PassId::Hud,
+    reads: &[],
+    writes: SWAPCHAIN_WRITE_IO,
+    timestamps: Timestamps::NONE,
+};
+const PASS_EGUI: PassDesc = PassDesc {
+    id: PassId::Egui,
+    reads: &[],
+    writes: SWAPCHAIN_WRITE_IO,
     timestamps: Timestamps::NONE,
 };
 
-const GRAPH_PASSES: &[PassDesc] = &[
+/// Pass order of the procedural frame, without the optional tail (screenshot copy is
+/// inserted by the caller between the overlay passes and `Present`).
+const PROCEDURAL_PASSES: &[PassDesc] = &[
     PASS_SKY_LUTS,
     PASS_PHYSICS,
     PASS_SHADOW_CSM,
@@ -281,25 +342,6 @@ const GRAPH_PASSES: &[PassDesc] = &[
     PASS_WATER,
     PASS_POST_TAA,
     PASS_TONEMAP,
-    PASS_PRESENT,
-];
-const GRAPH_PASSES_SCREENSHOT: &[PassDesc] = &[
-    PASS_SKY_LUTS,
-    PASS_PHYSICS,
-    PASS_SHADOW_CSM,
-    PASS_TERRAIN_DEPTH,
-    PASS_GTAO,
-    PASS_CLOUDS_COMPUTE,
-    PASS_FOLIAGE_SCATTER,
-    PASS_TERRAIN_FORWARD,
-    PASS_SKY_HDR,
-    PASS_FOLIAGE_DRAW,
-    PASS_CLOUDS_COMPOSITE,
-    PASS_WATER,
-    PASS_POST_TAA,
-    PASS_TONEMAP,
-    PASS_SCREENSHOT_COPY,
-    PASS_PRESENT,
 ];
 
 pub struct VulkanRenderer {
@@ -1316,7 +1358,15 @@ impl VulkanRenderer {
         self.shadow_ubos[frame_idx].write_pod(&shadow_uniform)?;
 
         let has_procedural = scene.tree_lab_mode || scene.runtime.has_any_procedural_feature();
-        let use_graph = self.render_graph && has_procedural;
+        let use_graph = self.render_graph;
+        let want_screenshot = screenshot_target.is_some() && self.swapchain.supports_transfer_src;
+        let studio_fog = !has_procedural && scene.fog_sim.is_some();
+        let hud_visible = !matches!(
+            scene.environment_mode,
+            crate::scene::asset::EnvironmentMode::Empty { .. }
+        ) && (scene.show_hud || scene.show_crosshair || scene.show_menu);
+        let egui_draw = egui_data.as_ref().is_some_and(|f| !f.primitives.is_empty())
+            && self.egui_renderer.is_some();
 
         let device = &self.context.device;
         unsafe {
@@ -1333,17 +1383,36 @@ impl VulkanRenderer {
             device.cmd_reset_query_pool(cmd, query_pool, 0, 24);
         }
         if use_graph {
-            // The planner emits the frame-start ALL_COMMANDS barrier only when a retained
-            // image touched last frame is written again this frame.
-            let want_screenshot =
-                screenshot_target.is_some() && self.swapchain.supports_transfer_src;
-            let passes = if want_screenshot {
-                GRAPH_PASSES_SCREENSHOT
+            // Every path (procedural and studio/empty/fog) is graph-planned. The planner emits
+            // the frame-start ALL_COMMANDS barrier only when a retained image touched last
+            // frame is written again this frame.
+            let mut passes: Vec<PassDesc> = Vec::with_capacity(PROCEDURAL_PASSES.len() + 4);
+            if has_procedural {
+                passes.extend_from_slice(PROCEDURAL_PASSES);
             } else {
-                GRAPH_PASSES
-            };
+                // Studio frames still run the sky LUTs and the GPU physics step (recorded
+                // below for every path), so the same two nodes open the studio plan.
+                passes.push(PASS_SKY_LUTS);
+                passes.push(PASS_PHYSICS);
+                if studio_fog {
+                    passes.push(PASS_STUDIO_FOG);
+                    passes.push(PASS_FOG_LAB);
+                } else {
+                    passes.push(PASS_STUDIO);
+                }
+            }
+            if hud_visible {
+                passes.push(PASS_HUD);
+            }
+            if egui_draw {
+                passes.push(PASS_EGUI);
+            }
+            if want_screenshot {
+                passes.push(PASS_SCREENSHOT_COPY);
+            }
+            passes.push(PASS_PRESENT);
             self.graph.rebind(IMG_SWAPCHAIN, sc_image, sc_view, extent);
-            self.graph.begin_frame(device, cmd, query_pool, passes);
+            self.graph.begin_frame(device, cmd, query_pool, &passes);
         } else {
             // Frame-start barrier: single-copy render targets (hdr_color, depth, CSM, TAA/bloom/AO/froxel
             // histories) are rewritten every frame while the previous frame may still be reading them.
@@ -1434,18 +1503,25 @@ impl VulkanRenderer {
                 }
                 crate::scene::asset::EnvironmentMode::Procedural => [0.0103, 0.0103, 0.0103],
             };
-            cmd_image_barrier(
-                device,
-                cmd,
-                sc_image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags2::TOP_OF_PIPE,
-                vk::AccessFlags2::NONE,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            );
+            if use_graph {
+                // StudioMeshes owns the swapchain clear, the mesh draw, the depth clear and
+                // the CSM legalization (record_clear_cascades). The planner transitions the
+                // PerFrameWrite swapchain/depth from UNDEFINED; csm_map is Manual.
+                self.graph.begin_pass(device, cmd, PassId::StudioMeshes);
+            } else {
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    sc_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                );
+            }
             let clear = vk::ClearValue {
                 color: vk::ClearColorValue {
                     float32: [rgb[0], rgb[1], rgb[2], 1.0],
@@ -1472,19 +1548,21 @@ impl VulkanRenderer {
                 scene.environment_mode,
                 crate::scene::asset::EnvironmentMode::Empty { background } if background.is_white()
             );
-            cmd_image_barrier(
-                device,
-                cmd,
-                self.depth.image,
-                vk::ImageAspectFlags::DEPTH,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags2::TOP_OF_PIPE,
-                vk::AccessFlags2::NONE,
-                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            );
+            if !use_graph {
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    self.depth.image,
+                    vk::ImageAspectFlags::DEPTH,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                );
+            }
             // Studio preview samples the CSM but never renders it: clear + legalize the layout.
             self.shadows.record_clear_cascades(device, cmd);
             self.meshes.record_swapchain_meshes(
@@ -1498,30 +1576,42 @@ impl VulkanRenderer {
                 white_bg,
                 scene.wireframe_mode,
             );
+            if use_graph {
+                self.graph.end_pass(device, cmd, PassId::StudioMeshes);
+            }
             if let Some(fog) = scene.fog_sim.as_ref() {
-                cmd_image_barrier(
-                    device,
-                    cmd,
-                    self.depth.image,
-                    vk::ImageAspectFlags::DEPTH,
-                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                    vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                    // Everything that may read this depth image later in the frame: the fog lab
-                    // samples it in fragment shaders, later passes also use it for depth tests
-                    // and computes.
-                    vk::PipelineStageFlags2::FRAGMENT_SHADER
-                        | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_SAMPLED_READ,
-                );
+                if use_graph {
+                    self.graph.begin_pass(device, cmd, PassId::FogLab);
+                } else {
+                    cmd_image_barrier(
+                        device,
+                        cmd,
+                        self.depth.image,
+                        vk::ImageAspectFlags::DEPTH,
+                        vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                        // Everything that may read this depth image later in the frame: the fog
+                        // lab samples it in fragment shaders, later passes also use it for depth
+                        // tests and computes.
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    );
+                }
                 self.fog_lab
                     .update_and_record(device, cmd, frame_idx, sc_view, extent, fog);
+                if use_graph {
+                    self.graph.end_pass(device, cmd, PassId::FogLab);
+                }
             }
-            for idx in 2..=22 {
-                write_ts(idx);
+            if !use_graph {
+                for idx in 2..=22 {
+                    write_ts(idx);
+                }
             }
         } else {
             let has_terrain = scene
@@ -1993,18 +2083,23 @@ impl VulkanRenderer {
                 self.swapchain.is_srgb,
                 inspect_dof,
             );
+            if use_graph {
+                self.graph.end_pass(device, cmd, PassId::Tonemap);
+            }
         }
 
         // 8. Optional minimal top-left FPS/telemetry HUD overlay (F3), menu (M) & center crosshair dot.
-        if !matches!(
-            scene.environment_mode,
-            crate::scene::asset::EnvironmentMode::Empty { .. }
-        ) && (scene.show_hud || scene.show_crosshair || scene.show_menu)
-        {
+        if hud_visible {
+            if use_graph {
+                self.graph.begin_pass(device, cmd, PassId::Hud);
+            }
             record_try!(
                 self.hud
                     .record(device, cmd, frame_idx, sc_view, extent, hud_metrics)
             );
+            if use_graph {
+                self.graph.end_pass(device, cmd, PassId::Hud);
+            }
         }
 
         // 8b. Optional native egui Editor / Play overlay pass.
@@ -2012,6 +2107,9 @@ impl VulkanRenderer {
             && let Some(egui_r) = self.egui_renderer.as_mut()
         {
             if !egui_frame.primitives.is_empty() {
+                if use_graph {
+                    self.graph.begin_pass(device, cmd, PassId::Egui);
+                }
                 let color_att = [vk::RenderingAttachmentInfo::default()
                     .image_view(sc_view)
                     .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -2036,6 +2134,9 @@ impl VulkanRenderer {
                     }
                     device.cmd_end_rendering(cmd);
                 }
+                if use_graph {
+                    self.graph.end_pass(device, cmd, PassId::Egui);
+                }
             }
             if !egui_frame.textures_delta.free.is_empty() {
                 self.pending_egui_free[frame_idx]
@@ -2044,97 +2145,94 @@ impl VulkanRenderer {
             let mut td = egui_frame.textures_delta;
             td.clear();
         }
-        if use_graph {
-            self.graph.end_pass(device, cmd, PassId::Tonemap);
-        } else {
+        if !use_graph {
             write_ts(23);
         }
         self.query_written[frame_idx] = true;
 
         // 9. Optional screenshot copy + present transition.
-        let mut screenshot_buf =
-            if screenshot_target.is_some() && self.swapchain.supports_transfer_src {
-                let byte_len = (extent.width as u64) * (extent.height as u64) * 4;
-                let buf = record_try!(GpuBuffer::new_host_visible(
-                    device,
-                    &mut self.context.allocator,
-                    &mut self.budget,
-                    "screenshot_readback",
-                    byte_len,
-                    vk::BufferUsageFlags::TRANSFER_DST,
-                    VramCategory::Misc,
-                ));
-                if use_graph {
-                    self.graph.begin_pass(device, cmd, PassId::ScreenshotCopy);
-                } else {
-                    cmd_image_barrier(
-                        device,
-                        cmd,
-                        sc_image,
-                        vk::ImageAspectFlags::COLOR,
-                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_READ,
-                    );
-                }
-                let region = [vk::BufferImageCopy::default()
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width: extent.width,
-                        height: extent.height,
-                        depth: 1,
-                    })];
-                unsafe {
-                    device.cmd_copy_image_to_buffer(
-                        cmd,
-                        sc_image,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        buf.buffer,
-                        &region,
-                    );
-                }
-                if use_graph {
-                    self.graph.end_pass(device, cmd, PassId::ScreenshotCopy);
-                } else {
-                    cmd_image_barrier(
-                        device,
-                        cmd,
-                        sc_image,
-                        vk::ImageAspectFlags::COLOR,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::ImageLayout::PRESENT_SRC_KHR,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_READ,
-                        vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-                        vk::AccessFlags2::NONE,
-                    );
-                }
-                Some(buf)
+        let mut screenshot_buf = if want_screenshot {
+            let byte_len = (extent.width as u64) * (extent.height as u64) * 4;
+            let buf = record_try!(GpuBuffer::new_host_visible(
+                device,
+                &mut self.context.allocator,
+                &mut self.budget,
+                "screenshot_readback",
+                byte_len,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                VramCategory::Misc,
+            ));
+            if use_graph {
+                self.graph.begin_pass(device, cmd, PassId::ScreenshotCopy);
             } else {
-                if !use_graph {
-                    cmd_image_barrier(
-                        device,
-                        cmd,
-                        sc_image,
-                        vk::ImageAspectFlags::COLOR,
-                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        vk::ImageLayout::PRESENT_SRC_KHR,
-                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                        vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-                        vk::AccessFlags2::NONE,
-                    );
-                }
-                None
-            };
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    sc_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                );
+            }
+            let region = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: extent.width,
+                    height: extent.height,
+                    depth: 1,
+                })];
+            unsafe {
+                device.cmd_copy_image_to_buffer(
+                    cmd,
+                    sc_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    buf.buffer,
+                    &region,
+                );
+            }
+            if use_graph {
+                self.graph.end_pass(device, cmd, PassId::ScreenshotCopy);
+            } else {
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    sc_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::PRESENT_SRC_KHR,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                );
+            }
+            Some(buf)
+        } else {
+            if !use_graph {
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    sc_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::PRESENT_SRC_KHR,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                );
+            }
+            None
+        };
 
         if use_graph {
             // Emits the swapchain transition to PRESENT_SRC_KHR (from TRANSFER_SRC after a
