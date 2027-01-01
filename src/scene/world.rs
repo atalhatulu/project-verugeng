@@ -1275,7 +1275,7 @@ impl SceneState {
             self.splash_pool.step(dt_f, wl);
             for (handle, _label, body) in &self.floating_bodies {
                 let (yaw, pitch, roll) = body.orientation.to_euler(glam::EulerRot::YXZ);
-                self.runtime.set_local_transform(
+                self.runtime.set_local_transform_deferred(
                     *handle,
                     crate::scene::asset::TransformData {
                         position: body.position.to_array(),
@@ -1283,6 +1283,9 @@ impl SceneState {
                         scale: (body.half_extents * 2.0).to_array(),
                     },
                 );
+            }
+            if !self.floating_bodies.is_empty() {
+                let _ = self.runtime.compute_world_transforms();
             }
         }
         if let Some(cloth) = self.cloth_sim.as_mut() {
@@ -1310,7 +1313,7 @@ impl SceneState {
                 .zip(cloth.projectiles.iter())
             {
                 let d = proj.radius * 2.0;
-                self.runtime.set_local_transform(
+                self.runtime.set_local_transform_deferred(
                     *h,
                     crate::scene::asset::TransformData {
                         position: proj.pos.to_array(),
@@ -1318,6 +1321,9 @@ impl SceneState {
                         scale: [d, d, d],
                     },
                 );
+            }
+            if !self.cloth_projectile_handles.is_empty() {
+                let _ = self.runtime.compute_world_transforms();
             }
         }
         if let Some(fog) = self.fog_sim.as_mut() {

@@ -253,6 +253,9 @@ pub struct RuntimeScene {
     pub parents: Vec<Option<EntityHandle>>,
     pub local_transforms: Vec<TransformData>,
     pub world_transforms: Vec<Mat4>,
+    /// Reusable scratch buffers for `compute_world_transforms` (no per-call allocation).
+    traversal_scratch: Vec<VisitState>,
+    world_scratch_out: Vec<Mat4>,
     pub visible: Vec<bool>,
     pub locked: Vec<bool>,
     pub buttons: Vec<Option<ButtonState>>,
@@ -279,7 +282,7 @@ fn transform_to_mat4(t: &TransformData) -> Mat4 {
     Mat4::from_scale_rotation_translation(Vec3::from(t.scale), rot, Vec3::from(t.position))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum VisitState {
     Unvisited,
     Visiting,
@@ -681,6 +684,15 @@ impl RuntimeScene {
         }
     }
 
+    /// Writes a local transform without rebuilding world matrices. Callers that batch many
+    /// per-tick updates (simulation-driven bodies, cloth projectiles) must call
+    /// `compute_world_transforms()` once afterwards; otherwise world matrices stay stale.
+    pub fn set_local_transform_deferred(&mut self, h: EntityHandle, t: TransformData) {
+        if self.is_alive(h) {
+            self.local_transforms[h.index as usize] = t;
+        }
+    }
+
     /// Moves a node by `world_delta` in world space, converting into its parent's local frame
     /// so rotated or scaled parents produce the exact requested world displacement.
     pub fn translate_world_delta(&mut self, h: EntityHandle, world_delta: Vec3) {
@@ -978,16 +990,30 @@ impl RuntimeScene {
     /// Computes world matrices independent of table ordering and rejects parent cycles.
     pub fn compute_world_transforms(&mut self) -> Result<(), SceneError> {
         let n = self.ids.len();
-        let mut state = vec![VisitState::Unvisited; n];
-        let mut out = vec![Mat4::IDENTITY; n];
+        // Scratch reuse: the fixed-step tick calls this once for every moving body, so per-call
+        // `vec![..]` allocations would dominate the cost on scenes with many dynamic entities.
+        let mut state = std::mem::take(&mut self.traversal_scratch);
+        state.clear();
+        state.resize(n, VisitState::Unvisited);
+        let mut out = std::mem::take(&mut self.world_scratch_out);
+        out.clear();
+        out.resize(n, Mat4::IDENTITY);
 
+        let mut result = Ok(());
         for i in 0..n {
-            if self.alive[i] {
-                self.eval_world(i, &mut state, &mut out)?;
+            if self.alive[i]
+                && let Err(e) = self.eval_world(i, &mut state, &mut out)
+            {
+                result = Err(e);
+                break;
             }
         }
-        self.world_transforms = out;
-        Ok(())
+        if result.is_ok() {
+            std::mem::swap(&mut self.world_transforms, &mut out);
+        }
+        self.traversal_scratch = state;
+        self.world_scratch_out = out;
+        result
     }
 
     fn eval_world(
