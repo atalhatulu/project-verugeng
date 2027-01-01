@@ -753,15 +753,15 @@ fn draw_entity_inspector(
             editor.push_log("Added child node.");
         }
         if action_button(ui, "Duplicate", false, 72.0).clicked()
-            && let Some(copy) = scene.runtime.duplicate_entity(handle)
+            && let Some(msg) = editor.chrome.duplicate_node(scene, handle)
         {
-            editor.chrome.selected_entity = Some(copy);
-            editor.push_log("Duplicated node.");
+            editor.push_log(msg);
         }
-        if action_button(ui, "Delete", false, 60.0).clicked() {
-            scene.runtime.delete_entity(handle);
+        if action_button(ui, "Delete", false, 60.0).clicked()
+            && let Some(msg) = editor.chrome.delete_node(scene, handle)
+        {
             editor.chrome.selected_entity = None;
-            editor.push_log("Deleted node.");
+            editor.push_log(msg);
         }
         if action_button(ui, "Focus", false, 54.0).clicked() {
             super::focus_camera_on_entity(scene, handle);

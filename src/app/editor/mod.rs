@@ -793,6 +793,109 @@ impl EngineChromeState {
         }
     }
 
+    /// Removes a prefab instance link (and the connections that referenced it) and reloads the
+    /// runtime. Its nodes disappear because they belong to the prefab file, not to this document.
+    pub fn remove_prefab_instance(&mut self, scene: &mut SceneState, instance_id: &str) -> bool {
+        let Some(doc) = scene.prefab_doc.as_deref().cloned() else {
+            return false;
+        };
+        let mut doc = doc;
+        let before = doc.sub_scenes.len();
+        doc.sub_scenes.retain(|s| s.instance_id != instance_id);
+        if doc.sub_scenes.len() == before {
+            return false;
+        }
+        let prefix = format!("{instance_id}/");
+        doc.connections
+            .retain(|c| !c.source_id.starts_with(&prefix) && !c.target_id.starts_with(&prefix));
+        apply_asset_to_scene(scene, &doc);
+        true
+    }
+
+    /// Adds another instance of the same prefab file next to `instance_id` (same path and
+    /// overrides, transform shifted 2 m along X) with a fresh unique instance id.
+    pub fn duplicate_prefab_instance(
+        &mut self,
+        scene: &mut SceneState,
+        instance_id: &str,
+    ) -> Option<String> {
+        let mut doc = scene.prefab_doc.as_deref().cloned()?;
+        let source = doc
+            .sub_scenes
+            .iter()
+            .find(|s| s.instance_id == instance_id)?
+            .clone();
+        let stem = instance_id
+            .trim_end_matches(|c: char| c.is_ascii_digit() || c == '_')
+            .to_string();
+        let stem = if stem.is_empty() {
+            "prefab".to_string()
+        } else {
+            stem
+        };
+        let mut n = 1usize;
+        let new_id = loop {
+            let candidate = format!("{stem}_{n}");
+            if doc.sub_scenes.iter().all(|s| s.instance_id != candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        let mut copy = source;
+        copy.instance_id = new_id.clone();
+        copy.transform.position[0] += 2.0;
+        doc.sub_scenes.push(copy);
+        apply_asset_to_scene(scene, &doc);
+        Some(new_id)
+    }
+
+    /// Duplicates what the node represents: a plain node copies its entity, a prefab instance
+    /// root adds another instance of the same prefab file. Nodes inside a prefab cannot be
+    /// duplicated on their own. Returns the log line when something was duplicated.
+    pub fn duplicate_node(
+        &mut self,
+        scene: &mut SceneState,
+        handle: EntityHandle,
+    ) -> Option<String> {
+        let pid = scene.runtime.ids.get(handle.index as usize)?.clone();
+        if pid.chain.is_empty() {
+            let copy = scene.runtime.duplicate_entity(handle)?;
+            self.selected_entity = Some(copy);
+            return Some("Duplicated node.".to_string());
+        }
+        if pid.local_id == "__root__" && pid.chain.len() == 1 {
+            let new_id = self.duplicate_prefab_instance(scene, &pid.chain[0])?;
+            self.selected_entity = None;
+            return Some(format!("Duplicated prefab instance as {new_id}."));
+        }
+        self.push_log("Nodes inside a prefab cannot be duplicated on their own.".to_string());
+        None
+    }
+
+    /// Deletes what the node owns. Plain nodes are deleted from the runtime; a prefab instance
+    /// root removes the whole sub-scene link; nodes inside a prefab cannot be deleted one by one
+    /// because they live in the prefab file (they would return on the next load).
+    /// Returns the log line when something was removed.
+    pub fn delete_node(&mut self, scene: &mut SceneState, handle: EntityHandle) -> Option<String> {
+        let pid = scene.runtime.ids.get(handle.index as usize)?.clone();
+        if pid.chain.is_empty() {
+            scene.runtime.delete_entity(handle);
+            return Some("Deleted node.".to_string());
+        }
+        if pid.local_id == "__root__" {
+            let inst = pid.chain[0].clone();
+            return self
+                .remove_prefab_instance(scene, &inst)
+                .then(|| format!("Removed prefab instance {inst}."));
+        }
+        self.push_log(format!(
+            "`{}` belongs to prefab instance {}: edit the prefab file or remove the instance.",
+            pid.local_id,
+            pid.chain.join("/")
+        ));
+        None
+    }
+
     /// Scene files that can be dropped into the active document as prefab instances.
     pub fn prefab_candidates(&self) -> Vec<String> {
         let active = self
@@ -1158,18 +1261,17 @@ pub fn handle_shortcuts(ctx: &egui::Context, editor: &mut EditorState, scene: &m
     } else if cmd && dup {
         if let Some(handle) = editor.chrome.selected_entity
             && scene.runtime.is_alive(handle)
-            && let Some(copy) = scene.runtime.duplicate_entity(handle)
+            && let Some(msg) = editor.chrome.duplicate_node(scene, handle)
         {
-            editor.chrome.selected_entity = Some(copy);
-            editor.push_log("Duplicated node.");
+            editor.push_log(msg);
         }
     } else if del && !cmd {
         if let Some(handle) = editor.chrome.selected_entity
             && scene.runtime.is_alive(handle)
+            && let Some(msg) = editor.chrome.delete_node(scene, handle)
         {
-            scene.runtime.delete_entity(handle);
             editor.chrome.selected_entity = None;
-            editor.push_log("Deleted node.");
+            editor.push_log(msg);
         }
     } else if focus
         && !cmd
@@ -1696,6 +1798,98 @@ mod tests {
         assert_eq!(reloaded.runtime.door_is_open(side), Some(true));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn deleting_nodes_respects_prefab_ownership() {
+        let mut editor = EditorState::default();
+        let mut scene = SceneState::new(7);
+        let inst = editor
+            .chrome
+            .instantiate_prefab(&mut scene, "tests/fixtures/door.scene.ron")
+            .expect("instance");
+        let pid = |local: &str| crate::scene::runtime::PersistentId::new(vec![inst.clone()], local);
+        let part = scene.runtime.handle_by_id(&pid("door_body")).unwrap();
+
+        // A prefab-owned part cannot be deleted on its own: it would return on the next load.
+        assert!(editor.chrome.delete_node(&mut scene, part).is_none());
+        assert!(scene.runtime.is_alive(part));
+        assert!(
+            editor
+                .chrome
+                .logs
+                .last()
+                .unwrap()
+                .contains("prefab instance"),
+            "log must explain why nothing was deleted"
+        );
+
+        // A connection that pointed into the instance goes away with it.
+        scene
+            .prefab_doc
+            .as_mut()
+            .unwrap()
+            .connections
+            .push(crate::scene::asset::ConnectionDef {
+                source_id: format!("{inst}/door_body"),
+                signal: "pressed".into(),
+                target_id: format!("{inst}/door_body"),
+                slot: "open".into(),
+            });
+
+        let root = scene.runtime.handle_by_id(&pid("__root__")).unwrap();
+        let msg = editor
+            .chrome
+            .delete_node(&mut scene, root)
+            .expect("instance root removes the link");
+        assert!(msg.contains("Removed prefab instance"), "{msg}");
+        assert!(scene.prefab_doc.is_none(), "no prefab links left");
+        assert!(scene.runtime.handle_by_id(&pid("door_body")).is_none());
+        assert!(scene.runtime.handle_by_id(&pid("__root__")).is_none());
+    }
+
+    #[test]
+    fn duplicating_a_prefab_instance_root_copies_the_link_and_offsets_it() {
+        let mut editor = EditorState::default();
+        let mut scene = SceneState::new(7);
+        let inst = editor
+            .chrome
+            .instantiate_prefab(&mut scene, "tests/fixtures/door.scene.ron")
+            .unwrap();
+        let pid = |i: &str, local: &str| {
+            crate::scene::runtime::PersistentId::new(vec![i.to_owned()], local)
+        };
+        let root = scene.runtime.handle_by_id(&pid(&inst, "__root__")).unwrap();
+        let msg = editor
+            .chrome
+            .duplicate_node(&mut scene, root)
+            .expect("instance duplicated");
+        assert!(msg.contains("door_2"), "{msg}");
+        assert_eq!(scene.prefab_doc.as_ref().unwrap().sub_scenes.len(), 2);
+        assert!(
+            scene
+                .runtime
+                .handle_by_id(&pid("door_2", "door_body"))
+                .is_some()
+        );
+        let a = scene.prefab_doc.as_ref().unwrap().sub_scenes[0].clone();
+        let b = scene.prefab_doc.as_ref().unwrap().sub_scenes[1].clone();
+        assert_eq!(a.path, b.path);
+        assert!((b.transform.position[0] - a.transform.position[0] - 2.0).abs() < 1e-6);
+
+        // A part inside the prefab cannot be duplicated on its own, a plain node still can.
+        let part = scene
+            .runtime
+            .handle_by_id(&pid("door_1", "door_body"))
+            .unwrap();
+        assert!(editor.chrome.duplicate_node(&mut scene, part).is_none());
+        let plain = scene
+            .runtime
+            .create_entity("Cube", None, TransformData::default());
+        assert_eq!(
+            editor.chrome.duplicate_node(&mut scene, plain).as_deref(),
+            Some("Duplicated node.")
+        );
     }
 
     #[test]

@@ -487,9 +487,15 @@ fn draw_runtime_node_tree(
         .unwrap_or(true);
     let node_vis = scene.runtime.visible.get(idx).copied().unwrap_or(true);
     let node_locked = scene.runtime.is_locked(handle);
+    // Prefab-owned nodes: the synthetic `__root__` of a one-level instance is the instance link
+    // itself; everything else with a chain comes from the prefab file.
+    let pid_chain = scene.runtime.ids[idx].chain.clone();
+    let prefab_root = scene.runtime.ids[idx].local_id == "__root__" && pid_chain.len() == 1;
+    let in_prefab = !pid_chain.is_empty();
     let mut menu_focus = false;
     let mut menu_duplicate = false;
     let mut menu_delete = false;
+    let mut menu_remove_prefab = false;
     let mut menu_add_child = false;
     let mut toggle_vis = false;
     let mut toggle_lock = false;
@@ -608,25 +614,56 @@ fn draw_runtime_node_tree(
                 toggle_vis = true;
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let shown = if prefab_root {
+                    format!("{name}  ⟨prefab {}⟩", pid_chain[0])
+                } else {
+                    name.clone()
+                };
                 let resp = ui
-                    .selectable_label(is_sel, egui::RichText::new(&name).color(text_col))
-                    .on_hover_text("Double-click to focus");
+                    .selectable_label(is_sel, egui::RichText::new(shown).color(text_col))
+                    .on_hover_text(if prefab_root {
+                        "Prefab instance root: right-click to remove the instance"
+                    } else {
+                        "Double-click to focus"
+                    });
                 resp.context_menu(|ui| {
                     if ui.button("Focus (F)").clicked() {
                         menu_focus = true;
                         ui.close();
                     }
-                    if ui.button("Add Child Cube").clicked() {
-                        menu_add_child = true;
-                        ui.close();
-                    }
-                    if ui.button("Duplicate (Ctrl+D)").clicked() {
-                        menu_duplicate = true;
-                        ui.close();
-                    }
-                    if ui.button("Delete (Del)").clicked() {
-                        menu_delete = true;
-                        ui.close();
+                    if prefab_root {
+                        if ui.button("Duplicate Instance (Ctrl+D)").clicked() {
+                            menu_duplicate = true;
+                            ui.close();
+                        }
+                        if ui
+                            .button("Remove Prefab Instance")
+                            .on_hover_text(
+                                "Deletes the sub-scene link and its connections; the prefab file stays untouched",
+                            )
+                            .clicked()
+                        {
+                            menu_remove_prefab = true;
+                            ui.close();
+                        }
+                    } else if in_prefab {
+                        ui.add_enabled(false, egui::Button::new("Delete (Del)"))
+                            .on_disabled_hover_text(
+                                "This node lives in the prefab file: edit the prefab or remove the instance",
+                            );
+                    } else {
+                        if ui.button("Add Child Cube").clicked() {
+                            menu_add_child = true;
+                            ui.close();
+                        }
+                        if ui.button("Duplicate (Ctrl+D)").clicked() {
+                            menu_duplicate = true;
+                            ui.close();
+                        }
+                        if ui.button("Delete (Del)").clicked() {
+                            menu_delete = true;
+                            ui.close();
+                        }
                     }
                 });
                 clicked = resp.clicked();
@@ -672,17 +709,21 @@ fn draw_runtime_node_tree(
         editor.chrome.selected_entity = Some(child);
         editor.push_log("Added child node.");
     }
-    if menu_duplicate && let Some(copy) = scene.runtime.duplicate_entity(handle) {
-        editor.chrome.selected_entity = Some(copy);
-        editor.push_log("Duplicated node.");
+    if menu_duplicate && let Some(msg) = editor.chrome.duplicate_node(scene, handle) {
+        editor.push_log(msg);
     }
-    if menu_delete {
-        let was_selected = editor.chrome.selected_entity == Some(handle);
-        scene.runtime.delete_entity(handle);
-        if was_selected {
+    if menu_remove_prefab {
+        if editor.chrome.remove_prefab_instance(scene, &pid_chain[0]) {
+            editor.chrome.selected_entity = None;
+            editor.push_log(format!("Removed prefab instance {}.", pid_chain[0]));
+        }
+        return;
+    }
+    if menu_delete && let Some(msg) = editor.chrome.delete_node(scene, handle) {
+        if editor.chrome.selected_entity == Some(handle) {
             editor.chrome.selected_entity = None;
         }
-        editor.push_log("Deleted node.");
+        editor.push_log(msg);
         return;
     }
 
