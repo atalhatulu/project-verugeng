@@ -58,9 +58,9 @@ float sample_cloud_density(vec3 p, float h, float time_s, float dist_m, bool use
     vec4 w_puff = texture(u_weather_2d, (p.xz + wind_puff) * (WEATHER_SCALE * 1.35));
     float cov_boost = u_atmo.radii_km.w + u_atmo.tuning_a.w;
     float precip = clamp(max(u_atmo.weather_and_season.y, u_atmo.weather_and_season.z), 0.0, 1.0);
-    float base_cov = max(w_macro.r * 0.92, w_puff.g * 0.85);
+    float base_cov = max(w_macro.r * 0.74, w_puff.g * 0.68);
     float cloud_type = mix(w_puff.b * 0.65, w_macro.b, w_macro.r);
-    float coverage = clamp(base_cov + cov_boost * (0.45 + 0.55 * cloud_type), 0.0, 1.0);
+    float coverage = clamp(base_cov - 0.08 + cov_boost * (0.45 + 0.55 * cloud_type), 0.0, 1.0);
     // Guarantee a continuous moody overcast cloud deck whenever rain or snow is active.
     float rain_f = clamp(u_atmo.weather_and_season.y, 0.0, 1.0);
     coverage = max(coverage, mix(0.0, max(0.86, 0.92 * rain_f), precip) * (0.85 + 0.15 * w_macro.b));
@@ -93,7 +93,7 @@ float sample_cloud_density(vec3 p, float h, float time_s, float dist_m, bool use
     }
 
     float storm_dens = mix(1.0, 1.32, clamp(u_atmo.weather_and_season.y + u_atmo.weather_and_season.z * 0.5, 0.0, 1.0));
-    return d * 0.036 * mix(0.78, 1.35, max(w_macro.a, w_puff.a)) * storm_dens;
+    return d * 0.024 * mix(0.78, 1.35, max(w_macro.a, w_puff.a)) * storm_dens;
 }
 
 vec4 clamp_history_3x3(vec2 prev_uv, vec4 curr, ivec2 size) {
@@ -245,19 +245,19 @@ void main() {
                 ck *= 0.5;
             }
 
-            float shadow_depth = 1.0 - exp(-light_opt * 0.65);
-            vec3 slate_tint = mix(vec3(1.0), vec3(0.76, 0.84, 0.96), shadow_depth * (1.0 - low_sun) * sun_above);
-            vec3 base_amb = mix(sky_amb * 0.85, horiz_amb * 0.95, mix(0.35, 0.72, low_sun));
+            float shadow_depth = 1.0 - exp(-light_opt * 0.55);
+            vec3 slate_tint = mix(vec3(1.0), vec3(0.86, 0.91, 0.98), shadow_depth * (1.0 - low_sun) * sun_above);
+            vec3 base_amb = mix(sky_amb * 0.95, horiz_amb * 1.05, mix(0.35, 0.72, low_sun));
             float precip_c = clamp(max(u_atmo.weather_and_season.y, u_atmo.weather_and_season.z), 0.0, 1.0);
             float rain_c = clamp(u_atmo.weather_and_season.y, 0.0, 1.0);
             float overcast_k = smoothstep(0.01, 0.35, precip_c);
             float weather_dark = mix(1.0, 0.44, overcast_k);
 
-            // Attenuate ambient sky light by optical depth with soft blue-grey undersides.
-            float depth_prob = 0.48 + pow(clamp(dens * 22.0, 0.0, 1.0), mix(0.5, 1.8, smoothstep(0.25, 0.85, h)));
+            // Attenuate ambient sky light by optical depth with bright airy sky-blue/silver undersides.
+            float depth_prob = 0.68 + pow(clamp(dens * 22.0, 0.0, 1.0), mix(0.5, 1.8, smoothstep(0.25, 0.85, h)));
             float vert_prob = pow(smoothstep(0.0, 0.18, h), 0.8);
-            float in_scatter_prob = clamp(mix(0.48, 1.0, depth_prob * vert_prob), 0.48, 1.0);
-            float amb_opt_atten = mix(0.62, 1.0, exp(-light_opt * 0.30));
+            float in_scatter_prob = clamp(mix(0.68, 1.0, depth_prob * vert_prob), 0.68, 1.0);
+            float amb_opt_atten = mix(0.80, 1.0, exp(-light_opt * 0.22));
 
             vec3 amb = mix(base_amb, sky_amb * 1.25, h) * slate_tint * mix(weather_dark, 1.0, h);
             amb *= mix(in_scatter_prob * amb_opt_atten, 1.0, overcast_k * 0.45);
