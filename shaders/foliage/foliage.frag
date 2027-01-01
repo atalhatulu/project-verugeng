@@ -47,7 +47,7 @@ vec3 eval_sky_sh(vec3 d) {
 
 const float FROXEL_NEAR = 1.0;
 const float FROXEL_FAR = 1200.0;
-const float WATER_LEVEL = 195.0;
+// Water surface height comes from FrameUniforms.env_params.x (single source of truth).
 
 vec3 srgb_to_linear(vec3 c) {
     bvec3 lo = lessThanEqual(c, vec3(0.04045));
@@ -404,12 +404,12 @@ void main() {
         rock_col *= mix(0.36, 1.0, smoothstep(-0.28, 0.44, v_local_pos.y));
 
         // High-frequency micro-speckled moss & lichen tucked into crevices (no giant smooth green blobs).
-        if (n.y > 0.36 && v_world_pos.y > WATER_LEVEL + 1.2) {
+        if (n.y > 0.36 && v_world_pos.y > u_frame.env_params.x + 1.2) {
             float m_8 = noise2d(v_world_pos.xz * 8.0 + vec2(v_local_pos.y * 4.0, 1.7));
             float m_26 = noise2d(v_world_pos.xz * 26.0 - vec2(v_local_pos.y * 9.0, 5.3));
             float l_26 = noise2d(v_world_pos.xz * 26.0 + vec2(4.7, 9.1));
             float crevice = smoothstep(0.78, 0.22, rock_ao);
-            float shore_moss_boost = mix(1.0, 1.45, smoothstep(WATER_LEVEL + 10.0, WATER_LEVEL + 0.5, v_world_pos.y));
+            float shore_moss_boost = mix(1.0, 1.45, smoothstep(u_frame.env_params.x + 10.0, u_frame.env_params.x + 0.5, v_world_pos.y));
             float moss_mask = clamp(smoothstep(0.38, 0.74, n.y) * smoothstep(0.38, 0.76, m_8 * 0.55 + m_26 * 0.45) * (0.35 + 0.65 * crevice) * shore_moss_boost, 0.0, 1.0);
             float lichen_mask = smoothstep(0.44, 0.78, n.y) * smoothstep(0.58, 0.86, l_26 * 0.65 + g_48 * 0.35);
             rock_col = mix(rock_col, vec3(0.165, 0.175, 0.125), lichen_mask * 0.44);
@@ -420,7 +420,7 @@ void main() {
         float r_winter = clamp(1.0 - abs(u_atmo.weather_and_season.x - 3.0), 0.0, 1.0);
         float r_snow_p = u_atmo.weather_and_season.z;
         float frost_env = max(r_winter, r_snow_p * 0.85);
-        if (frost_env > 0.01 && n.y > 0.26 && v_world_pos.y > WATER_LEVEL + 0.6) {
+        if (frost_env > 0.01 && n.y > 0.26 && v_world_pos.y > u_frame.env_params.x + 0.6) {
             float f_14 = noise2d(v_world_pos.xz * 14.0 + vec2(v_local_pos.y * 6.0, 2.9));
             float f_38 = noise2d(v_world_pos.xz * 38.0 - vec2(v_local_pos.y * 11.0, 7.3));
             float frost_crev = smoothstep(0.80, 0.20, rock_ao);
@@ -433,8 +433,8 @@ void main() {
         if (v_biome_var < 0.33) {
             rock_wet = smoothstep(0.5, -0.1, v_local_pos.y);
         }
-        float shore_wet = rock_tree_lab ? 0.0 : (1.0 - smoothstep(WATER_LEVEL - 0.2, WATER_LEVEL + 2.4, v_world_pos.y));
-        float above_water_rock = rock_tree_lab ? 1.0 : smoothstep(WATER_LEVEL - 0.35, WATER_LEVEL + 0.25, v_world_pos.y);
+        float shore_wet = rock_tree_lab ? 0.0 : (1.0 - smoothstep(u_frame.env_params.x - 0.2, u_frame.env_params.x + 2.4, v_world_pos.y));
+        float above_water_rock = rock_tree_lab ? 1.0 : smoothstep(u_frame.env_params.x - 0.35, u_frame.env_params.x + 0.25, v_world_pos.y);
         rock_wet = max(rock_wet, shore_wet);
         rock_col *= mix(1.0, 0.42, rock_wet) * mix(0.32, 1.0, above_water_rock);
         base_color = rock_col;
@@ -592,8 +592,8 @@ void main() {
     float season_f = u_atmo.weather_and_season.x;
     float snow_p = u_atmo.weather_and_season.z;
     bool is_tree_lab = u_frame.resolution_and_time.w > 0.5;
-    float above_water = is_tree_lab ? 1.0 : smoothstep(WATER_LEVEL - 0.35, WATER_LEVEL + 0.25, v_world_pos.y);
-    float uw_sun_atten = is_tree_lab ? 1.0 : exp(-max(WATER_LEVEL - v_world_pos.y, 0.0) * 0.25);
+    float above_water = is_tree_lab ? 1.0 : smoothstep(u_frame.env_params.x - 0.35, u_frame.env_params.x + 0.25, v_world_pos.y);
+    float uw_sun_atten = is_tree_lab ? 1.0 : exp(-max(u_frame.env_params.x - v_world_pos.y, 0.0) * 0.25);
     float wet_f = u_atmo.weather_and_season.w * above_water;
     float is_spring = clamp(1.0 - abs(season_f - 0.0), 0.0, 1.0);
     float is_autumn = clamp(1.0 - abs(season_f - 2.0), 0.0, 1.0);
@@ -719,17 +719,17 @@ void main() {
         color += (base_color * INV_PI * (p_diff + p_back) + vec3(p_spec)) * (col_int.rgb * col_int.w * att);
     }
 
-    if (!is_tree_lab && v_world_pos.y < WATER_LEVEL && is_rock > 0.5) {
+    if (!is_tree_lab && v_world_pos.y < u_frame.env_params.x && is_rock > 0.5) {
         float time_s = u_frame.resolution_and_time.z;
         vec2 c_uv = v_world_pos.xz * 0.35;
         float caust = noise2d(c_uv + vec2(time_s * 0.35, time_s * 0.22))
             * noise2d(c_uv * 1.6 - vec2(time_s * 0.28, time_s * 0.41));
         float caust_dist = 1.0 - smoothstep(14.0, 52.0, dist);
-        float caust_mask = max(n.y, 0.0) * exp(-(WATER_LEVEL - v_world_pos.y) * 0.08) * sun_above * shadow * caust_dist;
+        float caust_mask = max(n.y, 0.0) * exp(-(u_frame.env_params.x - v_world_pos.y) * 0.08) * sun_above * shadow * caust_dist;
         color += vec3(0.035, 0.068, 0.075) * smoothstep(0.18, 0.55, caust) * caust_mask;
     }
 
-    if (!is_tree_lab && ro.y < WATER_LEVEL) {
+    if (!is_tree_lab && ro.y < u_frame.env_params.x) {
         vec3 uw_trans = exp(-dist * vec3(0.055, 0.022, 0.015));
         vec3 uw_fog = vec3(0.010, 0.044, 0.068) * (clamp(max(l.y, 0.0) * 2.0, 0.0, 1.0) * sun_above + 0.04);
         color = color * uw_trans + uw_fog * (vec3(1.0) - uw_trans);

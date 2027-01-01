@@ -147,7 +147,7 @@ float uw_noise2(vec2 p) {
 
 // Underwater volumetric Sun/Moon god-rays + lit marine snow (0 ms cost above water).
 vec3 eval_underwater_shafts(vec2 uv, vec3 ro, float raw_depth, vec3 sun_dir, float time_s) {
-    const float WATER_Y = 195.0;
+    float WATER_Y = u_frame.env_params.x;
     float sun_above = smoothstep(-0.02, 0.14, sun_dir.y);
     vec3 moon_dir = normalize(-sun_dir);
     float moon_weight = smoothstep(0.05, -0.08, sun_dir.y) * max(moon_dir.y, 0.0);
@@ -222,7 +222,7 @@ vec3 eval_underwater_shafts(vec2 uv, vec3 ro, float raw_depth, vec3 sun_dir, flo
 }
 
 void main() {
-    bool cam_underwater = (u_frame.resolution_and_time.w <= 0.5) && (u_frame.camera_pos_and_near.y < 195.0);
+    bool cam_underwater = (u_frame.resolution_and_time.w <= 0.5) && (u_frame.camera_pos_and_near.y < u_frame.env_params.x);
     vec3 hdr;
     if (cam_underwater) {
         float time_s = u_frame.resolution_and_time.z;
@@ -348,7 +348,7 @@ void main() {
                 for (int i = 0; i < 16; i++) {
                     vec3 h3 = uw_hash33(cell);
                     vec3 pt = (cell + 0.15 + 0.70 * h3) * CELL;
-                    if (pt.y - time_s * VY >= 195.0) {
+                    if (pt.y - time_s * VY >= u_frame.env_params.x) {
                         float t_p = dot(pt - ro_r, rd);
                         if (t_p >= 0.8 && t_p <= max_t) {
                             vec3 d = (ro_r + rd * t_p) - pt;
@@ -410,7 +410,7 @@ void main() {
                         cos(time_s * 0.80 + h3.z * 6.2831)
                     ) * 0.18;
                     vec3 pt = (cell + 0.18 + 0.64 * h3) * CELL + sway;
-                    if (pt.y - time_s * VY >= 195.0) {
+                    if (pt.y - time_s * VY >= u_frame.env_params.x) {
                         float t_p = dot(pt - ro_s, rd);
                         if (t_p >= 0.9 && t_p <= max_t) {
                             vec3 d = (ro_s + rd * t_p) - pt;

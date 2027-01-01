@@ -1215,7 +1215,7 @@ void main() {
         float rain_f = clamp(u_atmo.weather_and_season.y, 0.0, 1.0);
         float snow_f = clamp(u_atmo.weather_and_season.z, 0.0, 1.0);
         float precip = max(rain_f, snow_f);
-        float alt_att = exp(-max(v_world_pos.y - 195.0, 0.0) * mix(0.0014, 0.0009, precip));
+        float alt_att = exp(-max(v_world_pos.y - u_terrain.detail_params.w, 0.0) * mix(0.0014, 0.0009, precip));
         float fade_start = mix(480.0, 240.0, precip);
         float fade_rate = mix(0.00048, 0.00052, precip);
         float far_fade = clamp(1.0 - exp(-max(dist - fade_start, 0.0) * fade_rate * alt_att), 0.0, mix(0.68, 0.88, precip)) * fog_vis;
