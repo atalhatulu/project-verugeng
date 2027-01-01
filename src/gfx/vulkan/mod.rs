@@ -118,11 +118,188 @@ const PASS_TERRAIN_DEPTH: PassDesc = PassDesc {
     writes: DEPTH_WRITE,
     timestamps: Timestamps::both(4, 5),
 };
-const GRAPH_PASSES_STAGE1: &[PassDesc] = &[
+const DEPTH_READ_IO: &[ImageIo] = &[ImageIo {
+    id: IMG_DEPTH,
+    access: Access::DepthRead,
+}];
+const CSM_READ_IO: &[ImageIo] = &[ImageIo {
+    id: IMG_CSM_MAP,
+    access: Access::SampledRead,
+}];
+const HDR_WRITE_IO: &[ImageIo] = &[ImageIo {
+    id: IMG_HDR_COLOR,
+    access: Access::ColorWrite,
+}];
+const SWAPCHAIN_WRITE_IO: &[ImageIo] = &[ImageIo {
+    id: IMG_SWAPCHAIN,
+    access: Access::ColorWrite,
+}];
+const SWAPCHAIN_PRESENT_IO: &[ImageIo] = &[ImageIo {
+    id: IMG_SWAPCHAIN,
+    access: Access::Present,
+}];
+const SWAPCHAIN_TRANSFER_READ_IO: &[ImageIo] = &[ImageIo {
+    id: IMG_SWAPCHAIN,
+    access: Access::TransferSrc,
+}];
+const FOLIAGE_SCATTER_READS: &[ImageIo] = &[
+    ImageIo {
+        id: IMG_CSM_MAP,
+        access: Access::SampledRead,
+    },
+    ImageIo {
+        id: IMG_DEPTH,
+        access: Access::DepthRead,
+    },
+];
+const TERRAIN_FORWARD_READS: &[ImageIo] = &[
+    ImageIo {
+        id: IMG_DEPTH,
+        access: Access::DepthRead,
+    },
+    ImageIo {
+        id: IMG_CSM_MAP,
+        access: Access::SampledRead,
+    },
+];
+const FOLIAGE_DRAW_WRITES: &[ImageIo] = &[
+    ImageIo {
+        id: IMG_DEPTH,
+        access: Access::DepthWrite,
+    },
+    ImageIo {
+        id: IMG_HDR_COLOR,
+        access: Access::ColorWrite,
+    },
+];
+const WATER_READS: &[ImageIo] = &[
+    ImageIo {
+        id: IMG_DEPTH,
+        access: Access::DepthRead,
+    },
+    ImageIo {
+        id: IMG_CSM_MAP,
+        access: Access::SampledRead,
+    },
+];
+const POST_TAA_READS: &[ImageIo] = &[
+    ImageIo {
+        id: IMG_HDR_COLOR,
+        access: Access::SampledRead,
+    },
+    ImageIo {
+        id: IMG_DEPTH,
+        access: Access::DepthRead,
+    },
+];
+
+const PASS_GTAO: PassDesc = PassDesc {
+    id: PassId::GtaoFroxels,
+    reads: DEPTH_READ_IO,
+    writes: &[],
+    timestamps: Timestamps::both(6, 7),
+};
+const PASS_CLOUDS_COMPUTE: PassDesc = PassDesc {
+    id: PassId::CloudsCompute,
+    reads: DEPTH_READ_IO,
+    writes: &[],
+    timestamps: Timestamps::both(8, 9),
+};
+const PASS_FOLIAGE_SCATTER: PassDesc = PassDesc {
+    id: PassId::FoliageScatter,
+    reads: FOLIAGE_SCATTER_READS,
+    writes: CSM_MAP_WRITE,
+    timestamps: Timestamps::both(10, 11),
+};
+const PASS_TERRAIN_FORWARD: PassDesc = PassDesc {
+    id: PassId::TerrainForward,
+    reads: TERRAIN_FORWARD_READS,
+    writes: HDR_WRITE_IO,
+    timestamps: Timestamps::both(12, 13),
+};
+const PASS_SKY_HDR: PassDesc = PassDesc {
+    id: PassId::SkyHdr,
+    reads: DEPTH_READ_IO,
+    writes: HDR_WRITE_IO,
+    timestamps: Timestamps::both(14, 15),
+};
+const PASS_FOLIAGE_DRAW: PassDesc = PassDesc {
+    id: PassId::FoliageDraw,
+    reads: CSM_READ_IO,
+    writes: FOLIAGE_DRAW_WRITES,
+    timestamps: Timestamps::both(16, 17),
+};
+const PASS_CLOUDS_COMPOSITE: PassDesc = PassDesc {
+    id: PassId::CloudsComposite,
+    reads: DEPTH_READ_IO,
+    writes: HDR_WRITE_IO,
+    timestamps: Timestamps::both(18, 19),
+};
+const PASS_WATER: PassDesc = PassDesc {
+    id: PassId::Water,
+    reads: WATER_READS,
+    writes: HDR_WRITE_IO,
+    timestamps: Timestamps::both(20, 21),
+};
+const PASS_POST_TAA: PassDesc = PassDesc {
+    id: PassId::PostTaa,
+    reads: POST_TAA_READS,
+    writes: &[],
+    timestamps: Timestamps::begin(22),
+};
+const PASS_TONEMAP: PassDesc = PassDesc {
+    id: PassId::Tonemap,
+    reads: &[],
+    writes: SWAPCHAIN_WRITE_IO,
+    timestamps: Timestamps::end(23),
+};
+const PASS_SCREENSHOT_COPY: PassDesc = PassDesc {
+    id: PassId::ScreenshotCopy,
+    reads: SWAPCHAIN_TRANSFER_READ_IO,
+    writes: &[],
+    timestamps: Timestamps::NONE,
+};
+const PASS_PRESENT: PassDesc = PassDesc {
+    id: PassId::Present,
+    reads: &[],
+    writes: SWAPCHAIN_PRESENT_IO,
+    timestamps: Timestamps::NONE,
+};
+
+const GRAPH_PASSES: &[PassDesc] = &[
     PASS_SKY_LUTS,
     PASS_PHYSICS,
     PASS_SHADOW_CSM,
     PASS_TERRAIN_DEPTH,
+    PASS_GTAO,
+    PASS_CLOUDS_COMPUTE,
+    PASS_FOLIAGE_SCATTER,
+    PASS_TERRAIN_FORWARD,
+    PASS_SKY_HDR,
+    PASS_FOLIAGE_DRAW,
+    PASS_CLOUDS_COMPOSITE,
+    PASS_WATER,
+    PASS_POST_TAA,
+    PASS_TONEMAP,
+    PASS_PRESENT,
+];
+const GRAPH_PASSES_SCREENSHOT: &[PassDesc] = &[
+    PASS_SKY_LUTS,
+    PASS_PHYSICS,
+    PASS_SHADOW_CSM,
+    PASS_TERRAIN_DEPTH,
+    PASS_GTAO,
+    PASS_CLOUDS_COMPUTE,
+    PASS_FOLIAGE_SCATTER,
+    PASS_TERRAIN_FORWARD,
+    PASS_SKY_HDR,
+    PASS_FOLIAGE_DRAW,
+    PASS_CLOUDS_COMPOSITE,
+    PASS_WATER,
+    PASS_POST_TAA,
+    PASS_TONEMAP,
+    PASS_SCREENSHOT_COPY,
+    PASS_PRESENT,
 ];
 
 pub struct VulkanRenderer {
@@ -579,8 +756,8 @@ impl VulkanRenderer {
         );
         let graph = FrameGraph::new(registry);
         let render_graph = match std::env::var("VERUGENG_RENDER_GRAPH") {
-            Ok(v) => v == "1",
-            Err(_) => false,
+            Ok(v) => v != "0",
+            Err(_) => true,
         };
 
         Ok(Self {
@@ -910,6 +1087,20 @@ impl VulkanRenderer {
 
         self.hdr_color = new_hdr_color;
         self.depth = new_depth;
+        // Phase-2 commit of the resize: the graph keeps ids, only handles change. Layout and
+        // hazard state reset to UNDEFINED because the new images have never been written.
+        self.graph.rebind(
+            IMG_HDR_COLOR,
+            self.hdr_color.image,
+            self.hdr_color.view,
+            self.hdr_color.extent,
+        );
+        self.graph.rebind(
+            IMG_DEPTH,
+            self.depth.image,
+            self.depth.view,
+            self.depth.extent,
+        );
 
         self.clouds.commit_resize(
             &self.context.device,
@@ -1098,6 +1289,8 @@ impl VulkanRenderer {
         }
 
         let extent = self.swapchain.extent;
+        let sc_image = self.swapchain.images[image_index as usize];
+        let sc_view = self.swapchain.views[image_index as usize];
         let jitter = halton_jitter_ndc(self.frame_counter, extent.width, extent.height);
         let dt_sec = (hud_metrics.frame_ms * 0.001).clamp(0.001, 0.25);
         let frame_uniform = FrameUniforms::from_scene_temporal(
@@ -1142,8 +1335,15 @@ impl VulkanRenderer {
         if use_graph {
             // The planner emits the frame-start ALL_COMMANDS barrier only when a retained
             // image touched last frame is written again this frame.
-            self.graph
-                .begin_frame(device, cmd, query_pool, GRAPH_PASSES_STAGE1);
+            let want_screenshot =
+                screenshot_target.is_some() && self.swapchain.supports_transfer_src;
+            let passes = if want_screenshot {
+                GRAPH_PASSES_SCREENSHOT
+            } else {
+                GRAPH_PASSES
+            };
+            self.graph.rebind(IMG_SWAPCHAIN, sc_image, sc_view, extent);
+            self.graph.begin_frame(device, cmd, query_pool, passes);
         } else {
             // Frame-start barrier: single-copy render targets (hdr_color, depth, CSM, TAA/bloom/AO/froxel
             // histories) are rewritten every frame while the previous frame may still be reading them.
@@ -1227,8 +1427,6 @@ impl VulkanRenderer {
             write_ts(1);
         }
 
-        let sc_image = self.swapchain.images[image_index as usize];
-        let sc_view = self.swapchain.views[image_index as usize];
         if !has_procedural {
             let rgb = match scene.environment_mode {
                 crate::scene::asset::EnvironmentMode::Empty { background } => {
@@ -1413,36 +1611,56 @@ impl VulkanRenderer {
                 write_ts(5);
             }
 
-            write_ts(6);
-            cmd_image_barrier(
-                device,
-                cmd,
-                self.depth.image,
-                vk::ImageAspectFlags::DEPTH,
-                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::COMPUTE_SHADER
-                    | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                vk::AccessFlags2::SHADER_SAMPLED_READ
-                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
-            );
+            if use_graph {
+                self.graph.begin_pass(device, cmd, PassId::GtaoFroxels);
+            } else {
+                write_ts(6);
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    self.depth.image,
+                    vk::ImageAspectFlags::DEPTH,
+                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ
+                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+                );
+            }
             self.post.record_gtao_and_froxels(device, cmd, frame_idx);
-            write_ts(7);
+            if use_graph {
+                self.graph.end_pass(device, cmd, PassId::GtaoFroxels);
+            } else {
+                write_ts(7);
+            }
 
             // 4. Half-res clouds compute.
-            write_ts(8);
+            if use_graph {
+                self.graph.begin_pass(device, cmd, PassId::CloudsCompute);
+            } else {
+                write_ts(8);
+            }
             let cloud_idx = if scene.tree_lab_mode || !has_clouds {
                 0
             } else {
                 self.clouds.record_clouds(device, cmd, frame_idx)
             };
-            write_ts(9);
+            if use_graph {
+                self.graph.end_pass(device, cmd, PassId::CloudsCompute);
+            } else {
+                write_ts(9);
+            }
 
             // 4b. GPU foliage scatter / tree_lab + foliage CSM shadow pass.
-            write_ts(10);
+            if use_graph {
+                self.graph.begin_pass(device, cmd, PassId::FoliageScatter);
+            } else {
+                write_ts(10);
+            }
             if scene.tree_lab_mode {
                 let sbs = self.gltf_mesh.is_active();
                 let lineup = self.gltf_mesh.is_lineup();
@@ -1485,22 +1703,30 @@ impl VulkanRenderer {
                     updated_csm,
                 );
             }
-            write_ts(11);
+            if use_graph {
+                self.graph.end_pass(device, cmd, PassId::FoliageScatter);
+            } else {
+                write_ts(11);
+            }
 
             // 5. Forward PBR Terrain (read-only depth EQUAL, zero overdraw).
-            write_ts(12);
-            cmd_image_barrier(
-                device,
-                cmd,
-                self.hdr_color.image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags2::TOP_OF_PIPE,
-                vk::AccessFlags2::NONE,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            );
+            if use_graph {
+                self.graph.begin_pass(device, cmd, PassId::TerrainForward);
+            } else {
+                write_ts(12);
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    self.hdr_color.image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                );
+            }
             self.terrain.record_terrain(
                 device,
                 cmd,
@@ -1511,38 +1737,56 @@ impl VulkanRenderer {
                 has_terrain && scene.show_terrain && !scene.tree_lab_mode,
                 scene.wireframe_mode,
             );
-            write_ts(13);
+            if use_graph {
+                self.graph.end_pass(device, cmd, PassId::TerrainForward);
+            } else {
+                write_ts(13);
+            }
 
             // 5a. Sky HDR (also draws flat y = 0 reference ground in tree_lab_mode).
-            write_ts(14);
+            if use_graph {
+                self.graph.begin_pass(device, cmd, PassId::SkyHdr);
+            } else {
+                write_ts(14);
+            }
             if has_sky {
                 self.sky
                     .record_hdr_sky(device, cmd, frame_idx, &self.hdr_color, &self.depth);
             }
-            write_ts(15);
+            if use_graph {
+                self.graph.end_pass(device, cmd, PassId::SkyHdr);
+            } else {
+                write_ts(15);
+            }
 
             // 5b. Procedural foliage & rocks (optional, toggle with V).
-            write_ts(16);
+            if use_graph {
+                self.graph.begin_pass(device, cmd, PassId::FoliageDraw);
+            } else {
+                write_ts(16);
+            }
             if scene.tree_lab_mode
                 || (has_terrain && has_foliage && scene.show_terrain && scene.show_foliage)
             {
-                cmd_image_barrier(
-                    device,
-                    cmd,
-                    self.depth.image,
-                    vk::ImageAspectFlags::DEPTH,
-                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                        | vk::AccessFlags2::SHADER_SAMPLED_READ,
-                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                );
+                if !use_graph {
+                    cmd_image_barrier(
+                        device,
+                        cmd,
+                        self.depth.image,
+                        vk::ImageAspectFlags::DEPTH,
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                        vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    );
+                }
                 if !(scene.tree_lab_mode && self.gltf_mesh.is_lineup()) {
                     self.foliage.record_foliage(
                         device,
@@ -1562,43 +1806,47 @@ impl VulkanRenderer {
                         &self.depth,
                     );
                 }
-                cmd_image_barrier(
-                    device,
-                    cmd,
-                    self.depth.image,
-                    vk::ImageAspectFlags::DEPTH,
-                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                    vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                    vk::PipelineStageFlags2::FRAGMENT_SHADER
-                        | vk::PipelineStageFlags2::COMPUTE_SHADER
-                        | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                    vk::AccessFlags2::SHADER_SAMPLED_READ
-                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
-                );
+                if !use_graph {
+                    cmd_image_barrier(
+                        device,
+                        cmd,
+                        self.depth.image,
+                        vk::ImageAspectFlags::DEPTH,
+                        vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags2::COMPUTE_SHADER
+                            | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ
+                            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+                    );
+                }
             }
             if scene.runtime.iter_meshes().next().is_some()
                 || scene.splash_pool.active_splash_count() > 0
             {
-                cmd_image_barrier(
-                    device,
-                    cmd,
-                    self.depth.image,
-                    vk::ImageAspectFlags::DEPTH,
-                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                        | vk::AccessFlags2::SHADER_SAMPLED_READ,
-                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                );
+                if !use_graph {
+                    cmd_image_barrier(
+                        device,
+                        cmd,
+                        self.depth.image,
+                        vk::ImageAspectFlags::DEPTH,
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                        vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    );
+                }
                 self.meshes.record_hdr_meshes(
                     device,
                     cmd,
@@ -1610,35 +1858,53 @@ impl VulkanRenderer {
                     !has_sky,
                     scene.wireframe_mode,
                 );
-                cmd_image_barrier(
-                    device,
-                    cmd,
-                    self.depth.image,
-                    vk::ImageAspectFlags::DEPTH,
-                    vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                    vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                    vk::PipelineStageFlags2::FRAGMENT_SHADER
-                        | vk::PipelineStageFlags2::COMPUTE_SHADER
-                        | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                    vk::AccessFlags2::SHADER_SAMPLED_READ
-                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
-                );
+                if !use_graph {
+                    cmd_image_barrier(
+                        device,
+                        cmd,
+                        self.depth.image,
+                        vk::ImageAspectFlags::DEPTH,
+                        vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                        vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags2::COMPUTE_SHADER
+                            | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ
+                            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+                    );
+                }
             }
-            write_ts(17);
+            if use_graph {
+                self.graph.end_pass(device, cmd, PassId::FoliageDraw);
+            } else {
+                write_ts(17);
+            }
 
             // 5c. Clouds composite.
-            write_ts(18);
+            if use_graph {
+                self.graph.begin_pass(device, cmd, PassId::CloudsComposite);
+            } else {
+                write_ts(18);
+            }
             if !scene.tree_lab_mode && has_clouds {
                 self.clouds
                     .record_composite(device, cmd, cloud_idx, &self.hdr_color, &self.depth);
             }
-            write_ts(19);
+            if use_graph {
+                self.graph.end_pass(device, cmd, PassId::CloudsComposite);
+            } else {
+                write_ts(19);
+            }
 
             // 5d. Water.
-            write_ts(20);
+            if use_graph {
+                self.graph.begin_pass(device, cmd, PassId::Water);
+            } else {
+                write_ts(20);
+            }
             if !scene.tree_lab_mode && has_water {
                 let mut water_origin_xz = [0.0_f32, 0.0_f32];
                 for i in 0..scene.runtime.ids.len() {
@@ -1668,42 +1934,55 @@ impl VulkanRenderer {
                     scene.water_settings,
                 );
             }
-            write_ts(21);
+            if use_graph {
+                self.graph.end_pass(device, cmd, PassId::Water);
+            } else {
+                write_ts(21);
+            }
 
             // 6. TAA -> Auto-Exposure -> 5-mip Bloom.
-            write_ts(22);
-            cmd_image_barrier(
-                device,
-                cmd,
-                self.hdr_color.image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
-            );
+            if use_graph {
+                self.graph.begin_pass(device, cmd, PassId::PostTaa);
+            } else {
+                write_ts(22);
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    self.hdr_color.image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                );
+            }
             let dof_active = scene.is_dof_active();
             let taa_out_idx = self
                 .post
                 .record_taa_exposure_bloom(device, cmd, frame_idx, extent, dof_active);
+            if use_graph {
+                self.graph.end_pass(device, cmd, PassId::PostTaa);
+            }
 
             // 7. AgX tonemap from resolved TAA output + Bloom + Auto-Exposure into swapchain.
-            let sc_image = self.swapchain.images[image_index as usize];
-            let sc_view = self.swapchain.views[image_index as usize];
-            cmd_image_barrier(
-                device,
-                cmd,
-                sc_image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags2::TOP_OF_PIPE,
-                vk::AccessFlags2::NONE,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            );
+            if use_graph {
+                self.graph.begin_pass(device, cmd, PassId::Tonemap);
+            } else {
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    sc_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                );
+            }
             let inspect_dof = if dof_active { 1.0 } else { 0.0 };
             self.sky.record_tonemap(
                 device,
@@ -1765,7 +2044,11 @@ impl VulkanRenderer {
             let mut td = egui_frame.textures_delta;
             td.clear();
         }
-        write_ts(23);
+        if use_graph {
+            self.graph.end_pass(device, cmd, PassId::Tonemap);
+        } else {
+            write_ts(23);
+        }
         self.query_written[frame_idx] = true;
 
         // 9. Optional screenshot copy + present transition.
@@ -1781,18 +2064,22 @@ impl VulkanRenderer {
                     vk::BufferUsageFlags::TRANSFER_DST,
                     VramCategory::Misc,
                 ));
-                cmd_image_barrier(
-                    device,
-                    cmd,
-                    sc_image,
-                    vk::ImageAspectFlags::COLOR,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_READ,
-                );
+                if use_graph {
+                    self.graph.begin_pass(device, cmd, PassId::ScreenshotCopy);
+                } else {
+                    cmd_image_barrier(
+                        device,
+                        cmd,
+                        sc_image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_READ,
+                    );
+                }
                 let region = [vk::BufferImageCopy::default()
                     .image_subresource(vk::ImageSubresourceLayers {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1814,34 +2101,47 @@ impl VulkanRenderer {
                         &region,
                     );
                 }
-                cmd_image_barrier(
-                    device,
-                    cmd,
-                    sc_image,
-                    vk::ImageAspectFlags::COLOR,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::PRESENT_SRC_KHR,
-                    vk::PipelineStageFlags2::TRANSFER,
-                    vk::AccessFlags2::TRANSFER_READ,
-                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-                    vk::AccessFlags2::NONE,
-                );
+                if use_graph {
+                    self.graph.end_pass(device, cmd, PassId::ScreenshotCopy);
+                } else {
+                    cmd_image_barrier(
+                        device,
+                        cmd,
+                        sc_image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::PRESENT_SRC_KHR,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_READ,
+                        vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                        vk::AccessFlags2::NONE,
+                    );
+                }
                 Some(buf)
             } else {
-                cmd_image_barrier(
-                    device,
-                    cmd,
-                    sc_image,
-                    vk::ImageAspectFlags::COLOR,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::ImageLayout::PRESENT_SRC_KHR,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-                    vk::AccessFlags2::NONE,
-                );
+                if !use_graph {
+                    cmd_image_barrier(
+                        device,
+                        cmd,
+                        sc_image,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::PRESENT_SRC_KHR,
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                        vk::AccessFlags2::NONE,
+                    );
+                }
                 None
             };
+
+        if use_graph {
+            // Emits the swapchain transition to PRESENT_SRC_KHR (from TRANSFER_SRC after a
+            // screenshot copy, otherwise from the tonemap color attachment).
+            self.graph.begin_pass(device, cmd, PassId::Present);
+            self.graph.end_pass(device, cmd, PassId::Present);
+        }
 
         drop(record_scope);
         let submit_scope = crate::core::profile::scope("submit");

@@ -573,6 +573,17 @@ impl FrameGraph {
         }
     }
 
+    /// Re-points a registry slot at a new image handle (resize / per-frame swapchain image).
+    pub fn rebind(
+        &mut self,
+        id: ImageId,
+        image: vk::Image,
+        view: vk::ImageView,
+        extent: vk::Extent2D,
+    ) {
+        self.reg.rebind(id, image, view, extent);
+    }
+
     /// Called once per frame after `begin_command_buffer`. Plans the declared passes and
     /// emits the frame-start barrier (if the plan produced one).
     pub fn begin_frame(
