@@ -389,7 +389,7 @@ void main() {
         float g_48 = noise2d(v_local_pos.xz * 24.0 + v_local_pos.y * 13.0);
         vec3 rk_lin = srgb_to_linear(rk);
         float rk_luma = dot(rk_lin, vec3(0.2126, 0.7152, 0.0722));
-        rk_lin = mix(rk_lin, vec3(rk_luma), 0.40) * vec3(0.92, 0.96, 1.04);
+        rk_lin = mix(rk_lin, vec3(rk_luma), 0.52) * vec3(1.26, 1.30, 1.38);
 
         // Subtle damp moisture darkening near base & sheltered pockets.
         float damp_pockets = smoothstep(0.76, 0.38, rock_ao);
@@ -510,10 +510,10 @@ void main() {
         float moss = smoothstep(2.4, 0.25, v_local_pos.y) * smoothstep(0.35, 0.72, fissure);
         base_color = mix(base_color, vec3(0.032, 0.062, 0.022), moss * 0.65);
     } else if (v_archetype > 7.5) {
-        // Opaque lush Nordic meadow grass (zero discard): root -> mid -> sunlit tip.
-        vec3 g_root = vec3(0.038, 0.062, 0.022);
-        vec3 g_mid = mix(vec3(0.078, 0.128, 0.036), vec3(0.135, 0.118, 0.042), smoothstep(0.35, 0.90, v_biome_var));
-        vec3 g_tip = mix(vec3(0.165, 0.205, 0.058), vec3(0.235, 0.182, 0.064), smoothstep(0.30, 0.88, v_biome_var));
+        // Opaque lush Nordic meadow grass (zero discard): dark root -> golden-straw mid -> sunlit tip.
+        vec3 g_root = vec3(0.042, 0.056, 0.022);
+        vec3 g_mid = mix(vec3(0.145, 0.168, 0.052), vec3(0.235, 0.195, 0.068), smoothstep(0.32, 0.88, v_biome_var));
+        vec3 g_tip = mix(vec3(0.285, 0.275, 0.095), vec3(0.385, 0.305, 0.105), smoothstep(0.28, 0.85, v_biome_var));
         vec3 grass_col = (v_tip_weight < 0.5)
             ? mix(g_root, g_mid, v_tip_weight * 2.0)
             : mix(g_mid, g_tip, (v_tip_weight - 0.5) * 2.0);
