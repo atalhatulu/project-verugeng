@@ -1,0 +1,967 @@
+//! Minimal render graph: a pure barrier planner plus frame execution.
+//!
+//! The graph owns *inter-pass* image layout state and hazards. A pass remains an opaque
+//! recorder: hand-written barriers that a pass needs internally (FFT ping-pong, cloud
+//! history, bloom chain, froxel ping-pong, sky LUT generation) stay inside it.
+//!
+//! `plan()` is pure: it makes no Vulkan call, only reads/mutates the registry state
+//! machine and returns barrier data that the executor records.
+
+use ash::vk;
+
+use crate::gfx::vulkan::hud::GpuPassTimings;
+
+/// Pass index used for the frame-start barrier step (no pass owns it).
+pub const FRAME_START: u16 = u16::MAX;
+
+/// Stable handle to an image the graph knows about. Assigned once at renderer init
+/// (or lazily on first `import`), never reused. Survives resize and hot-reload.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ImageId(pub u16);
+
+/// Fixed ids for the images imported by `VulkanRenderer` in this order.
+/// One `ImageId` = the whole image (aspect/layer range = all of it); see the csm_map
+/// note in the plan: every cascade is redrawn each frame, so whole-image granularity
+/// is safe. Per-cascade dirtying would need `ImageId + layer range` first.
+pub const IMG_HDR_COLOR: ImageId = ImageId(0);
+pub const IMG_DEPTH: ImageId = ImageId(1);
+pub const IMG_CSM_MAP: ImageId = ImageId(2);
+pub const IMG_SWAPCHAIN: ImageId = ImageId(3);
+pub const IMG_WIND: ImageId = ImageId(4);
+pub const IMG_SWE: ImageId = ImageId(5);
+
+/// Stable handle to a pass node. An enum, not an index into a frame-local Vec, so pass
+/// order and identity are checked at compile time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PassId {
+    SkyLuts,
+    PhysicsStep,
+    ShadowCsm,
+    TerrainDepthPrepass,
+    GtaoFroxels,
+    CloudsCompute,
+    FoliageScatter,
+    TerrainForward,
+    SkyHdr,
+    FoliageDraw,
+    CloudsComposite,
+    Water,
+    PostTaa,
+    Tonemap,
+    StudioMeshes,
+    FogLab,
+    Hud,
+    Egui,
+    /// Screenshot readback hop (`TRANSFER_SRC_OPTIMAL`) appended to the plan.
+    ScreenshotCopy,
+    /// Present layout transition (`PRESENT_SRC_KHR`) closing the frame.
+    Present,
+}
+
+/// What a pass does with an image for the whole duration of the pass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Access {
+    /// COLOR_ATTACHMENT_OPTIMAL / COLOR_ATTACHMENT_OUTPUT / COLOR_ATTACHMENT_WRITE
+    ColorWrite,
+    /// DEPTH_ATTACHMENT_OPTIMAL / EARLY|LATE_FRAGMENT_TESTS / DEPTH_STENCIL_ATTACHMENT_READ|WRITE
+    DepthWrite,
+    /// DEPTH_STENCIL_READ_ONLY_OPTIMAL / EARLY|LATE_FRAGMENT_TESTS|COMPUTE / sampled|attachment read
+    DepthRead,
+    /// SHADER_READ_ONLY_OPTIMAL / FRAGMENT|COMPUTE / SHADER_SAMPLED_READ
+    SampledRead,
+    /// GENERAL / COMPUTE / SHADER_STORAGE_READ
+    StorageRead,
+    /// GENERAL / COMPUTE / SHADER_STORAGE_WRITE
+    StorageWrite,
+    /// GENERAL / COMPUTE / SHADER_STORAGE_READ|WRITE
+    StorageReadWrite,
+    /// TRANSFER_SRC_OPTIMAL / TRANSFER / TRANSFER_READ
+    TransferSrc,
+    /// TRANSFER_DST_OPTIMAL / TRANSFER / TRANSFER_WRITE
+    TransferDst,
+    /// PRESENT_SRC_KHR / BOTTOM_OF_PIPE / NONE
+    Present,
+    /// The pass owns this image's layout internally and rewrites it; the graph emits nothing
+    /// for it at this boundary but records `layout` as the state it will be left in.
+    Manual(vk::ImageLayout),
+}
+
+impl Access {
+    /// The single place where a stage/access/layout triple is spelled out.
+    pub fn plan(self) -> (vk::ImageLayout, vk::PipelineStageFlags2, vk::AccessFlags2) {
+        match self {
+            Access::ColorWrite => (
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            ),
+            Access::DepthWrite => (
+                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            ),
+            // Depth is sampled in compute (GTAO / froxel) and tested in fragment passes, and
+            // the existing hand barriers cover both, so the read access carries both stages
+            // and both access kinds.
+            Access::DepthRead => (
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ
+                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+            ),
+            Access::SampledRead => (
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            ),
+            Access::StorageRead => (
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ,
+            ),
+            Access::StorageWrite => (
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            ),
+            Access::StorageReadWrite => (
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            ),
+            Access::TransferSrc => (
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+            ),
+            Access::TransferDst => (
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            ),
+            Access::Present => (
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                vk::AccessFlags2::NONE,
+            ),
+            Access::Manual(layout) => (
+                layout,
+                vk::PipelineStageFlags2::NONE,
+                vk::AccessFlags2::NONE,
+            ),
+        }
+    }
+
+    const fn reads_image(self) -> bool {
+        matches!(
+            self,
+            Access::DepthRead
+                | Access::SampledRead
+                | Access::StorageRead
+                | Access::StorageReadWrite
+                | Access::TransferSrc
+        )
+    }
+
+    const fn writes_image(self) -> bool {
+        matches!(
+            self,
+            Access::ColorWrite
+                | Access::DepthWrite
+                | Access::StorageWrite
+                | Access::StorageReadWrite
+                | Access::TransferDst
+                | Access::Present
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ImageIo {
+    pub id: ImageId,
+    pub access: Access,
+}
+
+/// How an image's layout is tracked across frames.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lifetime {
+    /// Contents discarded at frame start: first access plans from UNDEFINED (hdr_color, depth,
+    /// csm_map, ao_raw, ao_blur, bloom mips, swapchain image).
+    PerFrameWrite,
+    /// Contents and layout persist into the next frame (taa_history, cloud_history, froxel,
+    /// fft_* operands, water spectra, swe grids, post-exposure buffer).
+    Retained,
+}
+
+/// Query-pool slots a pass owns. `begin` is written at `begin_pass`, `end` at `end_pass`;
+/// `None` lets two passes share one timestamp run exactly like the old `write_ts` calls
+/// (PostTaa owns 22, Tonemap owns 23).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Timestamps {
+    pub begin: Option<u8>,
+    pub end: Option<u8>,
+}
+
+impl Timestamps {
+    pub const NONE: Self = Self {
+        begin: None,
+        end: None,
+    };
+
+    pub const fn both(begin: u8, end: u8) -> Self {
+        Self {
+            begin: Some(begin),
+            end: Some(end),
+        }
+    }
+
+    pub const fn begin(begin: u8) -> Self {
+        Self {
+            begin: Some(begin),
+            end: None,
+        }
+    }
+
+    pub const fn end(end: u8) -> Self {
+        Self {
+            begin: None,
+            end: Some(end),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct PassDesc {
+    pub id: PassId,
+    pub reads: &'static [ImageIo],
+    pub writes: &'static [ImageIo],
+    pub timestamps: Timestamps,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TimestampAt {
+    Before,
+    After,
+}
+
+pub enum Op<'a> {
+    Image(vk::ImageMemoryBarrier2<'a>),
+    Buffer(vk::BufferMemoryBarrier2<'a>),
+    Global(vk::MemoryBarrier2<'a>),
+}
+
+pub enum Step<'a> {
+    BeginPass(PassId),
+    /// Emitted immediately before the pass's own recording. `pass == FRAME_START` is the
+    /// single frame-start barrier emitted before any pass.
+    Barrier {
+        pass: u16,
+        ops: Vec<Op<'a>>,
+    },
+    Timestamp {
+        slot: u8,
+        at: TimestampAt,
+    },
+}
+
+pub struct ImageSlot {
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub extent: vk::Extent2D,
+    pub format: vk::Format,
+    pub aspect: vk::ImageAspectFlags,
+    pub lifetime: Lifetime,
+    /// Layout the planner last committed to. UNDEFINED for a not-yet-imported slot.
+    layout: vk::ImageLayout,
+    /// Pass that last wrote it this frame (for RAW/WAW), and every reader since (for WAR).
+    last_write: Option<(u16, vk::PipelineStageFlags2, vk::AccessFlags2)>,
+    readers: Vec<(u16, vk::PipelineStageFlags2, vk::AccessFlags2)>,
+    frame_touched: bool,
+    /// Set by `Access::Manual`: the pass owns this image's layout until the frame ends.
+    opaque: bool,
+}
+
+#[derive(Default)]
+pub struct GraphRegistry {
+    slots: Vec<ImageSlot>,
+}
+
+impl GraphRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn import(
+        &mut self,
+        image: vk::Image,
+        view: vk::ImageView,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        lifetime: Lifetime,
+    ) -> ImageId {
+        let id = ImageId(self.slots.len() as u16);
+        self.slots.push(ImageSlot {
+            image,
+            view,
+            extent,
+            format,
+            aspect,
+            lifetime,
+            layout: vk::ImageLayout::UNDEFINED,
+            last_write: None,
+            readers: Vec::new(),
+            frame_touched: false,
+            opaque: false,
+        });
+        id
+    }
+
+    /// Called from `VulkanRenderer::resize` after phase-2 swaps. Same id, new handles, layout
+    /// reset to UNDEFINED because the new image has never been written.
+    pub fn rebind(
+        &mut self,
+        id: ImageId,
+        image: vk::Image,
+        view: vk::ImageView,
+        extent: vk::Extent2D,
+    ) {
+        if let Some(slot) = self.slots.get_mut(id.0 as usize) {
+            slot.image = image;
+            slot.view = view;
+            slot.extent = extent;
+        }
+        self.invalidate(id);
+    }
+
+    /// Subsystem-internal invalidation hook: the next access must come from UNDEFINED again
+    /// or the sampler reads garbage the driver is free to fold away.
+    pub fn invalidate(&mut self, id: ImageId) {
+        if let Some(slot) = self.slots.get_mut(id.0 as usize) {
+            slot.layout = vk::ImageLayout::UNDEFINED;
+            slot.last_write = None;
+            slot.readers.clear();
+            slot.frame_touched = false;
+            slot.opaque = false;
+        }
+    }
+
+    pub fn slot(&self, id: ImageId) -> &ImageSlot {
+        &self.slots[id.0 as usize]
+    }
+}
+
+/// Pure: no Vulkan calls. `reg` is only read/mutated as a state machine; the result is data,
+/// not recorded commands.
+pub fn plan(passes: &[PassDesc], reg: &mut GraphRegistry) -> Vec<Step<'static>> {
+    let mut steps = Vec::new();
+    plan_into(passes, reg, &mut steps);
+    steps
+}
+
+/// Allocation-reusing form of [`plan`] used by `FrameGraph` per frame.
+pub fn plan_into(passes: &[PassDesc], reg: &mut GraphRegistry, out: &mut Vec<Step<'static>>) {
+    out.clear();
+
+    // Frame-start state: which retained slots were touched last frame decides whether the
+    // global barrier (the replacement for the old hand-written ALL_COMMANDS barrier) is
+    // needed: a retained slot touched last frame and written again this frame may race.
+    let prev_touched: Vec<bool> = reg.slots.iter().map(|s| s.frame_touched).collect();
+    let need_global = reg.slots.iter().enumerate().any(|(i, slot)| {
+        slot.lifetime == Lifetime::Retained
+            && prev_touched[i]
+            && passes
+                .iter()
+                .any(|p| p.writes.iter().any(|io| io.id.0 as usize == i))
+    });
+
+    for slot in &mut reg.slots {
+        slot.frame_touched = false;
+        slot.opaque = false;
+        slot.last_write = None;
+        slot.readers.clear();
+        if slot.lifetime == Lifetime::PerFrameWrite {
+            slot.layout = vk::ImageLayout::UNDEFINED;
+        }
+    }
+
+    if need_global {
+        let global = vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE);
+        out.push(Step::Barrier {
+            pass: FRAME_START,
+            ops: vec![Op::Global(global)],
+        });
+    }
+
+    for (pass_idx, pass) in passes.iter().enumerate() {
+        let mut ops: Vec<Op<'static>> = Vec::new();
+        for io in pass.reads.iter().chain(pass.writes.iter()) {
+            let Some(slot) = reg.slots.get_mut(io.id.0 as usize) else {
+                continue;
+            };
+            let access = io.access;
+
+            if let Access::Manual(layout) = access {
+                // The pass owns this image's layout internally; record the layout it leaves
+                // behind and do not plan a hazard against it.
+                slot.layout = layout;
+                slot.opaque = true;
+                slot.last_write = None;
+                slot.readers.clear();
+                slot.frame_touched = true;
+                continue;
+            }
+
+            let (want_layout, dst_stage, dst_access) = access.plan();
+            let writes = access.writes_image();
+            let reads = access.reads_image();
+            let layout_change = slot.layout != want_layout;
+            let hazard = if slot.opaque {
+                // A previous Manual access this frame owned the layout; any access that needs
+                // a different layout has to synchronize against everything conservatively.
+                layout_change
+            } else {
+                let write_hazard =
+                    writes && (slot.last_write.is_some() || !slot.readers.is_empty());
+                let raw = reads && slot.last_write.is_some();
+                write_hazard || raw
+            };
+            let emit = layout_change || hazard;
+
+            if emit {
+                let (src_stage, src_access) = if slot.opaque {
+                    (
+                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                    )
+                } else if slot.last_write.is_none() && slot.readers.is_empty() {
+                    (vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE)
+                } else if writes {
+                    // WAW / WAR: order against the last writer and every reader since.
+                    let mut stage = vk::PipelineStageFlags2::NONE;
+                    let mut flags = vk::AccessFlags2::NONE;
+                    if let Some((_, s, a)) = slot.last_write {
+                        stage |= s;
+                        flags |= a;
+                    }
+                    for (_, s, a) in &slot.readers {
+                        stage |= *s;
+                        flags |= *a;
+                    }
+                    (stage, flags)
+                } else if let Some((_, s, a)) = slot.last_write {
+                    (s, a)
+                } else {
+                    // Read-only access changing layout with only readers on record.
+                    let mut stage = vk::PipelineStageFlags2::NONE;
+                    let mut flags = vk::AccessFlags2::NONE;
+                    for (_, s, a) in &slot.readers {
+                        stage |= *s;
+                        flags |= *a;
+                    }
+                    (stage, flags)
+                };
+
+                let barrier = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(src_stage)
+                    .src_access_mask(src_access)
+                    .dst_stage_mask(dst_stage)
+                    .dst_access_mask(dst_access)
+                    .old_layout(slot.layout)
+                    .new_layout(want_layout)
+                    .image(slot.image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: slot.aspect,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    });
+                ops.push(Op::Image(barrier));
+            }
+
+            slot.layout = want_layout;
+            slot.frame_touched = true;
+            slot.opaque = false;
+            if writes {
+                slot.last_write = Some((pass_idx as u16, dst_stage, dst_access));
+                slot.readers.clear();
+            } else {
+                slot.readers.push((pass_idx as u16, dst_stage, dst_access));
+            }
+        }
+
+        if !ops.is_empty() {
+            out.push(Step::Barrier {
+                pass: pass_idx as u16,
+                ops,
+            });
+        }
+        if let Some(slot) = pass.timestamps.begin {
+            out.push(Step::Timestamp {
+                slot,
+                at: TimestampAt::Before,
+            });
+        }
+        out.push(Step::BeginPass(pass.id));
+        if let Some(slot) = pass.timestamps.end {
+            out.push(Step::Timestamp {
+                slot,
+                at: TimestampAt::After,
+            });
+        }
+    }
+}
+
+/// Turns raw query-pool timestamps into pass timings. Pure, so a unit test can pin every
+/// field against the old `dt()` arithmetic in `mod.rs`.
+pub fn sample_timings(ts: &[u64; 24], timestamp_period_ms: f64) -> GpuPassTimings {
+    let dt = |a: usize, b: usize| -> f32 {
+        (ts[b].saturating_sub(ts[a]) as f64 * timestamp_period_ms) as f32
+    };
+    GpuPassTimings {
+        sky_ms: dt(0, 1) + dt(14, 15),
+        shadow_ms: dt(2, 3),
+        terrain_ms: dt(4, 5) + dt(12, 13),
+        aof_ms: dt(6, 7),
+        clouds_ms: dt(8, 9) + dt(18, 19),
+        foliage_ms: dt(10, 11) + dt(16, 17),
+        foliage_setup_ms: dt(10, 11),
+        foliage_draw_ms: dt(16, 17),
+        water_ms: dt(20, 21),
+        post_ms: dt(22, 23),
+        total_gpu_ms: dt(0, 23),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    fn reg_one(lifetime: Lifetime) -> (GraphRegistry, ImageId) {
+        let mut reg = GraphRegistry::new();
+        let id = reg.import(
+            vk::Image::from_raw(1),
+            vk::ImageView::from_raw(1),
+            vk::Extent2D {
+                width: 64,
+                height: 64,
+            },
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageAspectFlags::COLOR,
+            lifetime,
+        );
+        (reg, id)
+    }
+
+    fn image_barriers(steps: &[Step<'static>], pass: u16) -> Vec<vk::ImageMemoryBarrier2<'static>> {
+        let mut out = Vec::new();
+        for step in steps {
+            if let Step::Barrier { pass: p, ops } = step
+                && *p == pass
+            {
+                for op in ops {
+                    if let Op::Image(b) = op {
+                        out.push(*b);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn barrier_steps(steps: &[Step<'static>], pass: u16) -> usize {
+        steps
+            .iter()
+            .filter(|s| matches!(s, Step::Barrier { pass: p, .. } if *p == pass))
+            .count()
+    }
+
+    #[test]
+    fn access_table_is_stable() {
+        assert_eq!(
+            Access::ColorWrite.plan(),
+            (
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+            )
+        );
+        assert_eq!(
+            Access::DepthWrite.plan(),
+            (
+                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+            )
+        );
+        assert_eq!(
+            Access::DepthRead.plan(),
+            (
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ
+                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+            )
+        );
+        assert_eq!(
+            Access::SampledRead.plan(),
+            (
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ
+            )
+        );
+        assert_eq!(
+            Access::StorageRead.plan(),
+            (
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ
+            )
+        );
+        assert_eq!(
+            Access::StorageWrite.plan(),
+            (
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE
+            )
+        );
+        assert_eq!(
+            Access::StorageReadWrite.plan(),
+            (
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE
+            )
+        );
+        assert_eq!(
+            Access::TransferSrc.plan(),
+            (
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ
+            )
+        );
+        assert_eq!(
+            Access::TransferDst.plan(),
+            (
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE
+            )
+        );
+        assert_eq!(
+            Access::Present.plan(),
+            (
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+                vk::AccessFlags2::NONE
+            )
+        );
+        assert_eq!(
+            Access::Manual(vk::ImageLayout::GENERAL).plan(),
+            (
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::NONE,
+                vk::AccessFlags2::NONE
+            )
+        );
+    }
+
+    #[test]
+    fn raw_hazard_emits_barrier() {
+        let (mut reg, _) = reg_one(Lifetime::PerFrameWrite);
+        const WRITE: &[ImageIo] = &[ImageIo {
+            id: ImageId(0),
+            access: Access::ColorWrite,
+        }];
+        const READ: &[ImageIo] = &[ImageIo {
+            id: ImageId(0),
+            access: Access::SampledRead,
+        }];
+        let passes = [
+            PassDesc {
+                id: PassId::TerrainForward,
+                reads: &[],
+                writes: WRITE,
+                timestamps: Timestamps::NONE,
+            },
+            PassDesc {
+                id: PassId::PostTaa,
+                reads: READ,
+                writes: &[],
+                timestamps: Timestamps::NONE,
+            },
+        ];
+        let steps = plan(&passes, &mut reg);
+        let first = image_barriers(&steps, 0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].old_layout, vk::ImageLayout::UNDEFINED);
+        assert_eq!(
+            first[0].new_layout,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        );
+        let second = image_barriers(&steps, 1);
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            second[0].old_layout,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        );
+        assert_eq!(
+            second[0].new_layout,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        );
+        assert_eq!(
+            second[0].src_stage_mask,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+        );
+        assert_eq!(
+            second[0].src_access_mask,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+        );
+        assert_eq!(
+            second[0].dst_stage_mask,
+            vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER
+        );
+    }
+
+    #[test]
+    fn war_hazard_emits_barrier() {
+        let (mut reg, _) = reg_one(Lifetime::Retained);
+        const MANUAL: &[ImageIo] = &[ImageIo {
+            id: ImageId(0),
+            access: Access::Manual(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        }];
+        const READ: &[ImageIo] = &[ImageIo {
+            id: ImageId(0),
+            access: Access::SampledRead,
+        }];
+        const WRITE: &[ImageIo] = &[ImageIo {
+            id: ImageId(0),
+            access: Access::StorageWrite,
+        }];
+        let passes = [
+            PassDesc {
+                id: PassId::SkyLuts,
+                reads: &[],
+                writes: MANUAL,
+                timestamps: Timestamps::NONE,
+            },
+            PassDesc {
+                id: PassId::TerrainForward,
+                reads: READ,
+                writes: &[],
+                timestamps: Timestamps::NONE,
+            },
+            PassDesc {
+                id: PassId::GtaoFroxels,
+                reads: &[],
+                writes: WRITE,
+                timestamps: Timestamps::NONE,
+            },
+        ];
+        let steps = plan(&passes, &mut reg);
+        assert!(image_barriers(&steps, 0).is_empty());
+        assert!(image_barriers(&steps, 1).is_empty());
+        let war = image_barriers(&steps, 2);
+        assert_eq!(war.len(), 1);
+        assert_eq!(war[0].old_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(war[0].new_layout, vk::ImageLayout::GENERAL);
+        assert_eq!(
+            war[0].src_stage_mask,
+            vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER
+        );
+        assert_eq!(
+            war[0].src_access_mask,
+            vk::AccessFlags2::SHADER_SAMPLED_READ
+        );
+        assert_eq!(
+            war[0].dst_access_mask,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE
+        );
+    }
+
+    #[test]
+    fn same_layout_read_read_is_free() {
+        let (mut reg, _) = reg_one(Lifetime::Retained);
+        const MANUAL: &[ImageIo] = &[ImageIo {
+            id: ImageId(0),
+            access: Access::Manual(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        }];
+        const READ: &[ImageIo] = &[ImageIo {
+            id: ImageId(0),
+            access: Access::SampledRead,
+        }];
+        let passes = [
+            PassDesc {
+                id: PassId::SkyLuts,
+                reads: &[],
+                writes: MANUAL,
+                timestamps: Timestamps::NONE,
+            },
+            PassDesc {
+                id: PassId::TerrainForward,
+                reads: READ,
+                writes: &[],
+                timestamps: Timestamps::NONE,
+            },
+            PassDesc {
+                id: PassId::Water,
+                reads: READ,
+                writes: &[],
+                timestamps: Timestamps::NONE,
+            },
+        ];
+        let steps = plan(&passes, &mut reg);
+        assert_eq!(barrier_steps(&steps, 1), 0);
+        assert_eq!(barrier_steps(&steps, 2), 0);
+    }
+
+    #[test]
+    fn manual_access_is_not_planned_twice() {
+        let (mut reg, _) = reg_one(Lifetime::PerFrameWrite);
+        const WRITE: &[ImageIo] = &[ImageIo {
+            id: ImageId(0),
+            access: Access::ColorWrite,
+        }];
+        const MANUAL: &[ImageIo] = &[ImageIo {
+            id: ImageId(0),
+            access: Access::Manual(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+        }];
+        const READ: &[ImageIo] = &[ImageIo {
+            id: ImageId(0),
+            access: Access::SampledRead,
+        }];
+        let passes = [
+            PassDesc {
+                id: PassId::TerrainForward,
+                reads: &[],
+                writes: WRITE,
+                timestamps: Timestamps::NONE,
+            },
+            PassDesc {
+                id: PassId::SkyHdr,
+                reads: &[],
+                writes: MANUAL,
+                timestamps: Timestamps::NONE,
+            },
+            PassDesc {
+                id: PassId::PostTaa,
+                reads: READ,
+                writes: &[],
+                timestamps: Timestamps::NONE,
+            },
+        ];
+        let steps = plan(&passes, &mut reg);
+        assert_eq!(image_barriers(&steps, 0).len(), 1);
+        assert_eq!(barrier_steps(&steps, 1), 0);
+        let after_manual = image_barriers(&steps, 2);
+        assert_eq!(after_manual.len(), 1);
+        assert_eq!(
+            after_manual[0].old_layout,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        );
+        assert_eq!(
+            after_manual[0].src_stage_mask,
+            vk::PipelineStageFlags2::ALL_COMMANDS
+        );
+    }
+
+    #[test]
+    fn per_frame_write_resets_from_undefined() {
+        let (mut reg, _) = reg_one(Lifetime::PerFrameWrite);
+        const WRITE: &[ImageIo] = &[ImageIo {
+            id: ImageId(0),
+            access: Access::ColorWrite,
+        }];
+        const READ: &[ImageIo] = &[ImageIo {
+            id: ImageId(0),
+            access: Access::SampledRead,
+        }];
+        let passes = [
+            PassDesc {
+                id: PassId::TerrainForward,
+                reads: &[],
+                writes: WRITE,
+                timestamps: Timestamps::NONE,
+            },
+            PassDesc {
+                id: PassId::PostTaa,
+                reads: READ,
+                writes: &[],
+                timestamps: Timestamps::NONE,
+            },
+        ];
+        let first = plan(&passes, &mut reg);
+        assert_eq!(image_barriers(&first, 0).len(), 1);
+        assert_eq!(
+            reg.slot(ImageId(0)).layout,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        );
+        let second = plan(&passes, &mut reg);
+        let b = image_barriers(&second, 0);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].old_layout, vk::ImageLayout::UNDEFINED);
+        assert_eq!(b[0].new_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        assert_eq!(b[0].src_stage_mask, vk::PipelineStageFlags2::TOP_OF_PIPE);
+    }
+
+    #[test]
+    fn retained_read_without_write_is_free() {
+        let (mut reg, _) = reg_one(Lifetime::Retained);
+        const READ: &[ImageIo] = &[ImageIo {
+            id: ImageId(0),
+            access: Access::StorageRead,
+        }];
+        let passes = [PassDesc {
+            id: PassId::PostTaa,
+            reads: READ,
+            writes: &[],
+            timestamps: Timestamps::NONE,
+        }];
+        let first = plan(&passes, &mut reg);
+        // First frame: layout starts undefined, so one transition happens.
+        assert_eq!(image_barriers(&first, 0).len(), 1);
+        assert_eq!(reg.slot(ImageId(0)).layout, vk::ImageLayout::GENERAL);
+        let second = plan(&passes, &mut reg);
+        assert!(
+            second.iter().all(|s| matches!(s, Step::BeginPass(_))),
+            "second frame retained read must emit no barrier"
+        );
+    }
+
+    #[test]
+    fn timestamps_naive_arithmetic_matches_gpu_pass_timings() {
+        let ts: [u64; 24] = std::array::from_fn(|i| ((i as u64 + 1) * 10_000) ^ 3);
+        let period = 0.0025_f64;
+        let t = sample_timings(&ts, period);
+        let dt =
+            |a: usize, b: usize| -> f32 { (ts[b].saturating_sub(ts[a]) as f64 * period) as f32 };
+        assert_eq!(t.sky_ms, dt(0, 1) + dt(14, 15));
+        assert_eq!(t.shadow_ms, dt(2, 3));
+        assert_eq!(t.terrain_ms, dt(4, 5) + dt(12, 13));
+        assert_eq!(t.aof_ms, dt(6, 7));
+        assert_eq!(t.clouds_ms, dt(8, 9) + dt(18, 19));
+        assert_eq!(t.foliage_ms, dt(10, 11) + dt(16, 17));
+        assert_eq!(t.foliage_setup_ms, dt(10, 11));
+        assert_eq!(t.foliage_draw_ms, dt(16, 17));
+        assert_eq!(t.water_ms, dt(20, 21));
+        assert_eq!(t.post_ms, dt(22, 23));
+        assert_eq!(t.total_gpu_ms, dt(0, 23));
+    }
+}

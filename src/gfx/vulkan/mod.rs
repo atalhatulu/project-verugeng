@@ -6,6 +6,7 @@ pub mod context;
 pub mod fog_lab;
 pub mod foliage;
 pub mod gltf_mesh;
+pub mod graph;
 pub mod hot_reload;
 pub mod hud;
 pub mod image;
