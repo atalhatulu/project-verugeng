@@ -679,8 +679,23 @@ impl VulkanRenderer {
             .map_err(|e| EngineError::Vulkan(format!("device_wait_idle failed: {e}")))?;
 
         let old_swapchain = self.swapchain.swapchain;
-        let new_swapchain =
+        let mut new_swapchain =
             SwapchainState::new(&self.context, width, height, self.vsync, old_swapchain)?;
+
+        // Build the new render targets before destroying the old ones: a failure here must
+        // leave the renderer exactly as it was instead of half torn down.
+        let (new_hdr_color, new_depth) = match create_render_targets(
+            &mut self.context,
+            &mut self.budget,
+            new_swapchain.extent,
+        ) {
+            Ok(targets) => targets,
+            Err(err) => {
+                new_swapchain.destroy(&self.context.device);
+                return Err(err);
+            }
+        };
+
         self.swapchain.destroy(&self.context.device);
         self.swapchain = new_swapchain;
         self.sync
@@ -697,10 +712,8 @@ impl VulkanRenderer {
             &mut self.budget,
         );
 
-        let (hdr_color, depth) =
-            create_render_targets(&mut self.context, &mut self.budget, self.swapchain.extent)?;
-        self.hdr_color = hdr_color;
-        self.depth = depth;
+        self.hdr_color = new_hdr_color;
+        self.depth = new_depth;
 
         self.clouds.resize(
             &self.context.device,
