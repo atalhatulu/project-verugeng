@@ -206,6 +206,11 @@ pub fn environment_from_scene(scene: &SceneState) -> EnvironmentSection {
         show_terrain: scene.show_terrain,
         show_foliage: scene.show_foliage,
         point_lights_enabled: scene.point_lights_enabled,
+        fog_blur_scale: scene.tuning.fog_blur_scale,
+        water_ripple_scale: scene.tuning.water_ripple_scale,
+        water_refl_scale: scene.tuning.water_refl_scale,
+        water_sim_enabled: scene.water_sim_enabled,
+        show_camera_gizmos: scene.show_camera_gizmos,
     }
 }
 
@@ -229,6 +234,12 @@ pub fn apply_environment_to_scene(scene: &mut SceneState, env: &EnvironmentSecti
     scene.show_terrain = env.show_terrain;
     scene.show_foliage = env.show_foliage;
     scene.point_lights_enabled = env.point_lights_enabled;
+    scene.tuning.fog_blur_scale = env.fog_blur_scale;
+    scene.tuning.water_ripple_scale = env.water_ripple_scale;
+    scene.tuning.water_refl_scale = env.water_refl_scale;
+    scene.water_sim_enabled = env.water_sim_enabled;
+    scene.show_camera_gizmos = env.show_camera_gizmos;
+    scene.tuning.clamp_all();
 }
 
 pub fn terrain_section_from_scene(scene: &SceneState) -> Option<TerrainSection> {
@@ -1463,6 +1474,11 @@ mod tests {
                 show_terrain: true,
                 show_foliage: true,
                 point_lights_enabled: true,
+                fog_blur_scale: 1.0,
+                water_ripple_scale: 1.0,
+                water_refl_scale: 1.0,
+                water_sim_enabled: false,
+                show_camera_gizmos: true,
             }),
             terrain: None,
             camera: Some(TransformData {
@@ -1708,5 +1724,45 @@ mod tests {
         assert!(scene.runtime.has_feature(crate::scene::runtime::SceneFeature::Water));
         assert!(scene.runtime.has_feature(crate::scene::runtime::SceneFeature::Camera));
         assert!(!scene.runtime.names.iter().any(|n| n == "studio_floor" || n == "center_marker"));
+    }
+
+    #[test]
+    fn environment_section_persists_tuning_water_and_gizmo_fields() {
+        let mut scene = SceneState::new(11);
+        scene.tuning.fog_blur_scale = 0.35;
+        scene.tuning.water_ripple_scale = 1.8;
+        scene.tuning.water_refl_scale = 0.6;
+        scene.water_sim_enabled = true;
+        scene.show_camera_gizmos = false;
+
+        let section = environment_from_scene(&scene);
+        let mut restored = SceneState::new(11);
+        apply_environment_to_scene(&mut restored, &section);
+
+        assert!((restored.tuning.fog_blur_scale - 0.35).abs() < 1e-6);
+        assert!((restored.tuning.water_ripple_scale - 1.8).abs() < 1e-6);
+        assert!((restored.tuning.water_refl_scale - 0.6).abs() < 1e-6);
+        assert!(restored.water_sim_enabled);
+        assert!(!restored.show_camera_gizmos);
+    }
+
+    #[test]
+    fn old_environment_section_ron_uses_defaults_for_new_fields() {
+        // A scene written before these fields existed must still deserialize.
+        let legacy = r#"(
+            mode: Procedural,
+            time_hours: 9.5,
+            exposure_ev: 0.25,
+            fog_density: 1.0,
+            wind_speed: 1.0,
+        )"#;
+        let env: EnvironmentSection =
+            ron::from_str(legacy).expect("legacy environment section must parse");
+        assert!((env.time_hours - 9.5).abs() < 1e-9);
+        assert!((env.fog_blur_scale - 1.0).abs() < 1e-6);
+        assert!((env.water_ripple_scale - 1.0).abs() < 1e-6);
+        assert!((env.water_refl_scale - 1.0).abs() < 1e-6);
+        assert!(!env.water_sim_enabled);
+        assert!(env.show_camera_gizmos);
     }
 }
