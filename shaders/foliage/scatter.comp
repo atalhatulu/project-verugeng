@@ -27,7 +27,7 @@ layout(std430, set = 0, binding = 5) writeonly buffer InstanceBuf {
 } u_instances;
 
 layout(std430, set = 0, binding = 6) buffer IndirectBuf {
-    DrawIndexedIndirectCommand cmds[14];
+    DrawIndexedIndirectCommand cmds[16];
 } u_indirect;
 
 layout(std430, set = 0, binding = 7) buffer CountBuf {
@@ -159,8 +159,8 @@ void main() {
 
     vec3 cam_pos = u_frame.camera_pos_and_near.xyz;
     float dist = length(world_xz - cam_pos.xz);
-    float max_dist = (pc.archetype == 0u) ? 1400.0 : ((pc.archetype == 6u) ? 570.0 : 420.0);
-    float fog_cutoff = mix(950.0, 1380.0, smoothstep(-0.05, 0.25, u_frame.sun_dir_and_intensity.y));
+    float max_dist = (pc.archetype == 0u) ? 1800.0 : ((pc.archetype == 6u) ? 570.0 : 420.0);
+    float fog_cutoff = mix(1150.0, 1750.0, smoothstep(-0.05, 0.25, u_frame.sun_dir_and_intensity.y));
     max_dist = min(max_dist, fog_cutoff);
     if (dist > max_dist) {
         return;
@@ -237,9 +237,14 @@ void main() {
         sink = -0.46 * scale;
         sink -= 0.08 * max(eff_cell - 2.0, 0.0) * (slope + max(wear - 0.45, 0.0));
     } else if (pc.archetype == 8u) {
-        // Near-field Nordic meadow grass tufts (zero cost when flying high).
+        // 2-LOD near-field Nordic meadow grass tufts (0-18 m detailed, 18-55 m lean blades).
         float dist3d = length(vec3(world_xz.x, h, world_xz.y) - cam_pos);
-        if (dist3d > 28.0) {
+        if (dist3d > 55.0) {
+            return;
+        }
+        // Thin out outer ring (18-55 m) deterministically for RX 5500 XT budget.
+        float outer_t = smoothstep(18.0, 55.0, dist3d);
+        if (outer_t > 0.0 && hash21(cell_id + vec2(91.3, 12.7)) < outer_t * 0.65) {
             return;
         }
         float clump_g = grove_noise(world_xz * 0.085);
@@ -248,7 +253,7 @@ void main() {
         keep = (h_shore > water_level + 0.45 + slope * 0.6) && (h < 275.0) && (slope < 0.38) && (wear < 0.64)
             && (density > 0.08) && (r > mix(0.28, 0.02, clamp(density, 0.0, 1.0)));
         float hs = hash21(cell_id + vec2(5.3, 9.7));
-        scale = mix(0.80, 1.45, hs) * (1.0 - smoothstep(18.0, 28.0, dist3d));
+        scale = mix(0.80, 1.45, hs) * (1.0 - smoothstep(38.0, 55.0, dist3d));
         sink = -0.05;
         biome_var = clamp(hash21(cell_id + vec2(41.2, 17.6)) + clump_g * 0.25 - 0.12, 0.0, 1.0);
     } else {
@@ -338,7 +343,7 @@ void main() {
         } else if (dist < 58.0) {
             target_arch = uint(floor(hash21(cell_id + vec2(31.7, 11.9)) * 4.0)) & 3u;
             arch_type_f = float(target_arch);
-        } else if (dist < 210.0) {
+        } else if (dist < 160.0) {
             target_arch = 4u;
             arch_type_f = float(target_arch);
         } else {

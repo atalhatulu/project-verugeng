@@ -1304,7 +1304,7 @@ impl FoliageSystem {
             },
         }];
 
-        for cascade in 0..2 {
+        for cascade in 0..CSM_CASCADE_COUNT {
             if !updated_cascades[cascade] {
                 continue;
             }

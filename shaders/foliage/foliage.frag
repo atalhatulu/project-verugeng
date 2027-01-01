@@ -116,7 +116,7 @@ float sample_csm_shadow(vec3 world_pos, vec3 n, float dist) {
             vec2 off = vec2(cos(theta), sin(theta)) * (r * texel * 1.35);
             vec2 suv = clamp(uv + off, vec2(0.0), vec2(1.0));
             float stored = texture(u_csm_array, vec3(suv, 0.0)).r;
-            lit += (ndc.z - bias <= stored) ? 1.0 : 0.28;
+            lit += (ndc.z - bias <= stored) ? 1.0 : 0.0;
         }
         return lit / float(TAPS);
     }
@@ -131,7 +131,7 @@ float sample_csm_shadow(vec3 world_pos, vec3 n, float dist) {
     for (int i = 0; i < 4; i++) {
         vec2 suv = clamp(uv + (rot * PCF4[i]) * texel, vec2(0.0), vec2(1.0));
         float stored = texture(u_csm_array, vec3(suv, float(cascade))).r;
-        lit += (ndc.z - bias <= stored) ? 1.0 : 0.28;
+        lit += (ndc.z - bias <= stored) ? 1.0 : 0.0;
     }
     return lit * 0.25;
 }
@@ -266,12 +266,16 @@ void main() {
         vec3 autumn_tint = is_birch_leaf ? vec3(0.62, 0.44, 0.05) : vec3(0.46, 0.19, 0.04);
         base_color = mix(summer_col * mix(0.75, 1.25, broadleaf_vein), autumn_tint * mix(0.65, 1.25, broadleaf_vein), aut_w);
     } else if (is_impostor) {
-        vec3 imp_lin = (branch_sample.rgb * branch_sample.rgb) * v_color * 1.24;
+        vec3 imp_lin = (branch_sample.rgb * branch_sample.rgb) * v_color * 0.95;
         float luma = dot(imp_lin, vec3(0.299, 0.587, 0.114));
         float tree_h = hash21(floor(v_world_pos.xz * 0.22));
-        vec3 age_tint = mix(vec3(0.86, 0.98, 0.94), vec3(1.08, 0.98, 0.78), tree_h);
-        age_tint = mix(age_tint, vec3(1.04, 0.90, 0.70), smoothstep(0.35, 0.85, v_biome_var) * 0.65);
-        base_color = mix(vec3(luma), imp_lin, 0.72) * vec3(0.86, 0.96, 0.74) * age_tint * pow(v_crown_ao, 0.70);
+        vec3 age_tint = mix(vec3(0.84, 0.96, 0.92), vec3(1.04, 0.96, 0.78), tree_h);
+        age_tint = mix(age_tint, vec3(1.02, 0.88, 0.68), smoothstep(0.35, 0.85, v_biome_var) * 0.65);
+        // Single radial crown AO (no double-squaring in ambient pass below).
+        base_color = mix(vec3(luma), imp_lin, 0.68) * vec3(0.82, 0.92, 0.72) * age_tint * mix(0.50, 1.0, clamp(v_crown_ao, 0.0, 1.0));
+        // Bend impostor normal radially around trunk axis to eliminate '+' cross-card seams.
+        vec3 radial_n = normalize(vec3(v_local_pos.x, max(v_local_pos.y, 1.0) * 0.55, v_local_pos.z) + vec3(1e-4));
+        n = normalize(mix(n, radial_n, 0.62));
     } else if (is_frond && v_archetype > 6.5) {
         // 3-species Nordic shrub shading reusing u_branch_tex luminance detail
         float detail = dot(branch_sample.rgb, vec3(0.299, 0.587, 0.114));
@@ -595,7 +599,7 @@ void main() {
     }
 
     float precip_lit = clamp(max(u_atmo.weather_and_season.y, u_atmo.weather_and_season.z), 0.0, 1.0);
-    float ao_term = v_crown_ao;
+    float ao_term = is_impostor ? 1.0 : v_crown_ao;
     if (precip_lit > 0.01) {
         // Deepen under-canopy/base AO under cold overcast diffuse light for grounded depth.
         float overcast_ao = pow(clamp(v_crown_ao, 0.0, 1.0), mix(1.0, 1.48, precip_lit));
@@ -609,11 +613,11 @@ void main() {
     float spec_pow = mix(mix(36.0, 18.0, is_rock), 72.0, rock_wet);
     float spec_str = mix(mix(0.018, 0.024, is_rock), 0.24, rock_wet);
     float spec_term = pow(ndh, spec_pow) * spec_str * above_water * spec_occ;
-    // Wrap diffuse (wrap = 0.5) for translucent foliage/needles.
-    float i_wrap = max(0.0, dot(n_shade, l) + 0.5) / 2.25;
+    // Wrap diffuse tightened for dark crisp Nordic conifers.
+    float i_wrap = max(0.0, dot(n_shade, l) + 0.35) / 1.82;
     float leaf_ndl = (v_archetype > 7.5 || is_broadleaf)
-        ? mix(ndl, i_wrap * 1.45, 0.65)
-        : mix(ndl, i_wrap * 1.25, is_leaf * 0.45);
+        ? mix(ndl, i_wrap * 1.15, 0.50)
+        : mix(ndl, i_wrap * 1.0, is_leaf * 0.28);
     vec3 sss_tint = mix(vec3(1.0), vec3(0.88, 1.18, 0.65), is_leaf * 0.55);
     if (is_leaf > 0.5 && precip_lit > 0.01) {
         float dist_desat = smoothstep(75.0, 290.0, dist) * precip_lit * 0.48;
@@ -636,9 +640,9 @@ void main() {
         sky_irrad = mix(sky_irrad, vec3(0.38, 0.42, 0.46) * day_k, precip_lit * 0.78);
     }
     vec3 ground_bounce = (sky_mid_sun * 0.08 + sun_t * 0.06 * max(l.y, 0.04)) * clamp(1.0 - n_shade.y * 0.6, 0.25, 1.0) * sun_above;
-    vec3 ambient = base_color * (sky_irrad * 1.22 + ground_bounce) * INV_PI * gtao_multi_bounce(ao_term, base_color);
+    vec3 ambient = base_color * (sky_irrad * 1.02 + ground_bounce) * INV_PI * gtao_multi_bounce(ao_term, base_color);
     if (v_archetype > 7.5) {
-        ambient *= 1.65;
+        ambient *= 1.25;
     }
 
     // Subtle cool blue moonlight after sunset.

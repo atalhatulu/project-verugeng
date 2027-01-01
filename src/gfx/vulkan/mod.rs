@@ -1185,7 +1185,7 @@ impl VulkanRenderer {
                 let ground_y = scene
                     .terrain_heights
                     .sample_height_m(scene.camera.position.x, scene.camera.position.z);
-                let include_grass = (scene.camera.position.y - ground_y) < 38.0;
+                let include_grass = (scene.camera.position.y - ground_y) < 95.0;
                 self.foliage.record_scatter(
                     device,
                     cmd,

@@ -97,8 +97,8 @@ void main() {
     bool is_shrub = archetype > 6.5 && archetype < 7.5;
     bool is_grass = archetype > 7.5;
     if (!is_grass) {
-        float fade_start = is_tree ? 1220.0 : (is_rock ? 470.0 : 330.0);
-        float fade_end = is_tree ? 1400.0 : (is_rock ? 570.0 : 420.0);
+        float fade_start = is_tree ? 1580.0 : (is_rock ? 470.0 : 330.0);
+        float fade_end = is_tree ? 1800.0 : (is_rock ? 570.0 : 420.0);
         scale *= 1.0 - smoothstep(fade_start, fade_end, dist_cam);
     }
 
