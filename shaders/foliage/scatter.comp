@@ -27,7 +27,10 @@ layout(std430, set = 0, binding = 5) writeonly buffer InstanceBuf {
 } u_instances;
 
 layout(std430, set = 0, binding = 6) buffer IndirectBuf {
-    DrawIndexedIndirectCommand cmds[16];
+    // 19 slots: 0-10 main archetypes, 11-15 tree shadow impostors,
+    // 16-18 boulder shadow silhouettes bucketed by distance (near/mid/far).
+    // Must stay in sync with INDIRECT_CMD_COUNT in foliage.rs.
+    DrawIndexedIndirectCommand cmds[19];
 } u_indirect;
 
 layout(std430, set = 0, binding = 7) buffer CountBuf {
@@ -407,4 +410,22 @@ void main() {
 
     u_instances.instances[write_idx].pos_scale = vec4(world_xz.x, h + sink, world_xz.y, scale);
     u_instances.instances[write_idx].rot_type_seed = vec4(yaw, arch_type_f, r, biome_var);
+
+    // Boulders: duplicate the instance into a distance bucket so each CSM cascade only draws the
+    // boulders that can actually fall inside its split (45 m / 220 m / 1100 m). Without this every
+    // cascade rasterises the whole boulder field and the foliage shadow pass costs ~0.9 ms each.
+    if (pc.archetype == 6u) {
+        // Thresholds match CSM_SPLITS_M (45 m / 220 m): near, mid and far cascade distance bands.
+        uint bucket = (dist <= 45.0) ? 16u : ((dist <= 220.0) ? 17u : 18u);
+        uint bidx = atomicAdd(u_indirect.cmds[bucket].instanceCount, 1u);
+        if (bidx < pc.max_per_type) {
+            // The buffer is writeonly, so the bucket copy is written field by field.
+            u_instances.instances[bucket * pc.max_per_type + bidx].pos_scale =
+                vec4(world_xz.x, h + sink, world_xz.y, scale);
+            u_instances.instances[bucket * pc.max_per_type + bidx].rot_type_seed =
+                vec4(yaw, arch_type_f, r, biome_var);
+        } else {
+            atomicAdd(u_indirect.cmds[bucket].instanceCount, 0xFFFFFFFFu);
+        }
+    }
 }

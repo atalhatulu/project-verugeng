@@ -35,8 +35,14 @@ const FOLIAGE_SHADOW_FRAG_SPV: &[u8] = include_bytes!(concat!(
 ));
 
 pub const MAX_INSTANCES_PER_TYPE: u32 = 65536;
-const ARCHETYPE_COUNT: usize = 11;
-const INDIRECT_CMD_COUNT: usize = 16;
+const INDIRECT_CMD_COUNT: usize = 19;
+/// Slots 16..=18 redraw the boulder instances with the 20-triangle shadow mesh, bucketed by
+/// camera distance (near / mid / far) so each CSM cascade only rasterises the boulders its split
+/// can contain. The cascades only need the silhouette, never the 80-triangle main mesh.
+const ROCK_SHADOW_SLOTS: [usize; 3] = [16, 17, 18];
+/// The main colour pass draws slots `0..MAIN_DRAW_SLOTS` (the 11 archetypes) via the indirect
+/// count; the shadow-only slots sit above that range.
+const MAIN_DRAW_SLOTS: u32 = 11;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -179,7 +185,7 @@ impl FoliageSystem {
         )?;
         index_buffer.write_slice(&indices)?;
 
-        let instance_bytes = (ARCHETYPE_COUNT as u64) * (MAX_INSTANCES_PER_TYPE as u64) * 32; // 2x vec4
+        let instance_bytes = (INDIRECT_CMD_COUNT as u64) * (MAX_INSTANCES_PER_TYPE as u64) * 32; // 2x vec4
         let instance_buffer = GpuBuffer::new_host_visible(
             device,
             allocator,
@@ -214,7 +220,7 @@ impl FoliageSystem {
                 | vk::BufferUsageFlags::TRANSFER_DST,
             VramCategory::Geometry,
         )?;
-        count_buffer.write_slice(&[ARCHETYPE_COUNT as u32])?;
+        count_buffer.write_slice(&[MAIN_DRAW_SLOTS])?;
 
         let pixels = build_spruce_branch_texture();
         let branch_tex = upload_rgba_image_with_mips(
@@ -733,7 +739,7 @@ impl FoliageSystem {
             }
         };
 
-        let draw_count: [u32; 1] = [ARCHETYPE_COUNT as u32];
+        let draw_count: [u32; 1] = [MAIN_DRAW_SLOTS];
         unsafe {
             device.cmd_update_buffer(
                 cmd,
@@ -856,7 +862,7 @@ impl FoliageSystem {
                 0,
                 self.count_buffer.buffer,
                 0,
-                ARCHETYPE_COUNT as u32,
+                INDIRECT_CMD_COUNT as u32,
                 std::mem::size_of::<DrawIndexedIndirectCommand>() as u32,
             );
             device.cmd_draw_indexed(
@@ -975,14 +981,23 @@ impl FoliageSystem {
                     draw_count,
                     std::mem::size_of::<DrawIndexedIndirectCommand>() as u32,
                 );
-                // Boulders (archetype 6) cast crisp CSM shadows.
-                device.cmd_draw_indexed_indirect(
-                    cmd,
-                    self.indirect_buffer.buffer,
-                    (6 * std::mem::size_of::<DrawIndexedIndirectCommand>()) as u64,
-                    1,
-                    std::mem::size_of::<DrawIndexedIndirectCommand>() as u32,
-                );
+                // Boulders cast CSM shadows through the 20-triangle silhouette slots, bucketed
+                // by distance: cascade 0 only needs the near bucket, cascade 1 near+mid, and the
+                // far cascade all three.
+                let rock_slots: &[usize] = match cascade {
+                    0 => &ROCK_SHADOW_SLOTS[..1],
+                    1 => &ROCK_SHADOW_SLOTS[..2],
+                    _ => &ROCK_SHADOW_SLOTS[1..],
+                };
+                for &slot in rock_slots {
+                    device.cmd_draw_indexed_indirect(
+                        cmd,
+                        self.indirect_buffer.buffer,
+                        (slot * std::mem::size_of::<DrawIndexedIndirectCommand>()) as u64,
+                        1,
+                        std::mem::size_of::<DrawIndexedIndirectCommand>() as u32,
+                    );
+                }
                 // Ancient Oak (9) & Silver Birch (10) cast CSM shadows in all cascades.
                 device.cmd_draw_indexed_indirect(
                     cmd,
@@ -1213,7 +1228,7 @@ fn build_procedural_meshes() -> ProceduralMeshes {
 
     // 6: Procedural Fractured Granite Boulder
     let rock_fi = indices.len() as u32;
-    push_fractured_granite_boulder(&mut verts, &mut indices);
+    push_fractured_granite_boulder(&mut verts, &mut indices, 1);
     let rock_ic = indices.len() as u32 - rock_fi;
     cmds[6] = DrawIndexedIndirectCommand {
         index_count: rock_ic,
@@ -1278,6 +1293,20 @@ fn build_procedural_meshes() -> ProceduralMeshes {
         vertex_offset: 0,
         first_instance: 10 * MAX_INSTANCES_PER_TYPE,
     };
+
+    // 17..19: Shadow-cascade silhouettes for the boulders (20-triangle mesh, near/mid/far buckets).
+    let rock_shadow_fi = indices.len() as u32;
+    push_fractured_granite_boulder(&mut verts, &mut indices, 0);
+    let rock_shadow_ic = indices.len() as u32 - rock_shadow_fi;
+    for slot in ROCK_SHADOW_SLOTS {
+        cmds[slot] = DrawIndexedIndirectCommand {
+            index_count: rock_shadow_ic,
+            instance_count: 0,
+            first_index: rock_shadow_fi,
+            vertex_offset: 0,
+            first_instance: slot as u32 * MAX_INSTANCES_PER_TYPE,
+        };
+    }
 
     // 11..15: Shadow impostors for arch in 0..5
     for arch in 0..5usize {
@@ -3388,7 +3417,11 @@ fn icosahedron_base() -> ([Vec3; 12], [[usize; 3]; 20]) {
     (verts, tris)
 }
 
-fn push_fractured_granite_boulder(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
+fn push_fractured_granite_boulder(
+    verts: &mut Vec<FoliageVertex>,
+    indices: &mut Vec<u32>,
+    subdiv_levels: usize,
+) {
     let (base_v, base_t) = icosahedron_base();
 
     let subdivide = |mut vs: Vec<Vec3>, mut ts: Vec<[usize; 3]>, levels: usize| {
@@ -3424,8 +3457,9 @@ fn push_fractured_granite_boulder(verts: &mut Vec<FoliageVertex>, indices: &mut 
         (vs, ts)
     };
 
-    // Subdivide 1x -> 80 triangles (crisp cleaved Nordic granite slab, 16x lighter than 1280 tris)
-    let (mut ico_v, ico_t) = subdivide(base_v.to_vec(), base_t.to_vec(), 1);
+    // 1x subdivision -> 80 triangles (crisp cleaved Nordic granite slab, 16x lighter than 1280 tris);
+    // level 0 (20 triangles) is the shadow-cascade silhouette.
+    let (mut ico_v, ico_t) = subdivide(base_v.to_vec(), base_t.to_vec(), subdiv_levels);
 
     // 10 sharp planar cleavage cuts for angular granite slab facets
     let mut cuts: [(Vec3, f32); 10] = [(Vec3::Y, 1.0); 10];
