@@ -34,9 +34,9 @@ vec3 eval_sky_sh(vec3 n) {
     e += u_sky_sh.coeffs[3].rgb * (0.48860251 * n.x);
     e += u_sky_sh.coeffs[4].rgb * (1.09254843 * n.x * n.y);
     e += u_sky_sh.coeffs[5].rgb * (1.09254843 * n.y * n.z);
-    e += u_sky_sh.coeffs[6].rgb * (0.31539157 * (3.0 * n.z * n.z - 1.0));
+    e += u_sky_sh.coeffs[6].rgb * (0.31539157 * (3.0 * n.y * n.y - 1.0));
     e += u_sky_sh.coeffs[7].rgb * (1.09254843 * n.x * n.z);
-    e += u_sky_sh.coeffs[8].rgb * (0.54627422 * (n.x * n.x - n.y * n.y));
+    e += u_sky_sh.coeffs[8].rgb * (0.54627422 * (n.x * n.x - n.z * n.z));
     return max(e, vec3(0.0));
 }
 
@@ -56,12 +56,20 @@ vec3 eval_transmittance(float r_km, float mu) {
 
 vec3 sample_sky(vec3 dir) {
     dir = normalize(dir);
-    float phi = atan(dir.z, dir.x);
-    float u = (phi / (2.0 * PI)) + 0.5;
-    float sin_el = clamp(dir.y, -1.0, 1.0);
-    float el = asin(sin_el);
-    float v = (el < 0.0) ? (0.5 - 0.5 * sqrt(-el / (0.5 * PI))) : (0.5 + 0.5 * sqrt(el / (0.5 * PI)));
-    return texture(u_sky_view, vec2(fract(u), clamp(v, 0.0, 1.0))).rgb;
+    // Must match sky_view_uv() in sky_hdr.frag / sky_sh.comp (azimuth 0..2pi mapped to 0..1).
+    float azimuth = atan(dir.z, dir.x);
+    if (azimuth < 0.0) {
+        azimuth += 2.0 * PI;
+    }
+    float u = azimuth / (2.0 * PI);
+    float lat = asin(clamp(dir.y, -1.0, 1.0));
+    float v;
+    if (lat < 0.0) {
+        v = 0.5 - 0.5 * sqrt(clamp(-lat / (0.5 * PI), 0.0, 1.0));
+    } else {
+        v = 0.5 + 0.5 * sqrt(clamp(lat / (0.5 * PI), 0.0, 1.0));
+    }
+    return texture(u_sky_view, vec2(u, v)).rgb;
 }
 
 float sample_csm_shadow(vec3 world_pos, vec3 n, vec3 l) {
