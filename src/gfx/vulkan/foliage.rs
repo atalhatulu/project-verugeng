@@ -34,7 +34,7 @@ const FOLIAGE_SHADOW_FRAG_SPV: &[u8] = include_bytes!(concat!(
     "/shaders/foliage/foliage_shadow.frag.spv"
 ));
 
-pub const MAX_INSTANCES_PER_TYPE: u32 = 32768;
+pub const MAX_INSTANCES_PER_TYPE: u32 = 65536;
 const ARCHETYPE_COUNT: usize = 11;
 const INDIRECT_CMD_COUNT: usize = 16;
 
@@ -1024,10 +1024,10 @@ impl FoliageSystem {
         let passes = [
             (0u32, 6.2_f32, 256u32),  // trees
             (6u32, 8.0_f32, 144u32),  // macro boulders
-            (6u32, 2.3_f32, 160u32),  // small/medium broken hillside & shoreline scree rocks
+            (6u32, 1.4_f32, 128u32),  // small/medium broken hillside & shoreline scree rocks
             (7u32, 3.6_f32, 168u32),  // denser low Nordic shrubs
-            (8u32, 0.48_f32, 176u32), // near dense grass (0-42 m)
-            (8u32, 1.20_f32, 192u32), // mid-field 3D grass tussocks (38-115 m)
+            (8u32, 0.30_f32, 192u32), // near ultra-dense grass carpet (0-29 m)
+            (8u32, 0.75_f32, 208u32), // mid-field 3D grass tussocks (25-78 m)
         ];
         for (archetype, spacing, side) in passes {
             if archetype == 8 && !include_grass {

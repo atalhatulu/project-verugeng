@@ -192,7 +192,7 @@ void main() {
 
     vec3 world_pos = base_pos + world_offset;
     v_world_pos = world_pos;
-    v_normal = world_normal;
+    v_normal = is_grass ? normalize(mix(world_normal, ground_n, 0.80)) : world_normal;
     if (is_shrub) {
         v_color = i_color_sway.rgb;
     } else if (is_tree) {

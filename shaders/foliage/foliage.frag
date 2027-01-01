@@ -389,7 +389,7 @@ void main() {
         float g_48 = noise2d(v_local_pos.xz * 24.0 + v_local_pos.y * 13.0);
         vec3 rk_lin = srgb_to_linear(rk);
         float rk_luma = dot(rk_lin, vec3(0.2126, 0.7152, 0.0722));
-        rk_lin = mix(rk_lin, vec3(rk_luma), 0.52) * vec3(1.26, 1.30, 1.38);
+        rk_lin = mix(rk_lin, vec3(rk_luma), 0.65) * vec3(1.48, 1.52, 1.60);
 
         // Subtle damp moisture darkening near base & sheltered pockets.
         float damp_pockets = smoothstep(0.76, 0.38, rock_ao);
@@ -510,10 +510,10 @@ void main() {
         float moss = smoothstep(2.4, 0.25, v_local_pos.y) * smoothstep(0.35, 0.72, fissure);
         base_color = mix(base_color, vec3(0.032, 0.062, 0.022), moss * 0.65);
     } else if (v_archetype > 7.5) {
-        // Opaque lush Nordic meadow grass (zero discard): dark root -> golden-straw mid -> sunlit tip.
-        vec3 g_root = vec3(0.065, 0.052, 0.024);
-        vec3 g_mid = mix(vec3(0.18, 0.145, 0.058), vec3(0.24, 0.185, 0.072), smoothstep(0.25, 0.85, v_biome_var));
-        vec3 g_tip = mix(vec3(0.32, 0.265, 0.11), vec3(0.42, 0.33, 0.135), smoothstep(0.20, 0.82, v_biome_var));
+        // Opaque lush Nordic meadow grass (zero discard): dark root -> sunlit golden-wheat mid/tip.
+        vec3 g_root = vec3(0.08, 0.065, 0.032);
+        vec3 g_mid = mix(vec3(0.22, 0.175, 0.072), vec3(0.29, 0.225, 0.088), smoothstep(0.25, 0.85, v_biome_var));
+        vec3 g_tip = mix(vec3(0.38, 0.31, 0.13), vec3(0.48, 0.38, 0.155), smoothstep(0.20, 0.82, v_biome_var));
         vec3 grass_col = (v_tip_weight < 0.5)
             ? mix(g_root, g_mid, v_tip_weight * 2.0)
             : mix(g_mid, g_tip, (v_tip_weight - 0.5) * 2.0);
@@ -613,11 +613,13 @@ void main() {
     float spec_pow = mix(mix(36.0, 18.0, is_rock), 72.0, rock_wet);
     float spec_str = mix(mix(0.018, 0.024, is_rock), 0.24, rock_wet);
     float spec_term = pow(ndh, spec_pow) * spec_str * above_water * spec_occ;
-    // Wrap diffuse tightened for dark crisp Nordic conifers.
+    // Wrap diffuse: soft sunlit wrap for golden meadow grass, tight for crisp Nordic conifers.
     float i_wrap = max(0.0, dot(n_shade, l) + 0.35) / 1.82;
-    float leaf_ndl = (v_archetype > 7.5 || is_broadleaf)
-        ? mix(ndl, i_wrap * 1.15, 0.50)
-        : mix(ndl, i_wrap * 1.0, is_leaf * 0.28);
+    float leaf_ndl = (v_archetype > 7.5)
+        ? clamp(dot(n_shade, l) * 0.5 + 0.5, 0.30, 1.0)
+        : (is_broadleaf
+            ? mix(ndl, i_wrap * 1.15, 0.50)
+            : mix(ndl, i_wrap * 1.0, is_leaf * 0.28));
     vec3 sss_tint = (v_archetype > 7.5)
         ? vec3(1.15, 0.98, 0.55)
         : mix(vec3(1.0), vec3(0.88, 1.18, 0.65), is_leaf * 0.55);
