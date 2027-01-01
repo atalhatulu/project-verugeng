@@ -80,6 +80,9 @@ pub fn run_windowed(
     }
     if no_hud {
         scene.show_hud = false;
+        // `--no-hud` means "no overlay at all"; the crosshair keeps its own
+        // `--no-crosshair` switch for HUD-on screenshots.
+        scene.show_crosshair = false;
     }
     if no_lights {
         scene.point_lights_enabled = false;
