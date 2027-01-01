@@ -40,15 +40,15 @@ void main() {
     vec3 color;
     if (pc.is_first_mip == 1u) {
         // Clamp extreme single-pixel fireflies before Karis average.
-        a *= min(1.0, 18.0 / max(luma(a), 1e-4));
-        b *= min(1.0, 18.0 / max(luma(b), 1e-4));
-        c *= min(1.0, 18.0 / max(luma(c), 1e-4));
-        d *= min(1.0, 18.0 / max(luma(d), 1e-4));
+        a *= min(1.0, 12.0 / max(luma(a), 1e-4));
+        b *= min(1.0, 12.0 / max(luma(b), 1e-4));
+        c *= min(1.0, 12.0 / max(luma(c), 1e-4));
+        d *= min(1.0, 12.0 / max(luma(d), 1e-4));
         color = karis_avg(a, b, c, d);
 
         float lum = luma(color);
-        const float threshold = 1.45;
-        const float knee = 1.10;
+        const float threshold = 2.40;
+        const float knee = 0.85;
         float soft = clamp(lum - threshold + knee, 0.0, 2.0 * knee);
         soft = (soft * soft) / (4.0 * knee + 1e-4);
         float contrib = max(soft, lum - threshold) / max(lum, 1e-4);

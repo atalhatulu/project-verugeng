@@ -161,9 +161,12 @@ impl PostProcessSystem {
         hdr_format: vk::Format,
         frame_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         atmo_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
+        terrain_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         shadow_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         hdr_color_view: vk::ImageView,
         depth_view: vk::ImageView,
+        heightmap_view: vk::ImageView,
+        terrain_sampler: vk::Sampler,
         transmittance_view: vk::ImageView,
         sky_view_view: vk::ImageView,
         sky_sampler: vk::Sampler,
@@ -277,6 +280,8 @@ impl PostProcessSystem {
                 b_store(5),
                 b_store(6),
                 b_ubo(7),
+                b_ubo(8),
+                b_samp(9),
             ],
         )?;
         let froxel_inj_pipe_layout = create_pipe_layout(device, froxel_inj_layout, &[])?;
@@ -505,9 +510,12 @@ impl PostProcessSystem {
             device,
             frame_ubos,
             atmo_ubos,
+            terrain_ubos,
             shadow_ubos,
             hdr_color_view,
             depth_view,
+            heightmap_view,
+            terrain_sampler,
             transmittance_view,
             sky_view_view,
             sky_sampler,
@@ -526,9 +534,12 @@ impl PostProcessSystem {
         extent: vk::Extent2D,
         frame_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         atmo_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
+        terrain_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         shadow_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         hdr_color_view: vk::ImageView,
         depth_view: vk::ImageView,
+        heightmap_view: vk::ImageView,
+        terrain_sampler: vk::Sampler,
         transmittance_view: vk::ImageView,
         sky_view_view: vk::ImageView,
         sky_sampler: vk::Sampler,
@@ -559,9 +570,12 @@ impl PostProcessSystem {
             device,
             frame_ubos,
             atmo_ubos,
+            terrain_ubos,
             shadow_ubos,
             hdr_color_view,
             depth_view,
+            heightmap_view,
+            terrain_sampler,
             transmittance_view,
             sky_view_view,
             sky_sampler,
@@ -577,9 +591,12 @@ impl PostProcessSystem {
         device: &ash::Device,
         frame_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         atmo_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
+        terrain_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         shadow_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         hdr_color_view: vk::ImageView,
         depth_view: vk::ImageView,
+        heightmap_view: vk::ImageView,
+        terrain_sampler: vk::Sampler,
         transmittance_view: vk::ImageView,
         sky_view_view: vk::ImageView,
         sky_sampler: vk::Sampler,
@@ -607,6 +624,7 @@ impl PostProcessSystem {
         let trans_samp = [img_samp(sky_sampler, transmittance_view)];
         let sky_samp = [img_samp(sky_sampler, sky_view_view)];
         let csm_samp = [img_samp(csm_sampler, csm_view)];
+        let hmap_samp = [img_samp(terrain_sampler, heightmap_view)];
         let hist_ssbo = [buf_info(self.histogram_buf.buffer)];
         let exp_ssbo = [buf_info(self.exposure_buf.buffer)];
         let dof_ssbo = [buf_info(self.dof_focus_buf.buffer)];
@@ -615,6 +633,7 @@ impl PostProcessSystem {
         for i in 0..FRAMES_IN_FLIGHT {
             let f_buf = [buf_info(frame_ubos[i].buffer)];
             let a_buf = [buf_info(atmo_ubos[i].buffer)];
+            let t_buf = [buf_info(terrain_ubos[i].buffer)];
             let s_buf = [buf_info(shadow_ubos[i].buffer)];
             let writes = [
                 w_ubo(self.gtao_sets[i], 0, &f_buf),
@@ -631,6 +650,8 @@ impl PostProcessSystem {
                 w_store(self.froxel_inj_sets[i], 5, &frox_curr_store),
                 w_store(self.froxel_inj_sets[i], 6, &frox_depth_store),
                 w_ubo(self.froxel_inj_sets[i], 7, &s_buf),
+                w_ubo(self.froxel_inj_sets[i], 8, &t_buf),
+                w_samp(self.froxel_inj_sets[i], 9, &hmap_samp),
                 w_ubo(self.exp_adapt_sets[i], 0, &f_buf),
                 w_ssbo(self.exp_adapt_sets[i], 1, &hist_ssbo),
                 w_ssbo(self.exp_adapt_sets[i], 2, &exp_ssbo),

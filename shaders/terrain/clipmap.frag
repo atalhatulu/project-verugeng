@@ -491,11 +491,11 @@ void main() {
     const mat2 ROT37 = mat2(0.7986355, -0.6018150, 0.6018150, 0.7986355);
     vec4 turf_sample = vec4(0.35, 0.42, 0.22, 0.5);
 
-    // Natural earthy brown-olive humus palette (linear albedo, toned down yellow cast).
-    vec3 moss_dark = vec3(0.032, 0.038, 0.020);
-    vec3 muted_turf = vec3(0.056, 0.058, 0.030);
-    vec3 rusty_heather = vec3(0.072, 0.058, 0.034);
-    vec3 forest_duff = vec3(0.034, 0.032, 0.018);
+    // Deep lush Nordic moss-green turf palette (zero sandy yellow/orange cast).
+    vec3 moss_dark = vec3(0.014, 0.032, 0.011);
+    vec3 muted_turf = vec3(0.024, 0.050, 0.016);
+    vec3 rusty_heather = vec3(0.028, 0.046, 0.018);
+    vec3 forest_duff = vec3(0.014, 0.026, 0.010);
     vec3 grass_col = moss_dark;
     vec2 grass_pbr_rg = vec2(0.5);
     float grass_ao = 0.85;
@@ -554,7 +554,10 @@ void main() {
             if (raw_mat) {
                 turf_lin = mix(turf_lin, srgb_to_linear(h_col), hw);
             } else {
-                grass_col = mix(grass_col, srgb_to_linear(h_col), hw * 0.45);
+                vec3 h_lin = srgb_to_linear(h_col);
+                float h_luma = dot(h_lin, vec3(0.2126, 0.7152, 0.0722));
+                vec3 h_green = mix(h_lin, vec3(h_luma), 0.72) * vec3(0.45, 0.78, 0.36);
+                grass_col = mix(grass_col, h_green, hw * 0.40);
             }
             grass_pbr_rg = mix(grass_pbr_rg, h_no.rg, hw * 0.50);
             grass_ao = mix(grass_ao, h_no.b, hw * 0.50);
@@ -563,11 +566,11 @@ void main() {
         if (raw_mat) {
             grass_col = turf_lin;
         } else {
-            // Blend true linear PBR ground albedo toned toward earthy brown-olive humus.
+            // Blend true linear PBR ground albedo graded to natural muted Nordic moss-green turf.
             float tl_luma = dot(turf_lin, vec3(0.2126, 0.7152, 0.0722));
-            vec3 turf_humus = mix(turf_lin, vec3(tl_luma), 0.55) * vec3(0.95, 0.86, 0.72);
-            vec3 turf_true = turf_humus * mix(0.80, 1.16, flow_n) * mix(vec3(1.0), vec3(1.03, 0.96, 0.90), tundra_t * 0.45);
-            grass_col = mix(grass_col, turf_true, turf_mid_fade * mix(0.68, 0.95, near_fade));
+            vec3 turf_green = mix(turf_lin, vec3(tl_luma), 0.72) * vec3(0.42, 0.66, 0.36);
+            vec3 turf_true = turf_green * mix(0.76, 1.14, flow_n) * mix(vec3(1.0), vec3(0.95, 1.03, 0.93), tundra_t * 0.35);
+            grass_col = mix(grass_col, turf_true, turf_mid_fade * mix(0.58, 0.85, near_fade));
         }
         // Ground spruce groves with conifer forest floor (layer 4) matching scatter.comp.
         float grove_m = fbm3(v_world_pos.xz * 0.030);
@@ -581,7 +584,9 @@ void main() {
             vec3 ff = texture(u_pbr_albedo, vec3(pom_xz * 0.34, 4.0)).rgb;
             vec4 ff_no = texture(u_pbr_norm_orm, vec3(pom_xz * 0.34, 4.0));
             vec3 ff_lin = srgb_to_linear(ff);
-            duff_col = raw_mat ? ff_lin : mix(duff_col, ff_lin, turf_mid_fade * 0.82);
+            float ff_luma = dot(ff_lin, vec3(0.2126, 0.7152, 0.0722));
+            vec3 ff_moss = mix(ff_lin, vec3(ff_luma), 0.65) * vec3(0.42, 0.64, 0.34);
+            duff_col = raw_mat ? ff_lin : mix(duff_col, ff_moss, turf_mid_fade * 0.82);
             float ffw = forest_zone * turf_mid_fade * 0.65;
             grass_pbr_rg = mix(grass_pbr_rg, ff_no.rg, ffw);
             grass_ao = mix(grass_ao, ff_no.b, ffw);
@@ -595,9 +600,9 @@ void main() {
             float turf_contrast = mix(0.84, 1.18, tussock * 0.58 + blade_grain * 0.42);
             // Wet moss/grass variation + damp dark mud pockets + fallen pine/shrub litter.
             float moss_var = fbm3(pom_xz * 0.62 + vec2(4.7, 2.3));
-            vec3 wet_moss = vec3(0.020, 0.048, 0.022);
-            vec3 mud_col = vec3(0.032, 0.026, 0.020);
-            vec3 litter_col = vec3(0.058, 0.038, 0.020);
+            vec3 wet_moss = vec3(0.016, 0.048, 0.018);
+            vec3 mud_col = vec3(0.020, 0.026, 0.016);
+            vec3 litter_col = vec3(0.028, 0.038, 0.018);
             float mud_mask = (1.0 - smoothstep(0.18, 0.40, tussock)) * smoothstep(0.42, 0.78, gully_mask + (1.0 - moss_var) * 0.45) * 0.48;
             float litter_mask = smoothstep(0.56, 0.84, noise2d(pom_xz * 2.4 + vec2(9.1, 3.7))) * (0.18 + forest_zone * 0.36);
             vec3 detailed_grass = mix(grass_col * turf_contrast, wet_moss, smoothstep(0.35, 0.75, moss_var) * 0.28);
@@ -608,7 +613,7 @@ void main() {
         }
     }
 
-    vec3 dirt_col = mix(vec3(0.095, 0.075, 0.055), vec3(0.14, 0.11, 0.08), n_mid);
+    vec3 dirt_col = mix(vec3(0.024, 0.038, 0.018), vec3(0.038, 0.056, 0.026), n_mid);
     vec3 scree_col = mix(vec3(0.175, 0.172, 0.170), vec3(0.275, 0.270, 0.262), gravel_tex);
     vec4 pbr_s = vec4(0.5);
     vec2 scree_pbr_rg = vec2(0.5);
@@ -1041,7 +1046,7 @@ void main() {
     // Stronger valley/crevice ambient occlusion during overcast rain/snow.
     ao = pow(clamp(ao, 0.02, 1.0), mix(1.0, 1.65, precip_lit));
     float sun_keep = mix(0.06, 0.14, clamp(snow_p, 0.0, 1.0));
-    vec3 sun_radiance = sun_t * 7.8 * shadow * sun_above * mix(1.0, sun_keep, precip_lit);
+    vec3 sun_radiance = sun_t * 10.2 * shadow * sun_above * mix(1.0, sun_keep, precip_lit);
 
     float n_dot_l = max(dot(n, l), 0.0);
     float n_dot_v = max(dot(n, v), 1e-4);
@@ -1117,8 +1122,8 @@ void main() {
     vec3 sky_up = sample_sky(vec3(0.0, 0.96, 0.0));
     vec3 sky_mid_sun = sample_sky(normalize(vec3(l.x, 0.40, l.z)));
     vec3 sky_irrad = fix_sky_sh ? eval_sky_sh(bent_n) : (eval_sky_sh(bent_n) * INV_PI);
-    // Cool sky-blue daylight fill so shaded slopes stay readable instead of crushing near black.
-    sky_irrad += (sky_up * 0.65 + vec3(0.042, 0.068, 0.115)) * (sun_above * clamp(bent_n.y * 0.45 + 0.55, 0.38, 1.0));
+    // Cool sky-blue daylight fill so shaded slopes stay readable without washing out contrast.
+    sky_irrad += (sky_up * 0.18 + vec3(0.014, 0.026, 0.052)) * (sun_above * clamp(bent_n.y * 0.55 + 0.45, 0.22, 1.0));
     sky_irrad += (sky_up * 0.35 + vec3(0.018, 0.032, 0.068)) * (low_sun * clamp(bent_n.y * 0.5 + 0.5, 0.25, 1.0));
     if (precip_lit > 0.001) {
         float day_k = smoothstep(-0.08, 0.22, l.y);
@@ -1127,17 +1132,17 @@ void main() {
         sky_irrad = mix(sky_irrad, overcast_sky, precip_lit * 0.84);
     }
     vec3 ao_mb = gtao_multi_bounce(ao, albedo);
-    vec3 ambient = albedo * sky_irrad * (1.28 * INV_PI) * ao_mb;
+    vec3 ambient = albedo * sky_irrad * (0.76 * INV_PI) * ao_mb;
 
     // 1st-bounce sunlit slope/ground GI for shaded valley walls (warm indirect sunlight).
     float bounce_facing = clamp(dot(n, -vec3(l.x, -0.35, l.z)), 0.0, 1.0);
-    ambient += albedo * sun_t * vec3(0.22, 0.19, 0.13)
+    ambient += albedo * sun_t * vec3(0.10, 0.088, 0.060)
         * bounce_facing * sun_above * mix(1.0, 0.15, precip_lit)
         * (1.0 - shadow * 0.55) * gtao_multi_bounce(gtao, albedo);
 
     float rim_grazing = pow(1.0 - n_dot_v, 3.2) * smoothstep(-0.25, 0.85, dot(v, -l));
-    vec3 rim_light = (sky_mid_sun * 0.45 + sun_t * 0.35)
-        * rim_grazing * (0.12 + 0.36 * low_sun) * (0.35 + 0.65 * b_grass) * ao;
+    vec3 rim_light = (sky_mid_sun * 0.35 * mix(0.20, 1.0, shadow) + sun_t * 0.35 * shadow)
+        * rim_grazing * (0.10 + 0.28 * low_sun) * sun_above * (0.35 + 0.65 * b_grass) * ao;
     direct += rim_light;
 
     // Gentle cool blue-silver moonlight after sunset so night ridges stay readable.
@@ -1205,16 +1210,22 @@ void main() {
         vec4 fog_vol = texture(u_froxel_fog, vec3(screen_uv, froxel_z));
         color = color * fog_vol.a + fog_vol.rgb;
 
-        // Physical aerial perspective so distant mountains recede naturally into the overcast sky horizon.
+        // Physical aerial perspective so distant mountains separate into layered alpine silhouettes.
+        float fog_vis = clamp(u_atmo.tuning_a.x, 0.0, 1.5);
         float rain_f = clamp(u_atmo.weather_and_season.y, 0.0, 1.0);
         float snow_f = clamp(u_atmo.weather_and_season.z, 0.0, 1.0);
         float precip = max(rain_f, snow_f);
-        float alt_att = exp(-max(v_world_pos.y - 195.0, 0.0) * mix(0.0038, 0.0012, precip));
-        float fade_start = mix(FROXEL_FAR, 720.0, precip);
-        float fade_rate = mix(0.00050, 0.00036, precip);
-        float far_fade = clamp(1.0 - exp(-max(dist - fade_start, 0.0) * fade_rate * alt_att), 0.0, mix(0.68, 0.84, precip));
+        float alt_att = exp(-max(v_world_pos.y - 195.0, 0.0) * mix(0.0014, 0.0009, precip));
+        float fade_start = mix(480.0, 240.0, precip);
+        float fade_rate = mix(0.00048, 0.00052, precip);
+        float far_fade = clamp(1.0 - exp(-max(dist - fade_start, 0.0) * fade_rate * alt_att), 0.0, mix(0.68, 0.88, precip)) * fog_vis;
         vec3 view_dir = -v;
         vec3 horizon = sample_sky(normalize(vec3(view_dir.x, max(view_dir.y, 0.025), view_dir.z)));
+        horizon = mix(horizon, horizon * vec3(0.86, 0.94, 1.08), 0.35 * (1.0 - precip));
+        vec3 horizon_cool = sample_sky(normalize(vec3(-l.x, 0.42, -l.z)));
+        float sun_backlit_sh = smoothstep(0.10, 0.92, dot(view_dir, l)) * (1.0 - shadow) * sun_above * (1.0 - precip);
+        horizon = mix(horizon, horizon_cool, sun_backlit_sh * 0.88);
+        horizon += sun_t * pow(max(dot(view_dir, l), 0.0), 6.0) * 0.06 * sun_above * (1.0 - precip) * shadow;
         horizon += vec3(0.007, 0.012, 0.026) * night;
         if (precip > 0.001) {
             float day_k = smoothstep(-0.08, 0.22, l.y);

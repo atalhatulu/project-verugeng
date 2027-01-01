@@ -11,7 +11,7 @@ use crate::gfx::gpu_types::{CSM_CASCADE_COUNT, CSM_MAP_SIZE};
 use crate::gfx::vulkan::buffer::GpuBuffer;
 use crate::gfx::vulkan::image::GpuImage;
 use crate::gfx::vulkan::pipeline::{create_compute_pipeline, create_shader_module};
-use crate::gfx::vulkan::sync::{FRAMES_IN_FLIGHT, cmd_image_barrier, cmd_image_barrier_range};
+use crate::gfx::vulkan::sync::{FRAMES_IN_FLIGHT, cmd_image_barrier_range};
 
 const SCATTER_SPV: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
@@ -217,124 +217,20 @@ impl FoliageSystem {
         count_buffer.write_slice(&[ARCHETYPE_COUNT as u32])?;
 
         let pixels = build_spruce_branch_texture();
-        let branch_extent = vk::Extent2D {
-            width: 512,
-            height: 512,
-        };
-        let branch_tex = GpuImage::new(
+        let branch_tex = upload_rgba_image_with_mips(
             device,
+            queue,
+            command_pool,
             allocator,
             budget,
             "spruce_branch_tex",
-            branch_extent,
-            vk::Format::R8G8B8A8_UNORM,
-            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-            vk::ImageAspectFlags::COLOR,
-            VramCategory::Geometry,
+            vk::Extent2D {
+                width: 512,
+                height: 512,
+            },
+            &pixels,
+            true,
         )?;
-        let mut staging = GpuBuffer::new_host_visible(
-            device,
-            allocator,
-            budget,
-            "spruce_branch_staging",
-            pixels.len() as u64,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            VramCategory::Geometry,
-        )?;
-        staging.write_slice(&pixels)?;
-
-        let upload_cmd = unsafe {
-            device
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(command_pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
-                )
-                .map_err(|e| EngineError::Vulkan(format!("alloc branch upload cmd failed: {e}")))?
-                [0]
-        };
-        unsafe {
-            device
-                .begin_command_buffer(
-                    upload_cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(|e| EngineError::Vulkan(format!("begin branch upload cmd failed: {e}")))?;
-        }
-        cmd_image_barrier(
-            device,
-            upload_cmd,
-            branch_tex.image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::PipelineStageFlags2::TOP_OF_PIPE,
-            vk::AccessFlags2::NONE,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-        );
-        let region = [vk::BufferImageCopy::default()
-            .buffer_offset(0)
-            .buffer_row_length(0)
-            .buffer_image_height(0)
-            .image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
-            .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-            .image_extent(vk::Extent3D {
-                width: branch_extent.width,
-                height: branch_extent.height,
-                depth: 1,
-            })];
-        unsafe {
-            device.cmd_copy_buffer_to_image(
-                upload_cmd,
-                staging.buffer,
-                branch_tex.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &region,
-            );
-        }
-        cmd_image_barrier(
-            device,
-            upload_cmd,
-            branch_tex.image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_READ,
-        );
-        unsafe {
-            device
-                .end_command_buffer(upload_cmd)
-                .map_err(|e| EngineError::Vulkan(format!("end branch upload cmd failed: {e}")))?;
-            let fence = device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|e| {
-                    EngineError::Vulkan(format!("create branch upload fence failed: {e}"))
-                })?;
-            let cmds = [upload_cmd];
-            let submits = [vk::SubmitInfo::default().command_buffers(&cmds)];
-            device
-                .queue_submit(queue, &submits, fence)
-                .map_err(|e| EngineError::Vulkan(format!("submit branch upload failed: {e}")))?;
-            device
-                .wait_for_fences(&[fence], true, u64::MAX)
-                .map_err(|e| {
-                    EngineError::Vulkan(format!("wait branch upload fence failed: {e}"))
-                })?;
-            device.destroy_fence(fence, None);
-            device.free_command_buffers(command_pool, &cmds);
-        }
-        staging.destroy(device, allocator, budget);
 
         let branch_sampler = unsafe {
             device.create_sampler(
@@ -342,6 +238,7 @@ impl FoliageSystem {
                     .mag_filter(vk::Filter::LINEAR)
                     .min_filter(vk::Filter::LINEAR)
                     .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                    .max_lod(vk::LOD_CLAMP_NONE)
                     .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                     .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                     .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
@@ -351,121 +248,20 @@ impl FoliageSystem {
         .map_err(|e| EngineError::Vulkan(format!("create branch sampler failed: {e}")))?;
 
         let bark_pixels = build_spruce_bark_texture();
-        let bark_extent = vk::Extent2D {
-            width: 512,
-            height: 512,
-        };
-        let bark_tex = GpuImage::new(
+        let bark_tex = upload_rgba_image_with_mips(
             device,
+            queue,
+            command_pool,
             allocator,
             budget,
             "spruce_bark_tex",
-            bark_extent,
-            vk::Format::R8G8B8A8_UNORM,
-            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-            vk::ImageAspectFlags::COLOR,
-            VramCategory::Geometry,
+            vk::Extent2D {
+                width: 512,
+                height: 512,
+            },
+            &bark_pixels,
+            false,
         )?;
-        let mut bark_staging = GpuBuffer::new_host_visible(
-            device,
-            allocator,
-            budget,
-            "spruce_bark_staging",
-            bark_pixels.len() as u64,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            VramCategory::Geometry,
-        )?;
-        bark_staging.write_slice(&bark_pixels)?;
-
-        let bark_upload_cmd = unsafe {
-            device
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(command_pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
-                )
-                .map_err(|e| EngineError::Vulkan(format!("alloc bark upload cmd failed: {e}")))?[0]
-        };
-        unsafe {
-            device
-                .begin_command_buffer(
-                    bark_upload_cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(|e| EngineError::Vulkan(format!("begin bark upload cmd failed: {e}")))?;
-        }
-        cmd_image_barrier(
-            device,
-            bark_upload_cmd,
-            bark_tex.image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::PipelineStageFlags2::TOP_OF_PIPE,
-            vk::AccessFlags2::NONE,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-        );
-        let bark_region = [vk::BufferImageCopy::default()
-            .buffer_offset(0)
-            .buffer_row_length(0)
-            .buffer_image_height(0)
-            .image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
-            .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-            .image_extent(vk::Extent3D {
-                width: bark_extent.width,
-                height: bark_extent.height,
-                depth: 1,
-            })];
-        unsafe {
-            device.cmd_copy_buffer_to_image(
-                bark_upload_cmd,
-                bark_staging.buffer,
-                bark_tex.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &bark_region,
-            );
-        }
-        cmd_image_barrier(
-            device,
-            bark_upload_cmd,
-            bark_tex.image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_READ,
-        );
-        unsafe {
-            device
-                .end_command_buffer(bark_upload_cmd)
-                .map_err(|e| EngineError::Vulkan(format!("end bark upload cmd failed: {e}")))?;
-            let fence = device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|e| {
-                    EngineError::Vulkan(format!("create bark upload fence failed: {e}"))
-                })?;
-            let cmds = [bark_upload_cmd];
-            let submits = [vk::SubmitInfo::default().command_buffers(&cmds)];
-            device
-                .queue_submit(queue, &submits, fence)
-                .map_err(|e| EngineError::Vulkan(format!("submit bark upload failed: {e}")))?;
-            device
-                .wait_for_fences(&[fence], true, u64::MAX)
-                .map_err(|e| EngineError::Vulkan(format!("wait bark upload fence failed: {e}")))?;
-            device.destroy_fence(fence, None);
-            device.free_command_buffers(command_pool, &cmds);
-        }
-        bark_staging.destroy(device, allocator, budget);
 
         let bark_sampler = unsafe {
             device.create_sampler(
@@ -473,6 +269,7 @@ impl FoliageSystem {
                     .mag_filter(vk::Filter::LINEAR)
                     .min_filter(vk::Filter::LINEAR)
                     .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                    .max_lod(vk::LOD_CLAMP_NONE)
                     .address_mode_u(vk::SamplerAddressMode::REPEAT)
                     .address_mode_v(vk::SamplerAddressMode::REPEAT)
                     .address_mode_w(vk::SamplerAddressMode::REPEAT),
@@ -482,121 +279,20 @@ impl FoliageSystem {
         .map_err(|e| EngineError::Vulkan(format!("create bark sampler failed: {e}")))?;
 
         let rock_pixels = build_broadleaf_atlas_rgba();
-        let rock_extent = vk::Extent2D {
-            width: 512,
-            height: 1024,
-        };
-        let rock_tex = GpuImage::new(
+        let rock_tex = upload_rgba_image_with_mips(
             device,
+            queue,
+            command_pool,
             allocator,
             budget,
             "broadleaf_atlas_tex",
-            rock_extent,
-            vk::Format::R8G8B8A8_UNORM,
-            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-            vk::ImageAspectFlags::COLOR,
-            VramCategory::Geometry,
+            vk::Extent2D {
+                width: 512,
+                height: 1024,
+            },
+            &rock_pixels,
+            true,
         )?;
-        let mut rock_staging = GpuBuffer::new_host_visible(
-            device,
-            allocator,
-            budget,
-            "broadleaf_atlas_staging",
-            rock_pixels.len() as u64,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            VramCategory::Geometry,
-        )?;
-        rock_staging.write_slice(&rock_pixels)?;
-
-        let rock_upload_cmd = unsafe {
-            device
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(command_pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
-                )
-                .map_err(|e| EngineError::Vulkan(format!("alloc rock upload cmd failed: {e}")))?[0]
-        };
-        unsafe {
-            device
-                .begin_command_buffer(
-                    rock_upload_cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(|e| EngineError::Vulkan(format!("begin rock upload cmd failed: {e}")))?;
-        }
-        cmd_image_barrier(
-            device,
-            rock_upload_cmd,
-            rock_tex.image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::PipelineStageFlags2::TOP_OF_PIPE,
-            vk::AccessFlags2::NONE,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-        );
-        let rock_region = [vk::BufferImageCopy::default()
-            .buffer_offset(0)
-            .buffer_row_length(0)
-            .buffer_image_height(0)
-            .image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
-            .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-            .image_extent(vk::Extent3D {
-                width: rock_extent.width,
-                height: rock_extent.height,
-                depth: 1,
-            })];
-        unsafe {
-            device.cmd_copy_buffer_to_image(
-                rock_upload_cmd,
-                rock_staging.buffer,
-                rock_tex.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &rock_region,
-            );
-        }
-        cmd_image_barrier(
-            device,
-            rock_upload_cmd,
-            rock_tex.image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_READ,
-        );
-        unsafe {
-            device
-                .end_command_buffer(rock_upload_cmd)
-                .map_err(|e| EngineError::Vulkan(format!("end rock upload cmd failed: {e}")))?;
-            let fence = device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|e| {
-                    EngineError::Vulkan(format!("create rock upload fence failed: {e}"))
-                })?;
-            let cmds = [rock_upload_cmd];
-            let submits = [vk::SubmitInfo::default().command_buffers(&cmds)];
-            device
-                .queue_submit(queue, &submits, fence)
-                .map_err(|e| EngineError::Vulkan(format!("submit rock upload failed: {e}")))?;
-            device
-                .wait_for_fences(&[fence], true, u64::MAX)
-                .map_err(|e| EngineError::Vulkan(format!("wait rock upload fence failed: {e}")))?;
-            device.destroy_fence(fence, None);
-            device.free_command_buffers(command_pool, &cmds);
-        }
-        rock_staging.destroy(device, allocator, budget);
 
         let impostor_pixels = build_spruce_impostor_texture(
             &verts,
@@ -604,127 +300,20 @@ impl FoliageSystem {
             &pixels,
             &bark_pixels,
         );
-        let impostor_extent = vk::Extent2D {
-            width: 256,
-            height: 256,
-        };
-        let impostor_tex = GpuImage::new(
+        let impostor_tex = upload_rgba_image_with_mips(
             device,
+            queue,
+            command_pool,
             allocator,
             budget,
             "spruce_impostor_tex",
-            impostor_extent,
-            vk::Format::R8G8B8A8_UNORM,
-            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-            vk::ImageAspectFlags::COLOR,
-            VramCategory::Geometry,
+            vk::Extent2D {
+                width: 256,
+                height: 256,
+            },
+            &impostor_pixels,
+            true,
         )?;
-        let mut impostor_staging = GpuBuffer::new_host_visible(
-            device,
-            allocator,
-            budget,
-            "spruce_impostor_staging",
-            impostor_pixels.len() as u64,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            VramCategory::Geometry,
-        )?;
-        impostor_staging.write_slice(&impostor_pixels)?;
-
-        let impostor_upload_cmd = unsafe {
-            device
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(command_pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
-                )
-                .map_err(|e| {
-                    EngineError::Vulkan(format!("alloc impostor upload cmd failed: {e}"))
-                })?[0]
-        };
-        unsafe {
-            device
-                .begin_command_buffer(
-                    impostor_upload_cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(|e| {
-                    EngineError::Vulkan(format!("begin impostor upload cmd failed: {e}"))
-                })?;
-        }
-        cmd_image_barrier(
-            device,
-            impostor_upload_cmd,
-            impostor_tex.image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::PipelineStageFlags2::TOP_OF_PIPE,
-            vk::AccessFlags2::NONE,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-        );
-        let impostor_region = [vk::BufferImageCopy::default()
-            .buffer_offset(0)
-            .buffer_row_length(0)
-            .buffer_image_height(0)
-            .image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
-            .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-            .image_extent(vk::Extent3D {
-                width: impostor_extent.width,
-                height: impostor_extent.height,
-                depth: 1,
-            })];
-        unsafe {
-            device.cmd_copy_buffer_to_image(
-                impostor_upload_cmd,
-                impostor_staging.buffer,
-                impostor_tex.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &impostor_region,
-            );
-        }
-        cmd_image_barrier(
-            device,
-            impostor_upload_cmd,
-            impostor_tex.image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_READ,
-        );
-        unsafe {
-            device
-                .end_command_buffer(impostor_upload_cmd)
-                .map_err(|e| EngineError::Vulkan(format!("end impostor upload cmd failed: {e}")))?;
-            let fence = device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|e| {
-                    EngineError::Vulkan(format!("create impostor upload fence failed: {e}"))
-                })?;
-            let cmds = [impostor_upload_cmd];
-            let submits = [vk::SubmitInfo::default().command_buffers(&cmds)];
-            device
-                .queue_submit(queue, &submits, fence)
-                .map_err(|e| EngineError::Vulkan(format!("submit impostor upload failed: {e}")))?;
-            device
-                .wait_for_fences(&[fence], true, u64::MAX)
-                .map_err(|e| {
-                    EngineError::Vulkan(format!("wait impostor upload fence failed: {e}"))
-                })?;
-            device.destroy_fence(fence, None);
-            device.free_command_buffers(command_pool, &cmds);
-        }
-        impostor_staging.destroy(device, allocator, budget);
 
         let depth_sampler = unsafe {
             device.create_sampler(
@@ -1026,8 +615,8 @@ impl FoliageSystem {
             (6u32, 8.0_f32, 144u32),  // macro boulders
             (6u32, 1.8_f32, 108u32),  // small/medium broken hillside & ridge-top scree rocks
             (7u32, 3.6_f32, 168u32),  // denser low Nordic shrubs
-            (8u32, 0.36_f32, 160u32), // near dense grass carpet (0-29 m)
-            (8u32, 0.90_f32, 168u32), // mid-field 3D grass tussocks (25-76 m)
+            (8u32, 0.30_f32, 184u32), // near dense grass sea (0-28 m)
+            (8u32, 0.72_f32, 200u32), // mid-field 3D grass tussocks (25-78 m)
         ];
         for (archetype, spacing, side) in passes {
             if archetype == 8 && !include_grass {
@@ -1809,21 +1398,64 @@ fn push_broadleaf_cross(
     let hw = width * 0.5;
     let hh = height * 0.5;
     let canopy_out = (center - crown_center).normalize_or_zero();
+    let c = [color[0] * ao, color[1] * ao, color[2] * ao];
+    // Two crossed 3D-tilted cards (±28 deg) for organic canopy volume.
     for ci in 0..2u32 {
         let az = yaw + (ci as f32) * std::f32::consts::FRAC_PI_2;
         let (sa, ca) = az.sin_cos();
         let right = Vec3::new(ca * hw, 0.0, sa * hw);
         let fwd = Vec3::new(-sa, 0.0, ca);
-        let card_n = (fwd + Vec3::Y * 0.25).normalize_or_zero();
-        let n = (canopy_out * 0.75 + card_n * 0.25)
+        let tilt = if ci == 0 { 0.47_f32 } else { -0.47_f32 };
+        let up = (Vec3::Y * 0.88 + fwd * tilt).normalize_or_zero() * hh;
+        let card_n = (fwd + Vec3::Y * 0.30).normalize_or_zero();
+        let n = (canopy_out * 0.72 + card_n * 0.28)
             .normalize_or_zero()
             .to_array();
-        let p_bl = center - right - Vec3::Y * hh + fwd * (droop * 0.35);
-        let p_br = center + right - Vec3::Y * hh + fwd * (droop * 0.35);
-        let p_tl = center - right + Vec3::Y * hh;
-        let p_tr = center + right + Vec3::Y * hh;
+        let p_bl = center - right - up + fwd * (droop * 0.25);
+        let p_br = center + right - up + fwd * (droop * 0.25);
+        let p_tl = center - right + up;
+        let p_tr = center + right + up;
         let base = verts.len() as u32;
-        let c = [color[0] * ao, color[1] * ao, color[2] * ao];
+        verts.push(FoliageVertex {
+            pos: p_bl.to_array(),
+            normal: n,
+            color_sway: [c[0], c[1], c[2], sway_bot],
+            uv: [-3.0, v_min],
+        });
+        verts.push(FoliageVertex {
+            pos: p_br.to_array(),
+            normal: n,
+            color_sway: [c[0], c[1], c[2], sway_bot],
+            uv: [-2.0, v_min],
+        });
+        verts.push(FoliageVertex {
+            pos: p_tl.to_array(),
+            normal: n,
+            color_sway: [c[0], c[1], c[2], sway_top],
+            uv: [-3.0, v_max],
+        });
+        verts.push(FoliageVertex {
+            pos: p_tr.to_array(),
+            normal: n,
+            color_sway: [c[0], c[1], c[2], sway_top],
+            uv: [-2.0, v_max],
+        });
+        indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
+    }
+    // 3rd gently tilted horizontal canopy cap card so top/side views read as lush 3D volume.
+    {
+        let az = yaw + 0.785_398;
+        let (sa, ca) = az.sin_cos();
+        let right = Vec3::new(ca * hw, 0.0, sa * hw);
+        let fwd_cap = Vec3::new(-sa, 0.32, ca).normalize_or_zero() * hh;
+        let n = (canopy_out * 0.65 + Vec3::Y * 0.35)
+            .normalize_or_zero()
+            .to_array();
+        let p_bl = center - right - fwd_cap;
+        let p_br = center + right - fwd_cap;
+        let p_tl = center - right + fwd_cap;
+        let p_tr = center + right + fwd_cap;
+        let base = verts.len() as u32;
         verts.push(FoliageVertex {
             pos: p_bl.to_array(),
             normal: n,
@@ -1853,7 +1485,7 @@ fn push_broadleaf_cross(
 }
 
 fn push_silver_birch(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
-    let white_bark = [0.78_f32, 0.76, 0.72];
+    let white_bark = [0.85_f32, 0.84, 0.80];
     let dark_base = [0.16_f32, 0.14, 0.12];
     let leaf_col = [0.18_f32, 0.30, 0.09];
     let height = 11.2_f32;
@@ -1871,7 +1503,7 @@ fn push_silver_birch(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
         trunk_r.push(r);
     }
     push_tapered_limb(
-        verts, indices, &trunk_pts, &trunk_r, 8, white_bark, 1.5, dark_base, 0.28, 4.0, 0.0, 0.28,
+        verts, indices, &trunk_pts, &trunk_r, 8, white_bark, 0.65, dark_base, 0.28, 4.0, 0.0, 0.28,
         5.5,
     );
 
@@ -1916,18 +1548,18 @@ fn push_silver_birch(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
         );
 
         // Wrap overlapping crossed leaf-spray cards around, along & covering each limb (30%..105%).
-        let card_steps = 4u32;
+        let card_steps = 5u32;
         for wi in 0..card_steps {
             let wh = variant_hash(2111, li, wi);
-            let wt = 0.30 + (wi as f32 / (card_steps - 1) as f32) * 0.75;
+            let wt = 0.28 + (wi as f32 / (card_steps - 1) as f32) * 0.76;
             let seg_f = (wt.clamp(0.0, 1.0)) * 4.0;
             let si = (seg_f as usize).min(3);
             let sf = seg_f - si as f32;
             let anchor = pts[si].lerp(pts[si + 1], sf);
-            let off = Vec3::new((wh - 0.5) * 0.48, (h2 - 0.5) * 0.32, (h1 - 0.5) * 0.48);
-            let ao = 0.48 + 0.52 * (0.45 * h_frac + 0.55 * (wi as f32 / 3.0));
-            let w_card = 0.95 + 0.65 * wh;
-            let h_card = 1.20 + 0.60 * h2;
+            let off = Vec3::new((wh - 0.5) * 0.44, (h2 - 0.5) * 0.30, (h1 - 0.5) * 0.44);
+            let ao = 0.46 + 0.54 * (0.45 * h_frac + 0.55 * (wi as f32 / (card_steps - 1) as f32));
+            let w_card = 0.78 + 0.48 * wh;
+            let h_card = 0.98 + 0.45 * h2;
             push_broadleaf_cross(
                 verts,
                 indices,
@@ -2463,6 +2095,205 @@ fn build_spruce_branch_texture() -> Vec<u8> {
     pixels
 }
 
+#[allow(clippy::too_many_arguments)]
+fn upload_rgba_image_with_mips(
+    device: &ash::Device,
+    queue: vk::Queue,
+    command_pool: vk::CommandPool,
+    allocator: &mut Allocator,
+    budget: &mut VramBudgetTracker,
+    name: &str,
+    extent: vk::Extent2D,
+    pixels_mip0: &[u8],
+    preserve_alpha_coverage: bool,
+) -> Result<GpuImage, EngineError> {
+    let mip_levels = (extent.width.max(extent.height) as f32).log2().floor() as u32 + 1;
+    let tex = GpuImage::new_mip_chain(
+        device,
+        allocator,
+        budget,
+        name,
+        extent,
+        mip_levels,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+        vk::ImageAspectFlags::COLOR,
+        VramCategory::Geometry,
+    )?;
+
+    let mut levels: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(mip_levels as usize);
+    levels.push((extent.width.max(1), extent.height.max(1), pixels_mip0.to_vec()));
+    for _ in 1..mip_levels {
+        let (pw, ph, ref prev) = levels[levels.len() - 1];
+        let nw = (pw / 2).max(1);
+        let nh = (ph / 2).max(1);
+        let mut next = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut r_w = 0.0_f32;
+                let mut g_w = 0.0_f32;
+                let mut b_w = 0.0_f32;
+                let mut r_s = 0.0_f32;
+                let mut g_s = 0.0_f32;
+                let mut b_s = 0.0_f32;
+                let mut a_sum = 0.0_f32;
+                for dy in 0..2u32 {
+                    let sy = (y * 2 + dy).min(ph - 1);
+                    for dx in 0..2u32 {
+                        let sx = (x * 2 + dx).min(pw - 1);
+                        let i = ((sy * pw + sx) * 4) as usize;
+                        let r = prev[i] as f32;
+                        let g = prev[i + 1] as f32;
+                        let b = prev[i + 2] as f32;
+                        let a = prev[i + 3] as f32 / 255.0;
+                        r_w += r * a;
+                        g_w += g * a;
+                        b_w += b * a;
+                        r_s += r;
+                        g_s += g;
+                        b_s += b;
+                        a_sum += a;
+                    }
+                }
+                let oi = ((y * nw + x) * 4) as usize;
+                let (r, g, b) = if a_sum > 1e-4 {
+                    (r_w / a_sum, g_w / a_sum, b_w / a_sum)
+                } else {
+                    (r_s * 0.25, g_s * 0.25, b_s * 0.25)
+                };
+                let mut a_avg = a_sum * 0.25;
+                if preserve_alpha_coverage && a_avg > 0.02 {
+                    a_avg = (a_avg * 1.12).clamp(0.0, 1.0);
+                }
+                next[oi] = r.clamp(0.0, 255.0) as u8;
+                next[oi + 1] = g.clamp(0.0, 255.0) as u8;
+                next[oi + 2] = b.clamp(0.0, 255.0) as u8;
+                next[oi + 3] = (a_avg * 255.0).clamp(0.0, 255.0) as u8;
+            }
+        }
+        levels.push((nw, nh, next));
+    }
+
+    let mut all_bytes: Vec<u8> = Vec::with_capacity(pixels_mip0.len() * 4 / 3 + 1024);
+    let mut regions: Vec<vk::BufferImageCopy> = Vec::with_capacity(mip_levels as usize);
+    for (mip, &(mw, mh, ref data)) in levels.iter().enumerate() {
+        let offset = all_bytes.len() as u64;
+        all_bytes.extend_from_slice(data);
+        regions.push(
+            vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .buffer_row_length(0)
+                .buffer_image_height(0)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: mip as u32,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                .image_extent(vk::Extent3D {
+                    width: mw,
+                    height: mh,
+                    depth: 1,
+                }),
+        );
+    }
+
+    let mut staging = GpuBuffer::new_host_visible(
+        device,
+        allocator,
+        budget,
+        &format!("{name}_staging"),
+        all_bytes.len() as u64,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+        VramCategory::Geometry,
+    )?;
+    staging.write_slice(&all_bytes)?;
+
+    let upload_cmd = unsafe {
+        device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(command_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .map_err(|e| EngineError::Vulkan(format!("alloc {name} upload cmd failed: {e}")))?[0]
+    };
+    unsafe {
+        device
+            .begin_command_buffer(
+                upload_cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(|e| EngineError::Vulkan(format!("begin {name} upload cmd failed: {e}")))?;
+        let to_dst = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+            .src_access_mask(vk::AccessFlags2::NONE)
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .image(tex.image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: mip_levels,
+                base_array_layer: 0,
+                layer_count: 1,
+            })];
+        device.cmd_pipeline_barrier2(
+            upload_cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+        );
+        device.cmd_copy_buffer_to_image(
+            upload_cmd,
+            staging.buffer,
+            tex.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &regions,
+        );
+        let to_read = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image(tex.image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: mip_levels,
+                base_array_layer: 0,
+                layer_count: 1,
+            })];
+        device.cmd_pipeline_barrier2(
+            upload_cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&to_read),
+        );
+        device
+            .end_command_buffer(upload_cmd)
+            .map_err(|e| EngineError::Vulkan(format!("end {name} upload cmd failed: {e}")))?;
+        let fence = device
+            .create_fence(&vk::FenceCreateInfo::default(), None)
+            .map_err(|e| EngineError::Vulkan(format!("create {name} upload fence failed: {e}")))?;
+        let cmds = [upload_cmd];
+        let submits = [vk::SubmitInfo::default().command_buffers(&cmds)];
+        device
+            .queue_submit(queue, &submits, fence)
+            .map_err(|e| EngineError::Vulkan(format!("submit {name} upload failed: {e}")))?;
+        device
+            .wait_for_fences(&[fence], true, u64::MAX)
+            .map_err(|e| EngineError::Vulkan(format!("wait {name} upload fence failed: {e}")))?;
+        device.destroy_fence(fence, None);
+        device.free_command_buffers(command_pool, &cmds);
+    }
+    staging.destroy(device, allocator, budget);
+    Ok(tex)
+}
+
 fn build_broadleaf_atlas_rgba() -> Vec<u8> {
     let w = 512usize;
     let h = 1024usize;
@@ -2547,30 +2378,30 @@ fn build_broadleaf_atlas_rgba() -> Vec<u8> {
         }
     }
 
-    // Bottom half (y in 512..1024): airy Silver Birch weeping spray (hanging twigs + ~82 serrated leaves)
-    for b in 0..5u32 {
-        let bx = 100.0 + (b as f32) * 78.0 + (variant_hash(5003, b, 0) - 0.5) * 28.0;
-        let by0 = 528.0 + 24.0 * variant_hash(5003, b, 1);
-        let bx1 = bx + (variant_hash(5003, b, 2) - 0.5) * 44.0;
-        let by1 = 985.0 - 45.0 * variant_hash(5003, b, 3);
-        draw_stem(bx, by0, bx1, by1, 1.8, [68, 58, 48], &mut set_px);
+    // Bottom half (y in 512..1024): radial branching Silver Birch leafy twig cluster (~148 serrated leaves)
+    draw_stem(256.0, 980.0, 256.0, 560.0, 2.2, [62, 50, 40], &mut set_px);
+    for b in 0..8u32 {
+        let side = if b % 2 == 0 { -1.0_f32 } else { 1.0_f32 };
+        let by = 935.0 - (b as f32) * 48.0;
+        let bx1 = 256.0 + side * (110.0 + 48.0 * variant_hash(5003, b, 0));
+        let by1 = by - 46.0 - 28.0 * variant_hash(5003, b, 1);
+        draw_stem(256.0, by, bx1, by1, 1.6, [62, 50, 40], &mut set_px);
     }
-    for li in 0..82u32 {
+    for li in 0..148u32 {
         let h0 = variant_hash(5113, li, 0);
         let h1 = variant_hash(5113, li, 1);
         let h2 = variant_hash(5113, li, 2);
         let h3 = variant_hash(5113, li, 3);
-        let twig = li % 5;
-        let bx = 100.0 + (twig as f32) * 78.0;
-        let t = (li / 5) as f32 / 16.0;
-        let side = if li % 2 == 0 { -1.0_f32 } else { 1.0_f32 };
-        let cx = bx + side * (16.0 + 36.0 * h0);
-        let cy = 548.0 + t * 410.0 + (h1 - 0.5) * 24.0;
-        let leaf_len = 22.0 + 14.0 * h2;
-        let leaf_wid = leaf_len * 0.66;
-        let ang = std::f32::consts::FRAC_PI_2 + side * (0.48 + 0.35 * h3);
-        let (sa, ca) = ang.sin_cos();
-        let shade = 0.78 + 0.22 * h1;
+        let ang = (li as f32) * 2.39996 + (h0 - 0.5) * 0.45;
+        let dist = 22.0 + 195.0 * h1.powf(0.60);
+        let cx = 256.0 + ang.cos() * dist;
+        let cy = 768.0 + ang.sin() * dist * 0.96;
+        let leaf_len = 14.0 + 10.0 * h2;
+        let leaf_wid = leaf_len * 0.68;
+        let leaf_ang = (li as f32) * 2.39996 + (h3 - 0.5) * 0.9;
+        let (sa, ca) = leaf_ang.sin_cos();
+        let shade = 0.62 + 0.38 * (dist / 220.0);
+        let gold_mix = if h0 > 0.75 { 1.0_f32 } else { 0.0_f32 };
         let ri = (leaf_len * 1.3) as i32;
         for dy in -ri..=ri {
             for dx in -ri..=ri {
@@ -2579,14 +2410,21 @@ fn build_broadleaf_atlas_rgba() -> Vec<u8> {
                 let nx = lx / leaf_len;
                 let ny = ly / leaf_wid;
                 let serrate = 1.0 + 0.12 * (nx * 24.0).sin();
-                let taper = (1.0 - nx.clamp(-1.0, 1.0) * 0.35).max(0.2);
+                let taper = (1.0 - nx.clamp(-1.0, 1.0) * 0.38).max(0.2);
                 let d2 = (nx * nx) + (ny * ny) / (taper * taper * serrate * serrate);
                 if d2 <= 1.0 {
-                    let vein = if ny.abs() < 0.08 { 1.15 } else { 1.0 };
-                    let r = ((88.0 + 34.0 * h2) * shade * vein).clamp(0.0, 255.0) as u8;
-                    let g = ((146.0 + 42.0 * h3) * shade * vein).clamp(0.0, 255.0) as u8;
-                    let b = ((40.0 + 18.0 * h0) * shade * vein).clamp(0.0, 255.0) as u8;
-                    set_px(cx as i32 + dx, cy as i32 + dy, r, g, b, 255);
+                    let edge_alpha = ((1.0 - d2) / 0.22).clamp(0.0, 1.0);
+                    let a = (edge_alpha * 255.0) as u8;
+                    if a > 0 {
+                        let vein = if ny.abs() < 0.08 { 1.15 } else { 1.0 };
+                        let r_base = 58.0 + 38.0 * h2 + gold_mix * 22.0;
+                        let g_base = 102.0 + 46.0 * h3 + gold_mix * 10.0;
+                        let b_base = 28.0 + 20.0 * h0;
+                        let r = (r_base * shade * vein).clamp(0.0, 255.0) as u8;
+                        let g = (g_base * shade * vein).clamp(0.0, 255.0) as u8;
+                        let b = (b_base * shade * vein).clamp(0.0, 255.0) as u8;
+                        set_px(cx as i32 + dx, cy as i32 + dy, r, g, b, a);
+                    }
                 }
             }
         }
@@ -2886,14 +2724,14 @@ fn push_spruce_lod(
         }
     }
 
-    let y_start = 1.45_f32;
+    let y_start = 1.05_f32;
     let y_end = var.height * 0.78;
     let denom = (var.tiers.saturating_sub(1)).max(1) as f32;
 
     for ti in 0..var.tiers {
         let h_frac = ti as f32 / denom;
         let y_base = y_start + (y_end - y_start) * h_frac;
-        let radius = var.base_r * (1.0 - 0.62 * h_frac.powf(0.92));
+        let radius = var.base_r * 1.18 * (1.0 - 0.58 * h_frac.powf(0.88));
         let count = if h_frac < 0.35 {
             6u32
         } else if h_frac < 0.72 {
@@ -2919,7 +2757,7 @@ fn push_spruce_lod(
             let root = Vec3::new(cx, y_base, cz);
             let sway_root = 0.06 * h_frac;
             let sway_tip = 0.22 + 0.78 * h_frac;
-            let frond_w = bough_len * (0.50 + 0.12 * h);
+            let frond_w = bough_len * (0.58 + 0.14 * h);
             let arch = 0.14 * bough_len;
 
             if !is_lod1 && h_frac < 0.55 {
@@ -3582,11 +3420,11 @@ fn push_fractured_granite_boulder(verts: &mut Vec<FoliageVertex>, indices: &mut 
         (vs, ts)
     };
 
-    // Subdivide 3x -> 1280 triangles
-    let (mut ico_v, ico_t) = subdivide(base_v.to_vec(), base_t.to_vec(), 3);
+    // Subdivide 1x -> 80 triangles (crisp cleaved Nordic granite slab, 16x lighter than 1280 tris)
+    let (mut ico_v, ico_t) = subdivide(base_v.to_vec(), base_t.to_vec(), 1);
 
-    // 22 multi-scale granite fracture planes + sculpted horizontal ledges
-    let mut cuts: [(Vec3, f32); 22] = [(Vec3::Y, 1.0); 22];
+    // 10 sharp planar cleavage cuts for angular granite slab facets
+    let mut cuts: [(Vec3, f32); 10] = [(Vec3::Y, 1.0); 10];
     for (i, slot) in cuts.iter_mut().enumerate() {
         let u = variant_hash(427, i as u32, 0);
         let v = variant_hash(427, i as u32, 1);
@@ -3595,12 +3433,7 @@ fn push_fractured_granite_boulder(verts: &mut Vec<FoliageVertex>, indices: &mut 
         let phi = v * std::f32::consts::TAU;
         let r = (1.0 - z * z).max(0.0).sqrt();
         let pn = Vec3::new(r * phi.cos(), z, r * phi.sin()).normalize();
-        let lim = if i < 14 {
-            0.48 + w * 0.22
-        } else {
-            // Secondary angular bevel planes for crisp cleaved Nordic granite facets
-            0.60 + w * 0.18
-        };
+        let lim = 0.42 + w * 0.22;
         *slot = (pn, lim);
     }
     for p in &mut ico_v {
@@ -3619,12 +3452,12 @@ fn push_fractured_granite_boulder(verts: &mut Vec<FoliageVertex>, indices: &mut 
                 *p -= pn * (d - lim) * 1.0;
             }
         }
-        // Slightly flatten/lower the boulder profile so it embeds naturally in the slope.
-        p.y *= 0.78;
-        p.y -= 0.10;
-        // Base skirt extending to y = -0.50 so rocks never float on slopes
+        // Flatten vertically into an angular granite slab so it beds naturally into slopes.
+        p.y *= 0.54;
+        p.y -= 0.06;
+        // Base skirt extending to y = -0.46 so rocks never float on slopes
         if p.y < -0.22 {
-            p.y = -0.50;
+            p.y = -0.46;
         }
     }
 
@@ -3655,7 +3488,7 @@ fn push_fractured_granite_boulder(verts: &mut Vec<FoliageVertex>, indices: &mut 
             let base = out_v.len() as u32;
             for &vi in tri {
                 let p = src_v[vi];
-                let n = (face_n * 0.75 + smooth_n[vi] * 0.25).normalize_or_zero();
+                let n = (face_n * 0.90 + smooth_n[vi] * 0.10).normalize_or_zero();
                 let ao = 0.34 + ((p.y + 0.50) / 1.40).clamp(0.0, 1.0) * (1.0 - 0.34);
                 out_v.push(FoliageVertex {
                     pos: p.to_array(),
@@ -3752,8 +3585,8 @@ fn push_nordic_shrub_cluster(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u
 }
 
 fn push_grass_clump(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
-    // 14 multi-angle varied-height curved 3D grass/sedge blades (dense basal tuft breakup, 70 tris).
-    const BLADE_COUNT: u32 = 14;
+    // 12 tall, curved 3D meadow grass blades (3 segments + tip = 5 tris/blade, 60 tris/clump, zero discard overdraw).
+    const BLADE_COUNT: u32 = 12;
     const SEGMENTS: usize = 3;
 
     for i in 0..BLADE_COUNT {
@@ -3762,67 +3595,77 @@ fn push_grass_clump(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
         let h2 = variant_hash(1301, i, 2);
         let h3 = variant_hash(1301, i, 3);
 
-        // Multi-directional tuft fan with crossing yaw/pitch angles (never unidirectional).
         let az = (i as f32 / BLADE_COUNT as f32) * std::f32::consts::TAU + (h0 - 0.5) * 1.15;
         let twist = az + (h3 - 0.5) * 0.95;
         let outward = Vec3::new(az.cos(), 0.0, az.sin());
         let side = Vec3::new(-twist.sin(), 0.0, twist.cos());
 
         let radial = if i < 6 {
-            // Denser basal core blades near center
-            0.03 + 0.18 * h1
+            0.03 + 0.16 * h1
         } else {
-            0.10 + 0.42 * h1
+            0.09 + 0.42 * h1
         };
         let root = outward * radial;
-        let height = 0.22 + 0.46 * h2;
-        let base_half_w = (0.078 + 0.032 * h3) * 0.5;
-        let bend = 0.22 + 0.48 * h0;
+        let height = 0.26 + 0.30 * h2;
+        let base_half_w = (0.028 + 0.016 * h3) * 0.5;
+        let bend = 0.14 + 0.22 * h0;
 
-        let normal = (outward * 0.45 + Vec3::Y * 0.9).normalize().to_array();
+        // Subtle harmonious per-blade variation (emerald-olive / meadow-sage / sunlit cream-green).
+        let (tr, tg, tb) = if h0 < 0.34 {
+            (0.82, 1.10, 0.78)
+        } else if h0 < 0.70 {
+            (0.96, 1.04, 0.86)
+        } else {
+            (1.12, 1.08, 0.82)
+        };
+
+        let n_left = (outward * 0.38 - side * 0.48 + Vec3::Y * 0.85)
+            .normalize()
+            .to_array();
+        let n_right = (outward * 0.38 + side * 0.48 + Vec3::Y * 0.85)
+            .normalize()
+            .to_array();
+        let n_tip = (outward * 0.45 + Vec3::Y * 0.89).normalize().to_array();
         let base_vert = verts.len() as u32;
 
-        // Segments 0, 1, 2 produce vertex pairs (left, right) at t = 0/3, 1/3, 2/3.
         for s in 0..SEGMENTS {
             let t = s as f32 / SEGMENTS as f32;
             let curve = t * t;
             let center = root + outward * (bend * curve) + Vec3::Y * (height * t);
-            let half_w = base_half_w * (1.0 - t);
-            let shade = 0.62 + (1.0 - 0.62) * t;
-            let color_sway = [shade, shade, shade, t * t];
+            let half_w = base_half_w * (1.0 - t.powf(1.35));
+            let shade = 0.52 + (1.0 - 0.52) * t;
+            // Linear sway `t` so the vertex shader's `sway * sway` bends in a smooth t^2 arc.
+            let color_sway = [shade * tr, shade * tg, shade * tb, t];
 
             let left = center - side * half_w;
             let right = center + side * half_w;
 
             verts.push(FoliageVertex {
                 pos: left.to_array(),
-                normal,
+                normal: n_left,
                 color_sway,
-                uv: [-1.0, -1.0],
+                uv: [-1.0, t],
             });
             verts.push(FoliageVertex {
                 pos: right.to_array(),
-                normal,
+                normal: n_right,
                 color_sway,
-                uv: [-1.0, -1.0],
+                uv: [-0.2, t],
             });
         }
 
-        // Tip vertex at t = 1.0
         let tip = root + outward * bend + Vec3::Y * height;
         verts.push(FoliageVertex {
             pos: tip.to_array(),
-            normal,
-            color_sway: [1.0, 1.0, 1.0, 1.0],
-            uv: [-1.0, -1.0],
+            normal: n_tip,
+            color_sway: [tr, tg, tb, 1.0],
+            uv: [-0.6, 1.0],
         });
 
-        // 2 quads (4 tris)
         for s in 0..(SEGMENTS as u32 - 1) {
             let b = base_vert + s * 2;
             indices.extend_from_slice(&[b, b + 1, b + 3, b, b + 3, b + 2]);
         }
-        // 1 tip triangle
         let last_pair = base_vert + (SEGMENTS as u32 - 1) * 2;
         let tip_idx = last_pair + 2;
         indices.extend_from_slice(&[last_pair, last_pair + 1, tip_idx]);

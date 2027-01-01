@@ -182,7 +182,14 @@ impl AtmosphereUniforms {
                 scene.ground_wetness,
             ],
             tuning_a: [
-                scene.tuning.fog_density_scale,
+                if scene
+                    .runtime
+                    .has_feature(crate::scene::runtime::SceneFeature::VolumetricFog)
+                {
+                    scene.tuning.fog_density_scale
+                } else {
+                    0.0
+                },
                 scene.tuning.fog_height_bias,
                 scene.tuning.fog_blur_scale,
                 scene.tuning.cloud_coverage_offset,

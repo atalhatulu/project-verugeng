@@ -13,6 +13,7 @@ layout(location = 5) in vec3 v_local_pos;
 layout(location = 6) in float v_tip_weight;
 layout(location = 7) in vec2 v_uv;
 layout(location = 8) in float v_biome_var;
+layout(location = 9) in float v_gust;
 
 layout(location = 0) out vec4 o_hdr_color;
 
@@ -262,9 +263,12 @@ void main() {
     if (is_broadleaf) {
         float season_bl = u_atmo.weather_and_season.x;
         float aut_w = clamp(1.0 - abs(season_bl - 2.0), 0.0, 1.0);
-        vec3 summer_col = is_birch_leaf ? vec3(0.115, 0.215, 0.058) : vec3(0.072, 0.148, 0.042);
+        vec3 atlas_lin = srgb_to_linear(bl_sample.rgb);
+        vec3 summer_col = is_birch_leaf ? vec3(0.075, 0.145, 0.038) : vec3(0.072, 0.148, 0.042);
         vec3 autumn_tint = is_birch_leaf ? vec3(0.62, 0.44, 0.05) : vec3(0.46, 0.19, 0.04);
-        base_color = mix(summer_col * mix(0.75, 1.25, broadleaf_vein), autumn_tint * mix(0.65, 1.25, broadleaf_vein), aut_w);
+        vec3 leaf_tex_col = mix(summer_col * mix(0.75, 1.25, broadleaf_vein), atlas_lin * 1.15, 0.55);
+        base_color = mix(leaf_tex_col, autumn_tint * mix(0.65, 1.25, broadleaf_vein), aut_w)
+            * mix(0.45, 1.0, clamp(v_crown_ao, 0.0, 1.0));
     } else if (is_impostor) {
         vec3 imp_lin = (branch_sample.rgb * branch_sample.rgb) * v_color * 0.95;
         float luma = dot(imp_lin, vec3(0.299, 0.587, 0.114));
@@ -489,10 +493,10 @@ void main() {
         vec2 b_xy = bno.rg * 2.0 - 1.0;
         float bark_ao = bno.b;
         n = normalize(n + t_u * (b_xy.x * 1.15) + t_v * (b_xy.y * 0.85));
-        if (v_color.r > 0.55 && v_color.g > 0.55 && v_color.b > 0.50) {
+        if (v_color.r > 0.38 && v_color.g > 0.36 && v_color.b > 0.32 && abs(v_color.r - v_color.b) < 0.14) {
             // Bright papery white birch bark with dark horizontal lenticel bands and rough dark base.
             float band = smoothstep(0.68, 0.86, noise2d(vec2(buv.x * 3.0, buv.y * 14.0)));
-            float base_rough = smoothstep(1.8, 0.4, v_local_pos.y);
+            float base_rough = smoothstep(0.95, 0.18, v_local_pos.y);
             vec3 papery = mix(vec3(0.88, 0.86, 0.82), vec3(0.14, 0.12, 0.11), band * 0.78);
             base_color = mix(papery, vec3(0.16, 0.14, 0.12), base_rough * 0.86) * mix(0.72, 1.05, bark_ao);
         } else {
@@ -510,14 +514,38 @@ void main() {
         float moss = smoothstep(2.4, 0.25, v_local_pos.y) * smoothstep(0.35, 0.72, fissure);
         base_color = mix(base_color, vec3(0.032, 0.062, 0.022), moss * 0.65);
     } else if (v_archetype > 7.5) {
-        // Opaque lush Nordic meadow grass (zero discard): warm golden-amber-tan carpet.
-        vec3 g_root = vec3(0.085, 0.062, 0.028);
-        vec3 g_mid = mix(vec3(0.24, 0.168, 0.062), vec3(0.32, 0.215, 0.076), smoothstep(0.25, 0.85, v_biome_var));
-        vec3 g_tip = mix(vec3(0.42, 0.305, 0.115), vec3(0.52, 0.375, 0.145), smoothstep(0.20, 0.82, v_biome_var));
-        vec3 grass_col = (v_tip_weight < 0.5)
-            ? mix(g_root, g_mid, v_tip_weight * 2.0)
-            : mix(g_mid, g_tip, (v_tip_weight - 0.5) * 2.0);
-        base_color = grass_col * v_color;
+        // Luminous sage-olive-cream Nordic meadow grass: similar hue family, subtle per-blade variation.
+        float blade_u = clamp((v_uv.x + 1.0) * 1.25, 0.0, 1.0);
+        float blade_v = clamp(v_uv.y, 0.0, 1.0);
+        float midrib = exp(-pow((blade_u - 0.5) * 9.0, 2.0));
+        float fibers = 0.92 + 0.08 * sin(blade_u * 26.0 + v_biome_var * 12.0);
+        float patch_n = noise2d(v_world_pos.xz * 0.14) * 0.62 + noise2d(v_world_pos.xz * 0.52) * 0.38;
+        float mix_t = clamp(patch_n * 0.68 + v_biome_var * 0.32, 0.0, 1.0);
+
+        vec3 g_root = vec3(0.014, 0.032, 0.010);
+        vec3 mid_deep = vec3(0.048, 0.105, 0.025);
+        vec3 mid_sage = vec3(0.082, 0.138, 0.036);
+        vec3 mid_gold = vec3(0.118, 0.162, 0.048);
+        vec3 mid_straw = vec3(0.152, 0.180, 0.064);
+
+        vec3 tip_sage = vec3(0.215, 0.265, 0.095);
+        vec3 tip_cream = vec3(0.320, 0.340, 0.145);
+        vec3 tip_wheat = vec3(0.390, 0.395, 0.195);
+
+        vec3 g_mid = mix(mid_deep, mid_sage, smoothstep(0.12, 0.45, mix_t));
+        g_mid = mix(g_mid, mid_gold, smoothstep(0.46, 0.78, mix_t));
+        g_mid = mix(g_mid, mid_straw, smoothstep(0.76, 0.98, mix_t));
+        vec3 g_tip = mix(tip_sage, tip_cream, smoothstep(0.22, 0.66, mix_t));
+        g_tip = mix(g_tip, tip_wheat, smoothstep(0.66, 0.96, mix_t));
+
+        vec3 grass_col = (blade_v < 0.28)
+            ? mix(g_root, g_mid, blade_v / 0.28)
+            : mix(g_mid, g_tip, (blade_v - 0.28) / 0.72);
+        float root_ao = mix(0.45, 1.0, smoothstep(0.0, 0.30, blade_v));
+        // Ghost of Tsushima rolling wind-wave shimmer: gust crests turn sunlit cream-green.
+        float wave_lum = mix(0.84, 1.32, v_gust * blade_v);
+        vec3 wave_tint = mix(vec3(1.0), vec3(1.10, 1.12, 0.92), v_gust * blade_v * 0.65);
+        base_color = grass_col * v_color * fibers * mix(0.86, 1.12, midrib) * root_ao * wave_lum * wave_tint;
     } else if (v_archetype < 5.5) {
         float needle_var = noise2d(v_local_pos.xz * 4.5 + v_local_pos.y * 2.5);
         base_color *= mix(0.84, 1.12, needle_var);
@@ -542,7 +570,7 @@ void main() {
     float r_cam = u_atmo.radii_km.x + max(v_world_pos.y * 0.001, 0.002);
     vec3 sun_t = texture(u_transmittance, transmittance_uv(r_cam, l.y)).rgb;
     float sun_above = smoothstep(-0.02, 0.03, l.y);
-    vec3 sun_rad = sun_t * 6.0 * shadow * sun_above;
+    vec3 sun_rad = sun_t * 9.0 * shadow * sun_above;
 
     float is_rock = (abs(v_archetype - 6.0) < 0.2) ? 1.0 : 0.0;
     float is_leaf = 1.0 - is_rock;
@@ -606,19 +634,25 @@ void main() {
         ao_term = mix(v_crown_ao, overcast_ao, smoothstep(0.01, 0.25, precip_lit));
     }
     vec3 h = normalize(l + v);
-    float ndh = max(dot(n_shade, h), 0.0);
+    // Blend grass specular normal toward +Y with distance to prevent far-field specular shimmering.
+    vec3 n_spec = (v_archetype > 7.5)
+        ? normalize(mix(n_shade, vec3(0.0, 1.0, 0.0), smoothstep(12.0, 55.0, dist)))
+        : n_shade;
+    float ndh = max(dot(n_spec, h), 0.0);
     float n_dot_v = max(dot(n_shade, v), 1e-4);
     float leaf_rough = mix(mix(0.58, 0.72, is_rock), 0.24, max(rock_wet, wet_f * 0.65));
     float spec_occ = clamp(pow(n_dot_v + ao_term, exp2(-16.0 * leaf_rough - 1.0)) - 1.0 + ao_term, 0.0, 1.0);
-    float spec_pow = mix(mix(36.0, 18.0, is_rock), 72.0, rock_wet);
-    float spec_str = mix(mix(0.018, 0.024, is_rock), 0.24, rock_wet);
+    float spec_pow = (v_archetype > 7.5) ? 28.0 : mix(mix(36.0, 18.0, is_rock), 72.0, rock_wet);
+    float spec_str = (v_archetype > 7.5)
+        ? (0.045 * smoothstep(0.25, 1.0, v_tip_weight))
+        : mix(mix(0.018, 0.024, is_rock), 0.24, rock_wet);
     float spec_term = pow(ndh, spec_pow) * spec_str * above_water * spec_occ;
     // Wrap diffuse: soft sunlit wrap for golden meadow grass, tight for crisp Nordic conifers.
     float i_wrap = max(0.0, dot(n_shade, l) + 0.35) / 1.82;
     float leaf_ndl = (v_archetype > 7.5)
-        ? clamp(dot(n_shade, l) * 0.5 + 0.5, 0.30, 1.0)
+        ? clamp(dot(n_shade, l) * 0.65 + 0.35, 0.08, 1.0)
         : (is_broadleaf
-            ? mix(ndl, i_wrap * 1.15, 0.50)
+            ? mix(ndl, i_wrap * 0.92, 0.26)
             : mix(ndl, i_wrap * 1.0, is_leaf * 0.28));
     vec3 sss_tint = (v_archetype > 7.5)
         ? vec3(1.15, 0.98, 0.55)
@@ -645,11 +679,11 @@ void main() {
     }
     vec3 ground_bounce = (sky_mid_sun * 0.08 + sun_t * 0.06 * max(l.y, 0.04)) * clamp(1.0 - n_shade.y * 0.6, 0.25, 1.0) * sun_above;
     vec3 grass_sky = (v_archetype > 7.5)
-        ? mix(sky_irrad, vec3(0.26, 0.22, 0.15), 0.35)
+        ? mix(sky_irrad, vec3(0.14, 0.15, 0.14), 0.25)
         : sky_irrad;
-    vec3 ambient = base_color * (grass_sky * 1.02 + ground_bounce) * INV_PI * gtao_multi_bounce(ao_term, base_color);
+    vec3 ambient = base_color * (grass_sky * 0.72 + ground_bounce) * INV_PI * gtao_multi_bounce(ao_term, base_color);
     if (v_archetype > 7.5) {
-        ambient *= 1.25;
+        ambient *= 0.80;
     }
 
     // Subtle cool blue moonlight after sunset.
@@ -705,10 +739,12 @@ void main() {
         vec4 fog_vol = texture(u_froxel_fog, vec3(screen_uv, froxel_z));
         color = color * fog_vol.a + fog_vol.rgb;
 
-        float alt_att = exp(-max(v_world_pos.y - 180.0, 0.0) * 0.0011);
-        float far_fade = clamp(1.0 - exp(-max(dist - 680.0, 0.0) * 0.00023 * alt_att), 0.0, 0.74);
+        float fog_vis = clamp(u_atmo.tuning_a.x, 0.0, 1.5);
+        float alt_att = exp(-max(v_world_pos.y - 195.0, 0.0) * 0.0014);
+        float far_fade = clamp(1.0 - exp(-max(dist - 480.0, 0.0) * 0.00046 * alt_att), 0.0, 0.68) * fog_vis;
         vec3 horizon = sample_sky(normalize(vec3(-v.x, max(-v.y, 0.025), -v.z)))
             + vec3(0.007, 0.012, 0.026) * smoothstep(0.04, -0.14, l.y);
+        horizon = mix(horizon, horizon * vec3(0.86, 0.94, 1.08), 0.35);
         float rain_f = clamp(u_atmo.weather_and_season.y, 0.0, 1.0);
         float snow_f = clamp(u_atmo.weather_and_season.z, 0.0, 1.0);
         float precip = max(rain_f, snow_f);

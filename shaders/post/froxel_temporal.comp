@@ -23,6 +23,11 @@ void main() {
     }
 
     vec4 curr = imageLoad(u_curr_vol, coord);
+    // Depth-culled cells behind terrain/mountains never blend history (kills silhouette ghosting).
+    if (curr.a <= 1e-6) {
+        imageStore(o_resolved_vol, coord, vec4(0.0));
+        return;
+    }
     if (pc.history_valid == 1u) {
         vec2 uv = (vec2(coord.xy) + 0.5) / vec2(size.xy);
         float slice_t = (float(coord.z) + 0.5) / float(size.z);
@@ -49,26 +54,34 @@ void main() {
 
                 vec4 m1 = vec4(0.0);
                 vec4 m2 = vec4(0.0);
+                float w_cnt = 0.0;
                 for (int dz = -1; dz <= 1; dz++) {
                     for (int dy = -1; dy <= 1; dy++) {
                         for (int dx = -1; dx <= 1; dx++) {
                             ivec3 nc = clamp(coord + ivec3(dx, dy, dz), ivec3(0), size - ivec3(1));
                             vec4 s = imageLoad(u_curr_vol, nc);
+                            if (s.a <= 1e-6) {
+                                continue;
+                            }
                             m1 += s;
                             m2 += s * s;
+                            w_cnt += 1.0;
                         }
                     }
                 }
-                m1 /= 27.0;
-                m2 /= 27.0;
+                float inv_w = 1.0 / max(w_cnt, 1.0);
+                m1 *= inv_w;
+                m2 *= inv_w;
                 vec4 sigma = sqrt(max(m2 - m1 * m1, vec4(0.0)));
-                const float GAMMA = 1.25;
+                const float GAMMA = 0.85;
                 vec4 aabb_min = max(m1 - GAMMA * sigma, vec4(0.0));
                 vec4 aabb_max = m1 + GAMMA * sigma;
                 hist = clamp(hist, aabb_min, aabb_max);
 
+                float dens_diff = abs(hist.a - curr.a);
+                float disocc = smoothstep(max(curr.a * 0.35, 0.0004), max(curr.a * 0.85, 0.0015), dens_diff);
                 float motion = max(length(prev_uv - uv), abs(prev_z - slice_t));
-                float blend = mix(0.12, 0.92, smoothstep(0.004, 0.055, motion));
+                float blend = mix(0.24, 0.96, max(smoothstep(0.002, 0.032, motion), disocc));
                 curr = mix(hist, curr, blend);
             }
         }

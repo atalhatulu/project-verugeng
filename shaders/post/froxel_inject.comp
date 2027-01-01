@@ -11,6 +11,12 @@ layout(set = 0, binding = 3) uniform sampler2D u_sky_view;
 layout(set = 0, binding = 4) uniform sampler2DArray u_csm_array;
 layout(rgba16f, set = 0, binding = 5) writeonly uniform image3D o_raw_vol;
 layout(r32f, set = 0, binding = 6) readonly uniform image2D u_froxel_max_depth;
+layout(std140, set = 0, binding = 8) uniform FroxelTerrainUniforms {
+    vec4 world_size_and_elevation; // x: world_size (m), y: max_elev (m), z: res (px), w: seed
+    vec4 clipmap_params;
+    vec4 detail_params;
+} u_terrain;
+layout(set = 0, binding = 9) uniform sampler2D u_heightmap;
 
 const float FROXEL_NEAR = 1.0;
 const float FROXEL_FAR = 1200.0;
@@ -59,7 +65,35 @@ float noise3d(vec3 p) {
     return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
 }
 
-float sample_csm_visibility(vec3 world_pos, float dist) {
+float sample_terrain_horizon_vis(vec3 world_pos, vec3 light_dir) {
+    float horiz_len = length(light_dir.xz);
+    if (horiz_len < 1e-4 || light_dir.y < 0.0) {
+        return 0.0;
+    }
+    vec2 dir_xz = light_dir.xz / horiz_len;
+    float sun_tan = light_dir.y / horiz_len;
+    float world_size = max(u_terrain.world_size_and_elevation.x, 1.0);
+    float max_tan = -1e6;
+    const float dists[12] = float[12](
+        22.0, 50.0, 95.0, 165.0, 265.0, 410.0,
+        600.0, 840.0, 1140.0, 1480.0, 1840.0, 2220.0
+    );
+    for (int i = 0; i < 12; i++) {
+        float d = dists[i];
+        vec2 p = world_pos.xz + dir_xz * d;
+        vec2 huv = clamp(p / world_size + 0.5, vec2(0.0), vec2(1.0));
+        float h = texture(u_heightmap, huv).r;
+        float tan_h = (h - world_pos.y) / d;
+        max_tan = max(max_tan, tan_h);
+    }
+    return smoothstep(-0.015, 0.025, sun_tan - max_tan);
+}
+
+float sample_csm_visibility(vec3 world_pos, float dist, vec3 light_dir) {
+    float h_vis = sample_terrain_horizon_vis(world_pos, light_dir);
+    if (h_vis <= 0.001) {
+        return 0.0;
+    }
     int cascade = 2;
     if (dist < u_shadow.cascade_splits_m.x) {
         cascade = 0;
@@ -70,10 +104,12 @@ float sample_csm_visibility(vec3 world_pos, float dist) {
     vec3 ndc = sc.xyz / max(sc.w, 1e-5);
     vec2 uv = ndc.xy * 0.5 + 0.5;
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
-        return 1.0;
+        // Use terrain horizon shadowing outside the CSM frustum so fog behind mountain ridges stays dark.
+        return h_vis;
     }
     float stored = texture(u_csm_array, vec3(uv, float(cascade))).r;
-    return (ndc.z - 0.0018 <= stored) ? 1.0 : 0.15;
+    float csm_vis = (ndc.z - 0.0018 <= stored) ? 1.0 : 0.0;
+    return csm_vis * h_vis;
 }
 
 void main() {
@@ -107,20 +143,30 @@ void main() {
     vec3 rd = normalize(far_pt.xyz / far_pt.w - u_frame.camera_pos_and_near.xyz);
     vec3 world_pos = u_frame.camera_pos_and_near.xyz + rd * dist;
 
-    // Two-component physical alpine aerial perspective: valley mist (dense in valleys, crisp peaks) + Hillaire 2020 air haze.
+    float fog_scale = max(u_atmo.tuning_a.x, 0.0);
+    if (fog_scale <= 1e-4) {
+        imageStore(o_raw_vol, coord, vec4(0.0));
+        return;
+    }
+
+    // Two-component physical alpine aerial perspective: 3D billowing valley mist banks + light air haze.
     float fog_y = world_pos.y - u_atmo.tuning_a.y;
+    float t_s = u_frame.resolution_and_time.z;
+    vec3 drift = vec3(t_s * 3.8, t_s * 0.25, t_s * 1.6);
+    vec3 bank_p = world_pos * vec3(0.0032, 0.016, 0.0032) + drift * 0.010;
+    float bank_n = noise3d(bank_p) * 0.65 + noise3d(bank_p * 2.1 - vec3(1.7, 0.4, 3.1)) * 0.35;
+    float bank_mod = mix(0.18, 1.55, smoothstep(0.28, 0.78, bank_n));
     float valley_dist = smoothstep(75.0, 260.0, dist);
-    float valley_mist = 0.00052 * valley_dist * exp(-max(fog_y - 195.0, 0.0) * 0.018);
-    float air_haze = 0.00012 * exp(-max(fog_y - 180.0, 0.0) / 1400.0);
+    float valley_mist = 0.0019 * valley_dist * exp(-max(fog_y - 195.0, 0.0) * 0.014) * bank_mod;
+    float air_haze = 0.00022 * exp(-max(fog_y - 180.0, 0.0) / 1700.0);
     float density = valley_mist + air_haze;
 
     // 3D height-adaptive, domain-warped billowing mist plumes & peak-wrapping clouds.
     float rain_f = clamp(u_atmo.weather_and_season.y, 0.0, 1.0);
     float snow_f = clamp(u_atmo.weather_and_season.z, 0.0, 1.0);
     float precip = max(rain_f, snow_f);
-    if (precip > 0.001 && fog_y >= 194.0) {
-        float t_s = u_frame.resolution_and_time.z;
-        vec3 drift = vec3(t_s * 3.8, t_s * 0.25, t_s * 1.6);
+    float plume_weight = max(precip, clamp(fog_scale * 0.55, 0.0, 1.0));
+    if (plume_weight > 0.001 && fog_y >= 194.0) {
         vec3 warp = vec3(
             noise3d(world_pos * 0.006 + drift * 0.015),
             0.0,
@@ -151,7 +197,7 @@ void main() {
                        * exp(-max(fog_y - 198.0, 0.0) * 0.048)
                        * (1.0 - smoothstep(216.0, 226.0, fog_y))
                        * smoothstep(75.0, 145.0, dist);
-        float plume_lake = smoothstep(0.42, 0.84, wisp_lake) * 0.0028 * mix(0.45, 1.0, ridge_clear) * precip;
+        float plume_lake = smoothstep(0.42, 0.84, wisp_lake) * 0.0095 * mix(0.35, 1.0, ridge_clear) * plume_weight;
 
         // Layer 2: Soft valley-to-slope ground-contact mist (y = 195..275 m) preserving ridge openings.
         float ground_contact = smoothstep(195.0, 212.0, fog_y)
@@ -160,7 +206,7 @@ void main() {
                          * (1.0 - smoothstep(252.0, 275.0, fog_y))
                          * smoothstep(80.0, 155.0, dist);
         float ridge_thin = mix(1.0, 0.45, smoothstep(235.0, 275.0, fog_y));
-        float plume_valley = smoothstep(0.44, 0.78, wisp_lo) * 0.0054 * ridge_thin * ridge_clear * precip;
+        float plume_valley = smoothstep(0.44, 0.78, wisp_lo) * 0.0105 * ridge_thin * ridge_clear * plume_weight;
 
         // Layer 3: Broken wispy mountain cloud tendrils above y > 320 m (no flat fog ceiling).
         float hi_alt_fade = exp(-max(fog_y - 310.0, 0.0) * 0.0085);
@@ -168,33 +214,39 @@ void main() {
                          * hi_alt_fade
                          * smoothstep(190.0, 370.0, dist);
         float tendril_break = smoothstep(0.50, 0.88, wisp_hi) * smoothstep(0.32, 0.78, ridge_clear);
-        float plume_saddle = tendril_break * 0.0048 * precip;
+        float plume_saddle = tendril_break * 0.0055 * max(precip, plume_weight * 0.55);
 
         // Faster altitude-based falloff for uniform haze so high peaks emerge organically.
         float depth_soft = 0.00014 * precip * smoothstep(95.0, 280.0, dist)
                          * exp(-max(fog_y - 220.0, 0.0) * 0.0065);
         density += lake_env * plume_lake + valley_env * plume_valley + saddle_env * plume_saddle + depth_soft;
     }
-    density *= max(u_atmo.tuning_a.x, 0.0);
+    density *= fog_scale;
 
     vec3 sun_dir = normalize(u_frame.sun_dir_and_intensity.xyz);
     vec3 moon_dir = normalize(-sun_dir);
     float sun_above = smoothstep(-0.02, 0.03, sun_dir.y);
     float low_sun = smoothstep(0.35, 0.02, sun_dir.y) * sun_above;
     float moon_weight = smoothstep(0.05, -0.08, sun_dir.y) * max(moon_dir.y, 0.0);
-    float vis = sample_csm_visibility(world_pos, dist);
-    float vis_ms = mix(0.20, 1.0, vis);
+    vec3 active_dir = (sun_dir.y >= -0.02) ? sun_dir : moon_dir;
+    float vis = sample_csm_visibility(world_pos, dist, active_dir);
+    float vis_ms = mix(0.015, 1.0, vis);
     float r_cam = u_atmo.radii_km.x + max(world_pos.y * 0.001, 0.002);
     vec3 sun_t = texture(u_transmittance, transmittance_uv(r_cam, sun_dir.y)).rgb;
     float cos_sun = dot(rd, sun_dir);
     float cos_moon = dot(rd, moon_dir);
     // Cornette-Shanks Mie phase blended with back-scatter peak for physical god-rays & soft overcast mist.
     float fwd_g = mix(0.76, 0.42, precip);
-    float phase = min(mix(hg_phase(cos_sun, -0.22), cornette_shanks_mie_phase(cos_sun, fwd_g), 0.72), 2.2);
-    float moon_phase = min(mix(hg_phase(cos_moon, -0.20), cornette_shanks_mie_phase(cos_moon, 0.72), 0.72), 1.8);
+    float phase = min(mix(hg_phase(cos_sun, -0.22), cornette_shanks_mie_phase(cos_sun, fwd_g), 0.72), 1.35);
+    float moon_phase = min(mix(hg_phase(cos_moon, -0.20), cornette_shanks_mie_phase(cos_moon, 0.72), 0.72), 1.35);
 
-    vec3 sky_amb = texture(u_sky_view, sky_view_uv(vec3(rd.x, max(rd.y, 0.06), rd.z))).rgb;
-    float amb_mul = 0.42;
+    vec3 sky_amb_raw = texture(u_sky_view, sky_view_uv(vec3(rd.x, max(rd.y, 0.06), rd.z))).rgb;
+    vec3 sky_cool = texture(u_sky_view, sky_view_uv(normalize(vec3(-sun_dir.x, 0.55, -sun_dir.z)))).rgb;
+    // Do not leak the unshadowed solar Mie aureole from u_sky_view into terrain-shadowed fog slices.
+    float sun_glare = smoothstep(0.15, 0.92, cos_sun);
+    float cool_blend = clamp(max(1.0 - vis, sun_glare * 0.85), 0.0, 1.0);
+    vec3 sky_amb = mix(sky_amb_raw, sky_cool, cool_blend);
+    float amb_mul = mix(0.24, 0.42, vis);
     if (precip > 0.001) {
         float day_k = smoothstep(-0.08, 0.22, sun_dir.y);
         float elev_t = smoothstep(195.0, 440.0, world_pos.y);
@@ -207,7 +259,7 @@ void main() {
         float indirect_vis = mix(0.74, 1.0, vis);
         amb_mul = mix(0.42, 0.94 * indirect_vis, precip);
     }
-    vec3 direct_scatter = (sun_t * vis_ms * phase * mix(0.95, 1.85, low_sun) * sun_above
+    vec3 direct_scatter = (sun_t * vis_ms * phase * mix(0.72, 1.15, low_sun) * sun_above
         + vec3(0.22, 0.32, 0.56) * vis_ms * moon_phase * 0.95 * moon_weight)
         * (1.0 - precip * 0.82);
     vec3 in_scatter = (direct_scatter + sky_amb * amb_mul) * density;

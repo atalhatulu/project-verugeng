@@ -260,7 +260,12 @@ void main() {
         );
     } else {
         hdr = sample_inspect_dof(v_uv, u_push.inspect_dof_strength);
-        float scene_dist = linear_depth_dof(texture(u_depth, v_uv).r);
+        float raw_d_bg = texture(u_depth, v_uv).r;
+        float scene_dist = linear_depth_dof(raw_d_bg);
+        if (raw_d_bg <= 1e-6) {
+            vec4 bg_fog = texture(u_froxel_fog, vec3(v_uv, 1.0));
+            hdr = hdr * bg_fog.a + bg_fog.rgb;
+        }
 
         // Fog-Density-Driven Depth-Safe Micro-Contrast & Scattering Softening:
         // powered by real 3D froxel fog optical thickness. Foreground (< 22m) stays
@@ -447,7 +452,7 @@ void main() {
         }
     }
     vec3 bloom = texture(u_bloom, v_uv).rgb;
-    vec3 combined = hdr + bloom * vec3(1.06, 0.98, 0.92) * 0.026;
+    vec3 combined = hdr + bloom * vec3(1.06, 0.98, 0.92) * 0.016;
     float ev = u_atmo.ground_albedo_and_exposure.w + u_push.exposure_override + u_atmo.tuning_b.w;
     float auto_exp = clamp(u_exp.current_exposure, 0.25, 4.0);
     vec3 exposed = combined * auto_exp * exp2(ev);

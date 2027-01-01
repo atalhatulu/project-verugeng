@@ -17,11 +17,29 @@ layout(location = 5) out vec3 v_local_pos;
 layout(location = 6) out float v_tip_weight;
 layout(location = 7) out vec2 v_uv;
 layout(location = 8) out float v_biome_var;
+layout(location = 9) out float v_gust;
 
 struct FoliageInstance {
     vec4 pos_scale;
     vec4 rot_type_seed;
 };
+
+float grass_hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float grass_noise2d(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = grass_hash21(i);
+    float b = grass_hash21(i + vec2(1.0, 0.0));
+    float c = grass_hash21(i + vec2(0.0, 1.0));
+    float d = grass_hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
 
 layout(std430, set = 0, binding = 5) readonly buffer InstanceBuf {
     FoliageInstance instances[];
@@ -154,13 +172,23 @@ void main() {
     float sway = i_color_sway.a;
     float phase = t * 1.9 + base_pos.x * 0.08 + base_pos.z * 0.06 + seed * 6.28;
     float gust = sin(phase) * 0.7 + sin(phase * 2.3 + 1.1) * 0.3;
+    float grass_gust = 0.0;
     if (is_grass) {
-        vec2 wind_dir = normalize(vec2(0.86, 0.51));
-        float wave_coord = dot(base_pos.xz, wind_dir) * 0.14 - t * 2.4;
-        float gust_wave = sin(wave_coord) * 0.55 + sin(wave_coord * 1.9 + 1.3) * 0.30 + 0.35;
-        float flutter = sin(t * 5.2 + base_pos.x * 1.7 + base_pos.z * 1.3 + i_pos.x * 7.0 + seed * 6.28) * 0.08;
-        local_pos.xz += wind_dir * (gust_wave * 0.24 + flutter) * sway * scale;
-        local_pos.y -= abs(gust_wave) * 0.09 * sway * scale;
+        // Ghost of Tsushima-inspired drifting 2D noise wind field + smooth parabolic arc bend.
+        float angle_noise = (grass_noise2d(base_pos.xz * 0.032 + vec2(t * 0.08, -t * 0.05)) - 0.5) * 0.85;
+        float wind_angle = 0.54 + angle_noise;
+        vec2 wind_dir = vec2(cos(wind_angle), sin(wind_angle));
+        float n_macro = grass_noise2d(base_pos.xz * 0.065 - wind_dir * (t * 0.85));
+        float n_gust = grass_noise2d(base_pos.xz * 0.16 - wind_dir * (t * 1.65) + vec2(7.3, 3.1));
+        float gust_strength = smoothstep(0.20, 0.85, n_macro * 0.65 + n_gust * 0.35);
+        grass_gust = gust_strength;
+        float base_lean = 0.08 + gust_strength * 0.24;
+        float flutter = sin(t * 4.5 + base_pos.x * 1.7 + base_pos.z * 1.3 + seed * 6.28) * (0.018 + 0.032 * gust_strength);
+        float bend_w = sway * sway; // t^2 continuous parabolic bend (sway is linear t in [0, 1])
+        vec2 disp_xz = wind_dir * (base_lean + flutter) * bend_w * scale;
+        local_pos.xz += disp_xz;
+        float disp_len = length(disp_xz);
+        local_pos.y -= disp_len * disp_len * 0.35 / max(scale * 0.45, 0.28);
     } else if (is_tree) {
         float h_norm = clamp(i_pos.y / 10.6, 0.0, 1.0);
         float bend = h_norm * h_norm;
@@ -192,7 +220,7 @@ void main() {
 
     vec3 world_pos = base_pos + world_offset;
     v_world_pos = world_pos;
-    v_normal = is_grass ? normalize(mix(world_normal, ground_n, 0.80)) : world_normal;
+    v_normal = is_grass ? normalize(mix(world_normal, ground_n, 0.48)) : world_normal;
     if (is_shrub) {
         v_color = i_color_sway.rgb;
     } else if (is_tree) {
@@ -221,6 +249,7 @@ void main() {
     v_local_pos = i_pos;
     v_uv = i_uv;
     v_biome_var = biome_var;
+    v_gust = grass_gust;
 
     gl_Position = u_frame.view_proj * vec4(world_pos, 1.0);
 }
