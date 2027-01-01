@@ -27,11 +27,8 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
     }
 
     let mut out = Vec::with_capacity(expected / 4);
-    let encoder = PngEncoder::new_with_quality(
-        &mut out,
-        CompressionType::Best,
-        FilterType::Adaptive,
-    );
+    let encoder =
+        PngEncoder::new_with_quality(&mut out, CompressionType::Best, FilterType::Adaptive);
     encoder
         .write_image(rgba, width, height, ExtendedColorType::Rgba8)
         .map_err(|e| EngineError::Vulkan(format!("encode PNG failed: {e}")))?;
