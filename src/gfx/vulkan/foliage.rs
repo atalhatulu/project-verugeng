@@ -1024,10 +1024,10 @@ impl FoliageSystem {
         let passes = [
             (0u32, 6.2_f32, 256u32),  // trees
             (6u32, 8.0_f32, 144u32),  // macro boulders
-            (6u32, 2.3_f32, 160u32),  // small/medium broken hillside & shoreline scree rocks
+            (6u32, 2.6_f32, 144u32),  // small/medium broken hillside & shoreline scree rocks
             (7u32, 3.6_f32, 168u32),  // denser low Nordic shrubs
-            (8u32, 0.55_f32, 160u32), // near dense grass (±44 m)
-            (8u32, 1.35_f32, 224u32), // mid-field 3D grass tussocks (±151 m)
+            (8u32, 0.42_f32, 192u32), // near dense grass (±40 m)
+            (8u32, 1.15_f32, 224u32), // mid-field 3D grass tussocks (±129 m)
         ];
         for (archetype, spacing, side) in passes {
             if archetype == 8 && !include_grass {
@@ -3752,8 +3752,8 @@ fn push_nordic_shrub_cluster(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u
 }
 
 fn push_grass_clump(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
-    // 14 multi-angle varied-height curved 3D grass/sedge blades (dense basal tuft breakup, 70 tris).
-    const BLADE_COUNT: u32 = 14;
+    // 22 bushy arching dry alpine tussock blades (110 tris, wide splay + droop).
+    const BLADE_COUNT: u32 = 22;
     const SEGMENTS: usize = 3;
 
     for i in 0..BLADE_COUNT {
@@ -3768,18 +3768,18 @@ fn push_grass_clump(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
         let outward = Vec3::new(az.cos(), 0.0, az.sin());
         let side = Vec3::new(-twist.sin(), 0.0, twist.cos());
 
-        let radial = if i < 6 {
+        let radial = if i < 9 {
             // Denser basal core blades near center
-            0.03 + 0.18 * h1
+            0.02 + 0.16 * h1
         } else {
-            0.10 + 0.42 * h1
+            0.08 + 0.46 * h1
         };
         let root = outward * radial;
-        let height = 0.32 + 0.52 * h2;
-        let base_half_w = (0.048 + 0.034 * h3) * 0.5;
-        let bend = 0.08 + 0.32 * h0;
+        let height = 0.20 + 0.44 * h2;
+        let base_half_w = (0.056 + 0.038 * h3) * 0.5;
+        let bend = 0.24 + 0.52 * h0;
 
-        let normal = (outward * 0.45 + Vec3::Y * 0.9).normalize().to_array();
+        let normal = (outward * 0.55 + Vec3::Y * 0.85).normalize().to_array();
         let base_vert = verts.len() as u32;
 
         // Segments 0, 1, 2 produce vertex pairs (left, right) at t = 0/3, 1/3, 2/3.
@@ -3788,7 +3788,7 @@ fn push_grass_clump(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
             let curve = t * t;
             let center = root + outward * (bend * curve) + Vec3::Y * (height * t);
             let half_w = base_half_w * (1.0 - t);
-            let shade = 0.35 + (1.0 - 0.35) * t;
+            let shade = 0.48 + (1.0 - 0.48) * t;
             let color_sway = [shade, shade, shade, t * t];
 
             let left = center - side * half_w;

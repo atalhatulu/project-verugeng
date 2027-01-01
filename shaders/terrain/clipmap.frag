@@ -560,9 +560,11 @@ void main() {
         if (raw_mat) {
             grass_col = turf_lin;
         } else {
-            // Blend true linear PBR ground albedo so grey pebbles, damp humus, lichen, and needles keep authentic colors.
-            vec3 turf_true = turf_lin * mix(0.82, 1.18, flow_n) * mix(vec3(1.0), vec3(1.06, 0.98, 0.90), tundra_t * 0.45);
-            grass_col = mix(grass_col, turf_true, turf_mid_fade * mix(0.68, 0.95, near_fade));
+            // Desaturate warm mustard yellow into natural earthy dry-meadow straw & humus.
+            float turf_l = dot(turf_lin, vec3(0.2126, 0.7152, 0.0722));
+            vec3 turf_muted = mix(turf_lin, vec3(turf_l), 0.48) * vec3(0.92, 0.84, 0.68);
+            vec3 turf_true = turf_muted * mix(0.76, 1.14, flow_n) * mix(vec3(1.0), vec3(1.04, 0.96, 0.88), tundra_t * 0.40);
+            grass_col = mix(grass_col, turf_true, turf_mid_fade * mix(0.72, 0.96, near_fade));
         }
         // Ground spruce groves with conifer forest floor (layer 4) matching scatter.comp.
         float grove_m = fbm3(v_world_pos.xz * 0.030);
