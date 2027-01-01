@@ -1297,6 +1297,77 @@ impl SceneState {
                 .unwrap_or(fog.wind_vel * self.tuning.cloud_speed_scale.max(0.2));
             fog.step(self.elapsed_sec as f32, dt_f, ext_wind);
         }
+        // General gravity + ground contact step for Dynamic RigidBody3D entities not owned by floating_bodies.
+        {
+            let has_terrain = self
+                .runtime
+                .has_feature(crate::scene::runtime::SceneFeature::Terrain);
+            let mut moved = false;
+            let count = self.runtime.ids.len();
+            for i in 0..count {
+                if !self.runtime.alive[i] {
+                    continue;
+                }
+                let Some(rb) = self.runtime.rigid_bodies.get(i).copied().flatten() else {
+                    continue;
+                };
+                if rb.body_type != crate::scene::asset::BodyType::Dynamic {
+                    continue;
+                }
+                let h = crate::scene::runtime::EntityHandle {
+                    index: i as u32,
+                    generation: self.runtime.generations[i],
+                };
+                if self.floating_bodies.iter().any(|(fh, _, _)| *fh == h) {
+                    continue;
+                }
+                let mut pos = glam::Vec3::from(self.runtime.local_transforms[i].position);
+                let mut vel = self.runtime.body_velocities.get(i).copied().unwrap_or(glam::Vec3::ZERO);
+                if !pos.is_finite() || !vel.is_finite() {
+                    vel = glam::Vec3::ZERO;
+                    continue;
+                }
+                let g = if rb.gravity_scale.is_finite() {
+                    rb.gravity_scale.clamp(-3.0, 4.0)
+                } else {
+                    1.0
+                };
+                let drag = if rb.linear_drag.is_finite() {
+                    rb.linear_drag.clamp(0.0, 5.0)
+                } else {
+                    0.15
+                };
+                vel.y -= 9.81 * g * dt_f;
+                vel *= (1.0 - drag * dt_f).max(0.0);
+                vel = vel.clamp_length_max(60.0);
+                pos += vel * dt_f;
+
+                let half_y = (self.runtime.local_transforms[i].scale[1].abs() * 0.5).max(0.05);
+                let ground_y = if has_terrain {
+                    self.terrain_heights.sample_height_m(pos.x, pos.z)
+                } else {
+                    0.0
+                };
+                if pos.y - half_y < ground_y {
+                    pos.y = ground_y + half_y;
+                    if vel.y < 0.0 {
+                        vel.y = 0.0;
+                    }
+                    vel.x *= (1.0 - 4.0 * dt_f).max(0.0);
+                    vel.z *= (1.0 - 4.0 * dt_f).max(0.0);
+                }
+                if pos.is_finite() && vel.is_finite() {
+                    self.runtime.local_transforms[i].position = pos.to_array();
+                    if let Some(v) = self.runtime.body_velocities.get_mut(i) {
+                        *v = vel;
+                    }
+                    moved = true;
+                }
+            }
+            if moved {
+                let _ = self.runtime.compute_world_transforms();
+            }
+        }
         if self.in_play_mode && self.camera_rig.is_script_controlling() {
             let mut entities: Vec<(String, glam::Vec3)> = self
                 .floating_bodies
@@ -1565,5 +1636,37 @@ mod tests {
         assert_eq!(s2.camera.mode, crate::scene::camera::MovementMode::Walking);
         s2.exit_play_mode(snap);
         assert!(s2.camera_rig.script_playing);
+    }
+
+    #[test]
+    fn dynamic_rigidbody3d_falls_with_gravity_and_lands_without_nan() {
+        let mut scene = SceneState::new(7);
+        let h = scene.runtime.create_entity(
+            "FallingBox",
+            None,
+            crate::scene::asset::TransformData {
+                position: [0.0, 5.0, 0.0],
+                rotation_deg: [0.0; 3],
+                scale: [1.0; 3],
+            },
+        );
+        scene
+            .runtime
+            .set_mesh(h, Some(crate::scene::asset::PrimitiveKind::Cube));
+        scene.runtime.set_rigid_body(
+            h,
+            Some(crate::scene::asset::RigidBody3DData {
+                body_type: crate::scene::asset::BodyType::Dynamic,
+                ..Default::default()
+            }),
+        );
+        for _ in 0..120 {
+            scene.step_fixed(1.0 / 60.0);
+        }
+        let pos = scene.runtime.local_transforms[h.index as usize].position;
+        let vel = scene.runtime.body_velocities[h.index as usize];
+        assert!(pos.iter().all(|v| v.is_finite()) && vel.is_finite());
+        assert!(pos[1] < 1.0, "expected box to land near ground, got y={}", pos[1]);
+        assert!(vel.y.abs() < 0.1);
     }
 }

@@ -226,10 +226,15 @@ pub fn run_windowed(
             editor.chrome.selected_entity = Some(child);
         }
     }
+    if let Some(preset) = scene.active_preset {
+        crate::scene::presets::setup_preset(&mut scene, preset);
+        let p_path = format!("assets/scenes/{}.scene.ron", preset.as_str());
+        let path_opt = std::path::Path::new(&p_path).exists().then_some(p_path);
+        editor
+            .chrome
+            .sync_active_tab_identity(preset.as_str(), path_opt, &scene);
+    }
     if start_play {
-        if let Some(preset) = scene.active_preset {
-            crate::scene::presets::setup_preset(&mut scene, preset);
-        }
         let (snapshot, warning) = scene.enter_play_mode();
         play_snapshot = Some(snapshot);
         if let Some(msg) = warning {

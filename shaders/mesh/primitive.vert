@@ -10,9 +10,10 @@ layout(location = 1) out vec3 v_world_normal;
 
 layout(push_constant) uniform MeshPush {
     mat4 model;
-    vec4 normal_col0; // xyz: col0 of inverse(transpose(mat3(model))), w: flags
-    vec4 normal_col1; // xyz: col1
-    vec4 normal_col2; // xyz: col2
+    vec4 normal_col0;      // xyz: col0 of inverse(transpose(mat3(model))), w: flags
+    vec4 normal_col1;      // xyz: col1, w: metallic
+    vec4 normal_col2;      // xyz: col2, w: reserved
+    vec4 albedo_roughness; // xyz: albedo RGB, w: roughness
 } pc;
 
 void main() {

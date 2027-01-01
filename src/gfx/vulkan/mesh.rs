@@ -35,9 +35,10 @@ struct MeshVertex {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct MeshPush {
     model: [[f32; 4]; 4],
-    normal_col0: [f32; 4], // xyz: col0, w: flags
-    normal_col1: [f32; 4],
-    normal_col2: [f32; 4],
+    normal_col0: [f32; 4],      // xyz: col0, w: flags
+    normal_col1: [f32; 4],      // xyz: col1, w: metallic
+    normal_col2: [f32; 4],      // xyz: col2, w: reserved
+    albedo_roughness: [f32; 4], // xyz: albedo RGB, w: roughness
 }
 
 #[repr(C)]
@@ -718,7 +719,7 @@ impl PrimitiveMeshSystem {
                 &[self.sets[frame_idx]],
                 &[],
             );
-            for (_h, kind, world) in runtime.iter_meshes() {
+            for (_h, kind, mat, world) in runtime.iter_meshes_with_materials() {
                 let inv_t = if world.determinant().abs() > 1e-8 {
                     world.inverse().transpose()
                 } else {
@@ -727,11 +728,19 @@ impl PrimitiveMeshSystem {
                 let c0 = inv_t.x_axis.truncate();
                 let c1 = inv_t.y_axis.truncate();
                 let c2 = inv_t.z_axis.truncate();
+                let albedo = [
+                    mat.albedo[0].clamp(0.0, 1.0),
+                    mat.albedo[1].clamp(0.0, 1.0),
+                    mat.albedo[2].clamp(0.0, 1.0),
+                ];
+                let rough = mat.roughness.clamp(0.05, 1.0);
+                let metallic = mat.metallic.clamp(0.0, 1.0);
                 let push = MeshPush {
                     model: world.to_cols_array_2d(),
                     normal_col0: [c0.x, c0.y, c0.z, flags as f32],
-                    normal_col1: [c1.x, c1.y, c1.z, 0.0],
+                    normal_col1: [c1.x, c1.y, c1.z, metallic],
                     normal_col2: [c2.x, c2.y, c2.z, 0.0],
+                    albedo_roughness: [albedo[0], albedo[1], albedo[2], rough],
                 };
                 let bufs = self.buffers_for(kind);
                 device.cmd_push_constants(
@@ -752,6 +761,7 @@ impl PrimitiveMeshSystem {
                     normal_col0: [1.0, 0.0, 0.0, cloth_flags as f32],
                     normal_col1: [0.0, 1.0, 0.0, 0.0],
                     normal_col2: [0.0, 0.0, 1.0, 0.0],
+                    albedo_roughness: [0.76, 0.28, 0.20, 0.85],
                 };
                 device.cmd_push_constants(
                     cmd,

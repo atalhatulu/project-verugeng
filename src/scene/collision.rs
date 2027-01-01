@@ -102,21 +102,43 @@ impl BoxCollider {
     }
 }
 
-/// Collects oriented box colliders from alive `Cube` and `Plane` mesh nodes.
-/// `Sphere` nodes are intentionally skipped (no sphere collision in this pass).
+/// Collects oriented box colliders from alive, enabled, non-trigger, non-dynamic `Collider3D` nodes.
 pub fn collect_box_colliders(runtime: &RuntimeScene) -> Vec<BoxCollider> {
+    use crate::scene::asset::{BodyType, ColliderShape};
     let mut out = Vec::new();
-    for (_h, kind, world) in runtime.iter_meshes() {
-        let col = match kind {
-            PrimitiveKind::Cube => BoxCollider::from_world(world, Vec3::ZERO, Vec3::splat(0.5)),
-            PrimitiveKind::Plane => BoxCollider::from_world(
-                world,
-                Vec3::new(0.0, -0.04, 0.0),
-                Vec3::new(1.0, 0.04, 1.0),
-            ),
-            PrimitiveKind::Sphere => None,
+    for (_h, col, mesh_opt, rb_opt, world) in runtime.iter_colliders() {
+        if !col.enabled || col.is_trigger {
+            continue;
+        }
+        if matches!(rb_opt, Some(rb) if rb.body_type == BodyType::Dynamic) {
+            continue;
+        }
+        let box_col = match col.shape {
+            ColliderShape::Auto => match mesh_opt {
+                Some(PrimitiveKind::Cube) => {
+                    BoxCollider::from_world(world, Vec3::ZERO, Vec3::splat(0.5))
+                }
+                Some(PrimitiveKind::Plane) => BoxCollider::from_world(
+                    world,
+                    Vec3::new(0.0, -0.04, 0.0),
+                    Vec3::new(1.0, 0.04, 1.0),
+                ),
+                Some(PrimitiveKind::Sphere) | None => None,
+            },
+            ColliderShape::Box { half_extents } => {
+                let he = Vec3::new(
+                    half_extents[0].max(0.01),
+                    half_extents[1].max(0.01),
+                    half_extents[2].max(0.01),
+                );
+                BoxCollider::from_world(world, Vec3::ZERO, he)
+            }
+            ColliderShape::Sphere { radius } => {
+                let r = radius.max(0.01);
+                BoxCollider::from_world(world, Vec3::ZERO, Vec3::splat(r))
+            }
         };
-        if let Some(c) = col {
+        if let Some(c) = box_col {
             out.push(c);
         }
     }
@@ -303,5 +325,36 @@ mod tests {
         );
         assert!(landed);
         assert!(res.y >= -1e-3);
+    }
+
+    #[test]
+    fn collect_box_colliders_respects_enabled_and_trigger_flags() {
+        use crate::scene::asset::Collider3DData;
+        let mut rt = RuntimeScene::default();
+        let solid = rt.create_entity("Solid", None, TransformData::default());
+        rt.set_mesh(solid, Some(PrimitiveKind::Cube));
+
+        let disabled = rt.create_entity("Disabled", None, TransformData::default());
+        rt.set_mesh(disabled, Some(PrimitiveKind::Cube));
+        rt.set_collider(
+            disabled,
+            Some(Collider3DData {
+                enabled: false,
+                ..Default::default()
+            }),
+        );
+
+        let trigger = rt.create_entity("Trigger", None, TransformData::default());
+        rt.set_mesh(trigger, Some(PrimitiveKind::Cube));
+        rt.set_collider(
+            trigger,
+            Some(Collider3DData {
+                is_trigger: true,
+                ..Default::default()
+            }),
+        );
+
+        let cols = collect_box_colliders(&rt);
+        assert_eq!(cols.len(), 1);
     }
 }

@@ -2,13 +2,12 @@
 
 use std::path::Path;
 
-use crate::scene::asset::{PrimitiveKind, TransformData};
-use crate::scene::runtime::{EntityHandle, PointLightState, SceneFeature};
+use crate::scene::runtime::{EntityHandle, SceneFeature};
 use crate::scene::world::SceneState;
 
 use super::theme::{
-    ACCENT, BG_CANVAS, BG_CARD, BG_PANEL, RADIUS_PANEL, SPACE_SM, SPACE_XS, TEXT_MUTED,
-    TEXT_ON_ACCENT, TEXT_PRIMARY, TEXT_SECONDARY,
+    ACCENT, BG_CANVAS, BG_PANEL, RADIUS_PANEL, SPACE_SM, SPACE_XS, TEXT_MUTED, TEXT_ON_ACCENT,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use super::widgets::{action_button, draw_fs_icon, draw_node_icon, filter_input};
 use super::{EditorState, FsEntry, HierarchyNode, focus_camera_on_entity};
@@ -124,7 +123,6 @@ fn draw_fs_tree(
 }
 
 pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut SceneState) {
-    let is_empty = !scene.runtime.has_any_procedural_feature();
     let panel_resp = egui::Panel::left("verugeng_left_panel")
         .resizable(true)
         .default_size(244.0)
@@ -166,128 +164,12 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
                             if action_button(ui, "+", editor.chrome.add_node_menu_open, 24.0)
                                 .clicked()
                             {
-                                editor.chrome.add_node_menu_open =
-                                    !editor.chrome.add_node_menu_open;
+                                editor.chrome.add_node_menu_open = true;
+                                editor.chrome.add_node_just_opened = true;
+                                editor.chrome.add_node_search.clear();
                             }
                         });
                     });
-                    if editor.chrome.add_node_menu_open {
-                        egui::Frame::NONE
-                            .fill(BG_CARD)
-                            .corner_radius(egui::CornerRadius::same(RADIUS_PANEL))
-                            .inner_margin(egui::Margin::same(SPACE_XS as i8))
-                            .show(ui, |ui| {
-                                let w = ui.available_width();
-                                let spawn_pos = if is_empty && scene.runtime.children_of(None).is_empty()
-                                {
-                                    [0.0, 0.5, 0.0]
-                                } else {
-                                    let p = scene.camera.position + scene.camera.forward() * 4.0;
-                                    if scene
-                                        .runtime
-                                        .has_feature(SceneFeature::Terrain)
-                                        && !scene.terrain_heights.is_empty()
-                                    {
-                                        [
-                                            p.x,
-                                            scene.terrain_heights.sample_height_m(p.x, p.z),
-                                            p.z,
-                                        ]
-                                    } else {
-                                        p.to_array()
-                                    }
-                                };
-                                let tr = TransformData {
-                                    position: spawn_pos,
-                                    ..Default::default()
-                                };
-                                if action_button(ui, "Empty", false, w).clicked() {
-                                    let h = scene.runtime.create_entity("Empty", None, tr);
-                                    editor.chrome.selected_entity = Some(h);
-                                    editor.push_log("Added Empty node.");
-                                    editor.chrome.add_node_menu_open = false;
-                                }
-                                if action_button(ui, "Cube", false, w).clicked() {
-                                    let h = scene.runtime.create_entity("Cube", None, tr);
-                                    scene.runtime.set_mesh(h, Some(PrimitiveKind::Cube));
-                                    editor.chrome.selected_entity = Some(h);
-                                    editor.push_log("Added Cube node.");
-                                    editor.chrome.add_node_menu_open = false;
-                                }
-                                if action_button(ui, "Sphere", false, w).clicked() {
-                                    let h = scene.runtime.create_entity("Sphere", None, tr);
-                                    scene.runtime.set_mesh(h, Some(PrimitiveKind::Sphere));
-                                    editor.chrome.selected_entity = Some(h);
-                                    editor.push_log("Added Sphere node.");
-                                    editor.chrome.add_node_menu_open = false;
-                                }
-                                if action_button(ui, "Plane", false, w).clicked() {
-                                    let h = scene.runtime.create_entity(
-                                        "Plane",
-                                        None,
-                                        TransformData {
-                                            position: [
-                                                spawn_pos[0],
-                                                spawn_pos[1] - 0.5,
-                                                spawn_pos[2],
-                                            ],
-                                            ..Default::default()
-                                        },
-                                    );
-                                    scene.runtime.set_mesh(h, Some(PrimitiveKind::Plane));
-                                    editor.chrome.selected_entity = Some(h);
-                                    editor.push_log("Added Plane node.");
-                                    editor.chrome.add_node_menu_open = false;
-                                }
-                                if action_button(ui, "Point Light", false, w).clicked() {
-                                    let h = scene.runtime.create_entity("Point Light", None, tr);
-                                    scene.runtime.set_point_light(
-                                        h,
-                                        Some(PointLightState {
-                                            color: [1.0, 0.94, 0.82],
-                                            intensity: 18.0,
-                                            radius: 24.0,
-                                            ground_offset_y: None,
-                                        }),
-                                    );
-                                    scene.point_lights_enabled = true;
-                                    editor.chrome.selected_entity = Some(h);
-                                    editor.push_log("Added Point Light node.");
-                                    editor.chrome.add_node_menu_open = false;
-                                }
-                                if action_button(ui, "PlayerStart", false, w).clicked() {
-                                    let (h, created) =
-                                        scene.runtime.ensure_single_player_start("PlayerStart", tr);
-                                    editor.chrome.selected_entity = Some(h);
-                                    if created {
-                                        editor.push_log("Added PlayerStart node.");
-                                    } else {
-                                        editor.push_log(
-                                            "Warning: Only one PlayerStart is allowed per scene.",
-                                        );
-                                    }
-                                    editor.chrome.add_node_menu_open = false;
-                                }
-                                ui.separator();
-                                for (label, feat) in [
-                                    ("Camera", SceneFeature::Camera),
-                                    ("Sun & Sky", SceneFeature::SunAndSky),
-                                    ("Volumetric Clouds", SceneFeature::Clouds),
-                                    ("Volumetric Fog", SceneFeature::VolumetricFog),
-                                    ("FFT Water", SceneFeature::Water),
-                                    ("Terrain & Erosion", SceneFeature::Terrain),
-                                    ("Foliage", SceneFeature::Foliage),
-                                ] {
-                                    if action_button(ui, label, false, w).clicked() {
-                                        let h = scene.runtime.create_entity(label, None, tr);
-                                        scene.runtime.set_feature(h, Some(feat));
-                                        editor.chrome.selected_entity = Some(h);
-                                        editor.push_log(format!("Added {label} node."));
-                                        editor.chrome.add_node_menu_open = false;
-                                    }
-                                }
-                            });
-                    }
                     filter_input(ui, &mut editor.chrome.search_query, "Filter Nodes...");
                     ui.add_space(SPACE_XS);
                     let q = editor.chrome.search_query.to_ascii_lowercase();

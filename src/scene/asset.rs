@@ -126,10 +126,115 @@ fn default_light_radius() -> f32 {
     24.0
 }
 
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_density() -> f32 {
+    600.0
+}
+
+fn default_drag() -> f32 {
+    0.15
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MaterialData {
+    pub albedo: [f32; 3],
+    pub roughness: f32,
+    pub metallic: f32,
+}
+
+impl Default for MaterialData {
+    fn default() -> Self {
+        Self {
+            albedo: [0.58, 0.60, 0.63],
+            roughness: 0.55,
+            metallic: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Mesh3DData {
+    pub shape: PrimitiveKind,
+    #[serde(default)]
+    pub material: MaterialData,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum ColliderShape {
+    #[default]
+    Auto,
+    Box {
+        half_extents: [f32; 3],
+    },
+    Sphere {
+        radius: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Collider3DData {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub shape: ColliderShape,
+    #[serde(default)]
+    pub is_trigger: bool,
+}
+
+impl Default for Collider3DData {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            shape: ColliderShape::Auto,
+            is_trigger: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BodyType {
+    #[default]
+    Static,
+    Dynamic,
+    Kinematic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RigidBody3DData {
+    #[serde(default)]
+    pub body_type: BodyType,
+    #[serde(default = "default_one")]
+    pub gravity_scale: f32,
+    #[serde(default = "default_density")]
+    pub density_kg_m3: f32,
+    #[serde(default = "default_drag")]
+    pub linear_drag: f32,
+    #[serde(default)]
+    pub use_buoyancy: bool,
+}
+
+impl Default for RigidBody3DData {
+    fn default() -> Self {
+        Self {
+            body_type: BodyType::Static,
+            gravity_scale: 1.0,
+            density_kg_m3: 600.0,
+            linear_drag: 0.15,
+            use_buoyancy: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ComponentData {
     Transform(TransformData),
     Mesh(PrimitiveKind),
+    Mesh3D(Mesh3DData),
+    Collider3D(Collider3DData),
+    RigidBody3D(RigidBody3DData),
     SunAndSky,
     Clouds,
     VolumetricFog,

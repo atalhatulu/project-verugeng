@@ -258,6 +258,10 @@ pub struct RuntimeScene {
     pub doors: Vec<Option<DoorState>>,
     pub lights: Vec<Option<PointLightState>>,
     pub meshes: Vec<Option<PrimitiveKind>>,
+    pub mesh_materials: Vec<crate::scene::asset::MaterialData>,
+    pub colliders: Vec<Option<crate::scene::asset::Collider3DData>>,
+    pub rigid_bodies: Vec<Option<crate::scene::asset::RigidBody3DData>>,
+    pub body_velocities: Vec<Vec3>,
     pub features: Vec<Option<SceneFeature>>,
     pub connections: Vec<RuntimeConnection>,
     pub id_map: HashMap<PersistentId, EntityHandle>,
@@ -366,6 +370,9 @@ impl RuntimeScene {
             let mut door = None;
             let mut light = None;
             let mut mesh = None;
+            let mut mesh_mat = crate::scene::asset::MaterialData::default();
+            let mut collider = None;
+            let mut rigid_body = None;
             let mut feature = None;
             for comp in &edef.components {
                 if let Some(f) = SceneFeature::from_component(comp) {
@@ -374,7 +381,18 @@ impl RuntimeScene {
                 }
                 match comp {
                     ComponentData::Transform(t) => local_t = *t,
-                    ComponentData::Mesh(kind) => mesh = Some(*kind),
+                    ComponentData::Mesh(kind) => {
+                        mesh = Some(*kind);
+                        if collider.is_none() {
+                            collider = Some(crate::scene::asset::Collider3DData::default());
+                        }
+                    }
+                    ComponentData::Mesh3D(m) => {
+                        mesh = Some(m.shape);
+                        mesh_mat = m.material;
+                    }
+                    ComponentData::Collider3D(c) => collider = Some(*c),
+                    ComponentData::RigidBody3D(rb) => rigid_body = Some(*rb),
                     ComponentData::Button { pressed } => {
                         button = Some(ButtonState { pressed: *pressed })
                     }
@@ -405,6 +423,9 @@ impl RuntimeScene {
             scene.doors[idx] = door;
             scene.lights[idx] = light;
             scene.meshes[idx] = mesh;
+            scene.mesh_materials[idx] = mesh_mat;
+            scene.colliders[idx] = collider;
+            scene.rigid_bodies[idx] = rigid_body;
             scene.features[idx] = feature;
             if let Some(parent_local) = &edef.parent {
                 pending_parents.push((h, PersistentId::parse_relative(&[], parent_local)));
@@ -441,7 +462,20 @@ impl RuntimeScene {
                 .map(|ph| format_pid(&self.ids[ph.index as usize]));
             let mut components = vec![ComponentData::Transform(self.local_transforms[i])];
             if let Some(kind) = self.meshes[i] {
-                components.push(ComponentData::Mesh(kind));
+                components.push(ComponentData::Mesh3D(crate::scene::asset::Mesh3DData {
+                    shape: kind,
+                    material: self
+                        .mesh_materials
+                        .get(i)
+                        .copied()
+                        .unwrap_or_default(),
+                }));
+            }
+            if let Some(col) = self.colliders.get(i).copied().flatten() {
+                components.push(ComponentData::Collider3D(col));
+            }
+            if let Some(rb) = self.rigid_bodies.get(i).copied().flatten() {
+                components.push(ComponentData::RigidBody3D(rb));
             }
             if let Some(f) = self.features[i] {
                 components.push(f.to_component());
@@ -526,7 +560,39 @@ impl RuntimeScene {
 
     pub fn set_mesh(&mut self, h: EntityHandle, kind: Option<PrimitiveKind>) {
         if self.is_alive(h) {
-            self.meshes[h.index as usize] = kind;
+            let idx = h.index as usize;
+            self.meshes[idx] = kind;
+            if kind.is_some() && self.colliders[idx].is_none() {
+                self.colliders[idx] = Some(crate::scene::asset::Collider3DData::default());
+            }
+        }
+    }
+
+    pub fn set_mesh_material(&mut self, h: EntityHandle, mat: crate::scene::asset::MaterialData) {
+        if self.is_alive(h) {
+            self.mesh_materials[h.index as usize] = mat;
+        }
+    }
+
+    pub fn set_collider(
+        &mut self,
+        h: EntityHandle,
+        collider: Option<crate::scene::asset::Collider3DData>,
+    ) {
+        if self.is_alive(h) {
+            self.colliders[h.index as usize] = collider;
+        }
+    }
+
+    pub fn set_rigid_body(
+        &mut self,
+        h: EntityHandle,
+        rb: Option<crate::scene::asset::RigidBody3DData>,
+    ) {
+        if self.is_alive(h) {
+            let idx = h.index as usize;
+            self.rigid_bodies[idx] = rb;
+            self.body_velocities[idx] = Vec3::ZERO;
         }
     }
 
@@ -770,6 +836,53 @@ impl RuntimeScene {
         })
     }
 
+    pub fn iter_meshes_with_materials(
+        &self,
+    ) -> impl Iterator<Item = (EntityHandle, PrimitiveKind, crate::scene::asset::MaterialData, Mat4)> + '_ {
+        (0..self.ids.len()).filter_map(move |i| {
+            if !self.alive[i] || !self.is_visible_idx(i) {
+                return None;
+            }
+            let kind = self.meshes[i]?;
+            let mat = self.mesh_materials.get(i).copied().unwrap_or_default();
+            let h = EntityHandle {
+                index: i as u32,
+                generation: self.generations[i],
+            };
+            Some((h, kind, mat, self.world_transforms[i]))
+        })
+    }
+
+    pub fn iter_colliders(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            EntityHandle,
+            crate::scene::asset::Collider3DData,
+            Option<PrimitiveKind>,
+            Option<crate::scene::asset::RigidBody3DData>,
+            Mat4,
+        ),
+    > + '_ {
+        (0..self.ids.len()).filter_map(move |i| {
+            if !self.alive[i] || !self.is_visible_idx(i) {
+                return None;
+            }
+            let col = self.colliders.get(i).copied().flatten()?;
+            let h = EntityHandle {
+                index: i as u32,
+                generation: self.generations[i],
+            };
+            Some((
+                h,
+                col,
+                self.meshes[i],
+                self.rigid_bodies.get(i).copied().flatten(),
+                self.world_transforms[i],
+            ))
+        })
+    }
+
     pub fn resolve_ground_relative_lights(&mut self, sample_height: impl Fn(f32, f32) -> f32) {
         let mut changed = false;
         for i in 0..self.ids.len() {
@@ -917,6 +1030,11 @@ impl RuntimeScene {
         self.doors.push(None);
         self.lights.push(None);
         self.meshes.push(None);
+        self.mesh_materials
+            .push(crate::scene::asset::MaterialData::default());
+        self.colliders.push(None);
+        self.rigid_bodies.push(None);
+        self.body_velocities.push(Vec3::ZERO);
         self.features.push(None);
         self.id_map.insert(pid, handle);
         Ok(handle)
@@ -1537,5 +1655,72 @@ mod tests {
         scene.translate_world_delta(child, Vec3::new(0.0, 0.0, 2.0));
         let after = scene.world_position(child).unwrap();
         assert!((after - (before + Vec3::new(0.0, 0.0, 2.0))).length() < 1e-3);
+    }
+
+    #[test]
+    fn mesh3d_collider_rigidbody_ron_round_trip_and_legacy_compat() {
+        use crate::scene::asset::{
+            BodyType, Collider3DData, ColliderShape, MaterialData, RigidBody3DData,
+        };
+        let mut rt = RuntimeScene::default();
+        let h = rt.create_entity("Box", None, TransformData::default());
+        rt.set_mesh(h, Some(PrimitiveKind::Cube));
+        rt.set_mesh_material(
+            h,
+            MaterialData {
+                albedo: [0.2, 0.7, 0.4],
+                roughness: 0.25,
+                metallic: 0.8,
+            },
+        );
+        rt.set_collider(
+            h,
+            Some(Collider3DData {
+                enabled: true,
+                shape: ColliderShape::Box {
+                    half_extents: [1.0, 2.0, 3.0],
+                },
+                is_trigger: false,
+            }),
+        );
+        rt.set_rigid_body(
+            h,
+            Some(RigidBody3DData {
+                body_type: BodyType::Dynamic,
+                gravity_scale: 1.5,
+                density_kg_m3: 800.0,
+                linear_drag: 0.3,
+                use_buoyancy: true,
+            }),
+        );
+        let asset = rt.to_scene_asset("test_comp".into(), None, None);
+        let loaded = RuntimeScene::from_asset(&asset).unwrap();
+        assert_eq!(loaded.meshes[0], Some(PrimitiveKind::Cube));
+        assert!((loaded.mesh_materials[0].metallic - 0.8).abs() < 1e-6);
+        assert!(loaded.colliders[0].unwrap().enabled);
+        assert_eq!(loaded.rigid_bodies[0].unwrap().body_type, BodyType::Dynamic);
+
+        // Legacy ComponentData::Mesh(Cube) auto-attaches a default Collider3D.
+        let legacy = SceneAsset {
+            version: 1,
+            name: "legacy".into(),
+            environment: None,
+            terrain: None,
+            camera: None,
+            entities: vec![EntityDef {
+                id: "old_cube".into(),
+                name: "Old Cube".into(),
+                parent: None,
+                components: vec![ComponentData::Mesh(PrimitiveKind::Cube)],
+            }],
+            exposed: Vec::new(),
+            exposed_signals: Vec::new(),
+            exposed_slots: Vec::new(),
+            sub_scenes: Vec::new(),
+            connections: Vec::new(),
+        };
+        let loaded_legacy = RuntimeScene::from_asset(&legacy).unwrap();
+        assert_eq!(loaded_legacy.meshes[0], Some(PrimitiveKind::Cube));
+        assert!(loaded_legacy.colliders[0].is_some());
     }
 }

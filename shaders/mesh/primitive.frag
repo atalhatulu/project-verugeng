@@ -12,9 +12,10 @@ layout(set = 0, binding = 8) uniform sampler2DArray u_csm;
 
 layout(push_constant) uniform MeshPush {
     mat4 model;
-    vec4 normal_col0; // xyz: col0, w: flags
-    vec4 normal_col1; // xyz: col1
-    vec4 normal_col2; // xyz: col2
+    vec4 normal_col0;      // xyz: col0, w: flags
+    vec4 normal_col1;      // xyz: col1, w: metallic
+    vec4 normal_col2;      // xyz: col2, w: reserved
+    vec4 albedo_roughness; // xyz: albedo RGB, w: roughness
 } pc;
 
 float sample_csm_shadow(vec3 world_pos, vec3 n, vec3 l) {
@@ -63,7 +64,9 @@ void main() {
         n = -n;
     }
     vec3 v = normalize(u_frame.camera_pos_and_near.xyz - v_world_pos);
-    vec3 albedo = vec3(0.58, 0.60, 0.63);
+    vec3 albedo = clamp(pc.albedo_roughness.rgb, vec3(0.0), vec3(1.0));
+    float rough = clamp(pc.albedo_roughness.w, 0.05, 1.0);
+    float metallic = clamp(pc.normal_col1.w, 0.0, 1.0);
     if (is_cloth) {
         vec2 wp = floor(v_world_pos.xy * 4.0);
         float chk = mod(wp.x + wp.y, 2.0);
@@ -76,23 +79,27 @@ void main() {
         albedo *= mix(1.0, 0.42, wet_band);
     }
 
+    float shininess = mix(96.0, 16.0, rough);
+    float spec_k = mix(0.18, 0.75, metallic) + (1.0 - rough) * 0.22;
     vec3 color = vec3(0.0);
     if (use_editor_light) {
         vec3 l = normalize(vec3(0.45, 0.82, 0.35));
         vec3 h = normalize(l + v);
         float ndl = max(dot(n, l), 0.0);
-        float spec = pow(max(dot(n, h), 0.0), 48.0) * 0.25 * ndl;
+        float spec = pow(max(dot(n, h), 0.0), shininess) * spec_k * ndl;
         vec3 hemi = mix(vec3(0.09, 0.10, 0.12), vec3(0.32, 0.35, 0.40), n.y * 0.5 + 0.5);
-        color = albedo * (hemi + vec3(1.15, 1.12, 1.08) * ndl) + vec3(spec);
+        color = albedo * (1.0 - metallic * 0.35) * (hemi + vec3(1.15, 1.12, 1.08) * ndl)
+            + mix(vec3(1.0), albedo, metallic) * spec;
     } else {
         vec3 l = normalize(u_frame.sun_dir_and_intensity.xyz);
         vec3 h = normalize(l + v);
         float ndl = max(dot(n, l), 0.0);
         float shadow = (ndl > 0.0) ? sample_csm_shadow(v_world_pos, n, l) : 0.0;
-        float spec = pow(max(dot(n, h), 0.0), 64.0) * 0.28 * ndl * shadow;
+        float spec = pow(max(dot(n, h), 0.0), shininess) * spec_k * ndl * shadow;
         vec3 sun_col = vec3(1.0, 0.95, 0.86) * 2.2;
         vec3 sky_amb = mix(vec3(0.10, 0.11, 0.13), vec3(0.34, 0.44, 0.58), n.y * 0.5 + 0.5);
-        color = albedo * (sky_amb + sun_col * ndl * shadow) + vec3(spec);
+        color = albedo * (1.0 - metallic * 0.35) * (sky_amb + sun_col * ndl * shadow)
+            + mix(vec3(1.0), albedo, metallic) * spec;
     }
     if (is_cloth) {
         color += vec3(0.14, 0.08, 0.06) * pow(1.0 - max(dot(n, v), 0.0), 2.5);

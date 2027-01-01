@@ -1,6 +1,7 @@
 //! Modular native `egui` Editor for Verugeng (split into panel submodules).
 
 pub mod bottom_panel;
+pub mod create_node_modal;
 pub mod inspector;
 pub mod left_panel;
 pub mod theme;
@@ -127,6 +128,12 @@ pub struct EngineChromeState {
     pub drawer_pinned: bool,
     pub drawer_tab: DrawerTab,
     pub add_node_menu_open: bool,
+    pub add_node_search: String,
+    pub add_node_selected: &'static str,
+    pub add_node_favorites: Vec<&'static str>,
+    pub add_node_recent: Vec<&'static str>,
+    pub add_node_attach_child: bool,
+    pub add_node_just_opened: bool,
     pub force_open_scene_menu: bool,
     pub tabs: Vec<SceneTab>,
     pub active_tab: usize,
@@ -151,6 +158,12 @@ impl Default for EngineChromeState {
             drawer_pinned: false,
             drawer_tab: DrawerTab::Output,
             add_node_menu_open: false,
+            add_node_search: String::new(),
+            add_node_selected: "Node3D",
+            add_node_favorites: vec!["Mesh3D", "PointLight3D", "Camera3D"],
+            add_node_recent: Vec::new(),
+            add_node_attach_child: false,
+            add_node_just_opened: false,
             force_open_scene_menu: false,
             tabs: vec![SceneTab::new(
                 "terrain".to_string(),
@@ -647,14 +660,45 @@ impl EngineChromeState {
         }
     }
 
+    pub fn sync_active_tab_identity(
+        &mut self,
+        name: &str,
+        path: Option<String>,
+        scene: &SceneState,
+    ) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let doc = capture_doc_asset(scene, name);
+            tab.name = name.to_string();
+            tab.path = path;
+            tab.mode = scene.environment_mode;
+            tab.saved_doc = Some(doc.clone());
+            tab.last_doc = Some(doc);
+            tab.draft = None;
+            tab.dirty = false;
+        }
+    }
+
     pub fn load_scene_from_path(&mut self, path: &str, scene: &mut SceneState) {
+        fn norm(p: &str) -> &str {
+            p.trim_start_matches("./")
+        }
         if let Some(existing) = self
             .tabs
             .iter()
-            .position(|t| t.path.as_deref() == Some(path))
+            .position(|t| t.path.as_deref().is_some_and(|tp| norm(tp) == norm(path)))
         {
-            self.switch_tab(existing, scene);
-            return;
+            let mismatched = existing == self.active_tab
+                && ((self.tabs[existing].name == "terrain"
+                    && !scene
+                        .runtime
+                        .has_feature(crate::scene::runtime::SceneFeature::Terrain))
+                    || scene
+                        .active_preset
+                        .is_some_and(|p| p.as_str() != self.tabs[existing].name));
+            if !mismatched {
+                self.switch_tab(existing, scene);
+                return;
+            }
         }
         let raw = match std::fs::read_to_string(path) {
             Ok(r) => r,
@@ -845,6 +889,7 @@ pub fn handle_shortcuts(
 ) {
     if !editor.editor_mode
         || ctx.egui_wants_keyboard_input()
+        || editor.chrome.add_node_menu_open
         || editor.chrome.save_as_path.is_some()
         || editor.chrome.pending_close_tab.is_some()
     {
@@ -1126,6 +1171,7 @@ pub fn draw_editor_ui(
         &mut actions,
     );
     draw_editor_dialogs(&ctx, editor, scene);
+    create_node_modal::draw_create_node_modal(&ctx, editor, scene);
     actions
 }
 
@@ -1619,5 +1665,23 @@ mod tests {
         assert!(!ed.engine_mode().allows_sim());
         assert!(!ed.engine_mode().allows_undo_sync());
         assert!(!ed.engine_mode().allows_camera_input());
+    }
+
+    #[test]
+    fn tab_identity_sync_prevents_terrain_fallback_mismatch() {
+        let mut scene = SceneState::new(7);
+        let mut chrome = EngineChromeState::default();
+        crate::scene::presets::setup_preset(&mut scene, crate::scene::presets::ScenePreset::EmptyScene);
+        chrome.sync_active_tab_identity("empty_scene", Some("assets/scenes/empty_scene.scene.ron".into()), &scene);
+        assert_eq!(chrome.active_tab().unwrap().name, "empty_scene");
+        assert!(!chrome.active_tab().unwrap().dirty);
+
+        // Loading terrain.scene.ron opens a clean terrain tab without studio_floor/center_marker.
+        chrome.load_scene_from_path("assets/scenes/terrain.scene.ron", &mut scene);
+        assert_eq!(chrome.active_tab().unwrap().name, "terrain");
+        assert!(scene.runtime.has_feature(crate::scene::runtime::SceneFeature::Terrain));
+        assert!(scene.runtime.has_feature(crate::scene::runtime::SceneFeature::Water));
+        assert!(scene.runtime.has_feature(crate::scene::runtime::SceneFeature::Camera));
+        assert!(!scene.runtime.names.iter().any(|n| n == "studio_floor" || n == "center_marker"));
     }
 }

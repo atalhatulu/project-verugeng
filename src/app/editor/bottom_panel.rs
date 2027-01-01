@@ -50,11 +50,9 @@ pub fn draw_bottom_panel(
                         )
                         .clicked()
                         {
-                            if editor.chrome.drawer_pinned {
+                            if editor.chrome.drawer_open || editor.chrome.drawer_pinned {
                                 editor.chrome.drawer_pinned = false;
                                 editor.chrome.drawer_open = false;
-                            } else if editor.chrome.drawer_open {
-                                editor.chrome.drawer_pinned = true;
                             } else {
                                 editor.chrome.drawer_open = true;
                             }
@@ -81,6 +79,13 @@ pub fn draw_bottom_panel(
                                     metrics.gpu_timings.total_gpu_ms,
                                     metrics.vram_used_mib,
                                     metrics.vram_budget_mib
+                                )
+                            } else if bar_w >= 620.0 {
+                                format!(
+                                    "{:>3.0} FPS | {:>4.1} ms | GPU {:>4.1} ms",
+                                    metrics.fps,
+                                    metrics.frame_ms,
+                                    metrics.gpu_timings.total_gpu_ms
                                 )
                             } else {
                                 format!("{:>3.0} FPS | {:>4.1} ms", metrics.fps, metrics.frame_ms)
