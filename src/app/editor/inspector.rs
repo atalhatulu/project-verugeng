@@ -6,8 +6,9 @@ use crate::scene::runtime::{EntityHandle, PointLightState, SceneFeature};
 use crate::scene::world::SceneState;
 
 use super::theme::{
-    AXIS_X, AXIS_Y, AXIS_Z, BG_CANVAS, BG_HOVER, BG_INPUT, BG_PANEL, HAIRLINE, RADIUS_BUTTON,
-    RADIUS_PANEL, SPACE_SM, SPACE_XS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, card_frame,
+    ACCENT, AXIS_X, AXIS_Y, AXIS_Z, BG_CANVAS, BG_HOVER, BG_INPUT, BG_PANEL, HAIRLINE,
+    RADIUS_BUTTON, RADIUS_PANEL, SPACE_SM, SPACE_XS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    card_frame,
 };
 use super::widgets::{
     action_button, pin_button, section_block, segmented_row, slider_row_float, slider_row_hhmm,
@@ -722,6 +723,18 @@ fn draw_entity_inspector(
             .size(10.0)
             .color(TEXT_MUTED),
     );
+    let chain = &scene.runtime.ids[idx].chain;
+    if !chain.is_empty() {
+        ui.label(
+            egui::RichText::new(format!("Prefab instance: {}", chain.join("/")))
+                .size(10.0)
+                .color(ACCENT),
+        )
+        .on_hover_text(
+            "This node comes from a prefab file. Edits to exposed fields are saved as \
+             overrides on the instance; fields the prefab does not expose are not saved.",
+        );
+    }
     ui.add_space(SPACE_XS);
 
     ui.horizontal(|ui| {
