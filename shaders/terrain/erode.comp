@@ -34,6 +34,12 @@ void main() {
     float avg8 = 0.0;
     float nh[8];
 
+    float max_elev = max(u_terrain.world_size_and_elevation.y, 1.0);
+    float elev_frac = clamp(h / max_elev, 0.0, 1.0);
+    // Bedrock/elevation-dependent talus angle: ~32.6 deg (0.64) on valley scree,
+    // up to ~55 deg (1.45) on steep/high alpine granite so cliffs stay sharp.
+    float talus_tan = mix(0.64, 1.45, smoothstep(0.28, 0.72, elev_frac));
+
     for (int i = 0; i < 8; i++) {
         ivec2 nc = clamp(coord + offsets[i], ivec2(0), size - 1);
         float neighbor = imageLoad(u_src_height, nc).r;
@@ -41,7 +47,7 @@ void main() {
         avg8 += neighbor * weights[i];
 
         float dist = cell_m * dists[i];
-        float talus = dist * 0.64;
+        float talus = dist * talus_tan;
         float diff = h - neighbor;
         if (diff > talus) {
             total_excess += (diff - talus) * weights[i];
@@ -50,20 +56,20 @@ void main() {
         }
     }
 
-    // 1. 8-neighbor thermal talus transport (preserves steep granite faces ~32.6 deg repose).
-    float delta = (deposit - total_excess) * 0.32;
+    // 1. 8-neighbor thermal talus transport (bedrock-aware repose angle).
+    float delta = (deposit - total_excess) * 0.28;
 
-    // 2. Hydraulic stream-power incision & alluvial valley deposition.
+    // 2. Hydraulic stream-power incision & alluvial valley deposition (preserves crisp gullies/benches).
     float gx = (nh[1] - nh[0]) / max(2.0 * cell_m, 0.1);
     float gz = (nh[3] - nh[2]) / max(2.0 * cell_m, 0.1);
     float slope = sqrt(gx * gx + gz * gz);
 
     // Positive concavity means cell sits in a converging gully/channel.
     float concavity = avg8 - h;
-    float channel_mask = smoothstep(0.0, cell_m * 0.18, concavity);
-    float ridge_protect = 1.0 - smoothstep(-cell_m * 0.08, -cell_m * 0.32, concavity);
-    float incision = channel_mask * smoothstep(0.18, 0.72, slope) * cell_m * 0.022;
-    float alluvium = channel_mask * (1.0 - smoothstep(0.10, 0.28, slope)) * concavity * 0.18;
+    float channel_mask = smoothstep(0.0, cell_m * 0.15, concavity);
+    float ridge_protect = 1.0 - smoothstep(-cell_m * 0.06, -cell_m * 0.28, concavity);
+    float incision = channel_mask * smoothstep(0.16, 0.68, slope) * cell_m * 0.026;
+    float alluvium = channel_mask * (1.0 - smoothstep(0.08, 0.24, slope)) * concavity * 0.16;
 
     delta += (alluvium - incision) * ridge_protect;
 
@@ -71,8 +77,8 @@ void main() {
     float max_step = cell_m * 0.28;
     delta = clamp(delta, -max_step, max_step);
     float next_h = h + delta;
-    if (abs(h - avg8) > cell_m * 0.55) {
-        next_h = mix(next_h, avg8, 0.08);
+    if (abs(h - avg8) > cell_m * 0.75) {
+        next_h = mix(next_h, avg8, 0.06);
     }
 
     imageStore(o_dst_height, coord, vec4(next_h, 0.0, 0.0, 0.0));
