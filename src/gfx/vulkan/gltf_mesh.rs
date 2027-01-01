@@ -133,6 +133,8 @@ pub struct GltfMeshSystem {
 
     inst_bufs: [GpuBuffer; 3], // [lod0/raw, lod1, impostor]
     inst_counts: [u32; 3],
+    /// Reused per-LOD staging vectors so updating instances allocates nothing per frame.
+    bucket_scratch: [Vec<GltfInstance>; 3],
     base_positions: Vec<[f32; 3]>,
     base_yaws: Vec<f32>,
     lod_mode: bool,
@@ -550,6 +552,7 @@ impl GltfMeshSystem {
             ground_mat_set,
             inst_bufs,
             inst_counts: [0; 3],
+            bucket_scratch: [Vec::new(), Vec::new(), Vec::new()],
             base_positions,
             base_yaws,
             lod_mode: config.use_lod,
@@ -573,7 +576,10 @@ impl GltfMeshSystem {
             self.inst_counts = [0; 3];
             return;
         }
-        let mut buckets: [Vec<GltfInstance>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut buckets = std::mem::take(&mut self.bucket_scratch);
+        for bucket in &mut buckets {
+            bucket.clear();
+        }
         if self.lineup_mode {
             let xs = [-6.0_f32, 0.0_f32, 6.0_f32];
             for (b, &x) in xs.iter().enumerate() {
@@ -615,6 +621,7 @@ impl GltfMeshSystem {
                 let _ = self.inst_bufs[b].write_slice(&buckets[b]);
             }
         }
+        self.bucket_scratch = buckets;
         if !self.logged_counts {
             self.logged_counts = true;
             let total = self.inst_counts[0] + self.inst_counts[1] + self.inst_counts[2];
