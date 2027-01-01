@@ -2,10 +2,10 @@
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
-layout(r8, set = 0, binding = 0) writeonly uniform image3D o_noise;
+layout(rgba8, set = 0, binding = 0) writeonly uniform image3D o_noise;
 
 layout(push_constant) uniform NoisePush {
-    uint mode; // 0 = 128^3 Perlin-Worley shape, 1 = 32^3 Worley detail
+    uint mode; // 0 = 128^3 Perlin-Worley shape (RGBA), 1 = 32^3 Worley detail (RGB)
 } pc;
 
 float hash31(vec3 p) {
@@ -58,6 +58,10 @@ float tileable_worley(vec3 x, float period) {
     return 1.0 - clamp(sqrt(min_d), 0.0, 1.0);
 }
 
+float remap(float v, float lo, float hi, float nlo, float nhi) {
+    return nlo + (v - lo) * (nhi - nlo) / max(hi - lo, 1e-5);
+}
+
 void main() {
     ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
     ivec3 size = imageSize(o_noise);
@@ -66,7 +70,7 @@ void main() {
     }
 
     vec3 uvw = (vec3(coord) + 0.5) / vec3(size);
-    float val = 0.0;
+    vec4 out_val = vec4(0.0);
 
     if (pc.mode == 0u) {
         float perlin =
@@ -74,17 +78,19 @@ void main() {
             tileable_value_noise(uvw * 8.0, 8.0) * 0.28 +
             tileable_value_noise(uvw * 16.0, 16.0) * 0.14 +
             tileable_value_noise(uvw * 32.0, 32.0) * 0.06;
-        float w_fbm =
-            tileable_worley(uvw * 4.0, 4.0) * 0.625 +
-            tileable_worley(uvw * 8.0, 8.0) * 0.25 +
-            tileable_worley(uvw * 16.0, 16.0) * 0.125;
-        val = clamp(mix(perlin, w_fbm, 0.58) * 1.15, 0.0, 1.0);
+        float w4 = tileable_worley(uvw * 4.0, 4.0);
+        float w8 = tileable_worley(uvw * 8.0, 8.0);
+        float w16 = tileable_worley(uvw * 16.0, 16.0);
+        float w_fbm = w4 * 0.625 + w8 * 0.25 + w16 * 0.125;
+        // Nubis Perlin-Worley: remap Perlin using inverted Worley FBM as base.
+        float perlin_worley = clamp(remap(perlin, 0.0, 1.0, w_fbm, 1.0), 0.0, 1.0);
+        out_val = vec4(perlin_worley, w4, w8, w16);
     } else {
-        val =
-            tileable_worley(uvw * 4.0, 4.0) * 0.625 +
-            tileable_worley(uvw * 8.0, 8.0) * 0.25 +
-            tileable_worley(uvw * 16.0, 16.0) * 0.125;
+        float d2 = tileable_worley(uvw * 2.0, 2.0);
+        float d4 = tileable_worley(uvw * 4.0, 4.0);
+        float d8 = tileable_worley(uvw * 8.0, 8.0);
+        out_val = vec4(d2, d4, d8, 1.0);
     }
 
-    imageStore(o_noise, coord, vec4(val, 0.0, 0.0, 0.0));
+    imageStore(o_noise, coord, out_val);
 }
