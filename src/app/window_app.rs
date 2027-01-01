@@ -272,6 +272,7 @@ pub fn run_windowed(
         fps_timer: Instant::now(),
         fps_frames: 0,
         smoothed_fps: 60.0,
+        cpu_spans: Vec::new(),
         smoothed_frame_ms: 16.67,
         total_frames: 0,
         resize_smoke: std::env::var("VERUGENG_RESIZE_SMOKE").is_ok_and(|v| v == "1"),
@@ -336,6 +337,8 @@ struct VerugengApp {
     fps_timer: Instant,
     fps_frames: u32,
     smoothed_fps: f32,
+    /// CPU scopes drained from the previous frame (see `crate::core::profile`).
+    cpu_spans: Vec<(&'static str, u32, f64)>,
     smoothed_frame_ms: f32,
     total_frames: u32,
     /// `VERUGENG_RESIZE_SMOKE=1`: the smoke harness resizes once and restores, so the
@@ -390,6 +393,10 @@ impl VerugengApp {
             self.validation_warnings = w;
             let (used_mib, budget_mib) = renderer.vram_summary_mib();
             let t = renderer.gpu_timings();
+            log::info!(
+                "CPU frame spans (ms): {}",
+                crate::core::profile::format_spans(&self.cpu_spans)
+            );
             log::info!(
                 "GPU pass timings (ms): sky={:.2} shadow={:.2} terrain={:.2} aof={:.2} clouds={:.2} water={:.2} foliage={:.2} (setup={:.2} draw={:.2}) post={:.2} total={:.2}",
                 t.sky_ms,
@@ -1020,6 +1027,7 @@ impl ApplicationHandler for VerugengApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                let _frame_scope = crate::core::profile::scope("frame");
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_frame).as_secs_f64();
                 self.last_frame = now;
@@ -1236,12 +1244,16 @@ impl ApplicationHandler for VerugengApp {
                             vram_budget_mib,
                             gpu_timings: renderer.gpu_timings(),
                             asset_tris,
+                            cpu_spans: self.cpu_spans.clone(),
                         };
                         let mut editor_actions = crate::app::editor_ui::EditorActions::default();
-                        let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
-                            editor_actions =
-                                draw_editor_ui(ui, &mut self.editor, &mut self.scene, &metrics);
-                        });
+                        let full_output = {
+                            let _egui_scope = crate::core::profile::scope("egui");
+                            self.egui_ctx.run_ui(raw_input, |ui| {
+                                editor_actions =
+                                    draw_editor_ui(ui, &mut self.editor, &mut self.scene, &metrics);
+                            })
+                        };
                         if self.editor.engine_mode().allows_undo_sync() {
                             self.editor.chrome.sync_document(&self.scene);
                         }
@@ -1335,13 +1347,16 @@ impl ApplicationHandler for VerugengApp {
                         None
                     };
 
-                    if let Err(err) =
+                    let render_res = {
+                        let _render_scope = crate::core::profile::scope("render");
                         renderer.render_frame(&mut self.scene, hud_metrics, egui_data, take_shot)
-                    {
+                    };
+                    if let Err(err) = render_res {
                         self.error = Some(err);
                         self.capture_validation_and_exit(event_loop);
                         return;
                     }
+                    self.cpu_spans = crate::core::profile::take_frame();
 
                     self.total_frames += 1;
                     self.fps_frames += 1;
@@ -1376,6 +1391,12 @@ impl ApplicationHandler for VerugengApp {
                         }
                         self.fps_frames = 0;
                         self.fps_timer = Instant::now();
+                        if std::env::var("VERUGENG_PROFILE").is_ok_and(|v| v == "1") {
+                            log::info!(
+                                "CPU frame (ms): {}",
+                                crate::core::profile::format_spans(&self.cpu_spans)
+                            );
+                        }
                     }
                     if defer_unlock_cursor {
                         self.set_cursor_lock(false);

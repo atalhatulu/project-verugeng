@@ -167,6 +167,22 @@ pub fn draw_bottom_panel(
                                 ui.label(format!("Post {:.2} ms", t.post_ms));
                                 ui.label(format!("Total GPU {:.2} ms", t.total_gpu_ms));
                             });
+                            if !metrics.cpu_spans.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = SPACE_SM;
+                                    ui.label(
+                                        egui::RichText::new("CPU").size(11.0).color(TEXT_MUTED),
+                                    );
+                                    for (name, calls, ms) in &metrics.cpu_spans {
+                                        let text = if *calls > 1 {
+                                            format!("{name} {ms:.2} ms ({calls}x)")
+                                        } else {
+                                            format!("{name} {ms:.2} ms")
+                                        };
+                                        ui.label(text);
+                                    }
+                                });
+                            }
                             let ratio = (metrics.vram_used_mib
                                 / metrics.vram_budget_mib.max(1) as f64)
                                 .clamp(0.0, 1.0) as f32;

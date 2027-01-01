@@ -4,4 +4,5 @@ pub mod clock;
 pub mod config;
 pub mod coords;
 pub mod error;
+pub mod profile;
 pub mod rng;

@@ -895,7 +895,10 @@ impl VulkanRenderer {
         self.deferred_deletions
             .flush_ready(&self.context.device, completed);
 
-        self.sync.wait_for_current_frame(&self.context.device)?;
+        {
+            let _wait = crate::core::profile::scope("gpu_wait");
+            self.sync.wait_for_current_frame(&self.context.device)?;
+        }
         let frame_idx = self.sync.current_frame;
         self.meshes
             .update_cloth(frame_idx, scene.cloth_sim.as_ref());
@@ -996,6 +999,7 @@ impl VulkanRenderer {
         let image_available = self.sync.frames[frame_idx].image_available;
         let cmd = self.sync.frames[frame_idx].command_buffer;
 
+        let acquire_scope = crate::core::profile::scope("acquire");
         let acquire = unsafe {
             self.swapchain.loader.acquire_next_image(
                 self.swapchain.swapchain,
@@ -1016,6 +1020,8 @@ impl VulkanRenderer {
                 )));
             }
         };
+        drop(acquire_scope);
+        let record_scope = crate::core::profile::scope("record");
         let render_finished = self.sync.render_finished[image_index as usize];
         if suboptimal {
             self.needs_resize = true;
@@ -1723,6 +1729,8 @@ impl VulkanRenderer {
                 None
             };
 
+        drop(record_scope);
+        let submit_scope = crate::core::profile::scope("submit");
         unsafe { device.end_command_buffer(cmd) }
             .map_err(|e| EngineError::Vulkan(format!("end_command_buffer failed: {e}")))?;
 
@@ -1750,6 +1758,7 @@ impl VulkanRenderer {
                 .queue_submit2(self.context.graphics_queue, &submit, vk::Fence::null())
                 .map_err(|e| EngineError::Vulkan(format!("queue_submit2 failed: {e}")))?;
         }
+        drop(submit_scope);
 
         if let (Some(target), Some(mut buf)) = (screenshot_target, screenshot_buf.take()) {
             let sems = [self.sync.timeline_semaphore];

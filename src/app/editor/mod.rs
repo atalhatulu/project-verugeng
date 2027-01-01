@@ -1045,6 +1045,8 @@ pub struct EditorMetrics {
     pub vram_budget_mib: u64,
     pub gpu_timings: GpuPassTimings,
     pub asset_tris: [u32; 7],
+    /// Last drained CPU scopes `(name, calls, total_ms)`, heaviest first.
+    pub cpu_spans: Vec<(&'static str, u32, f64)>,
 }
 
 fn focus_camera_on_entity(scene: &mut SceneState, handle: EntityHandle) {
