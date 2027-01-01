@@ -389,7 +389,7 @@ void main() {
         float g_48 = noise2d(v_local_pos.xz * 24.0 + v_local_pos.y * 13.0);
         vec3 rk_lin = srgb_to_linear(rk);
         float rk_luma = dot(rk_lin, vec3(0.2126, 0.7152, 0.0722));
-        rk_lin = mix(rk_lin, vec3(rk_luma), 0.65) * vec3(1.48, 1.52, 1.60);
+        rk_lin = mix(rk_lin, vec3(rk_luma), 0.72) * vec3(1.65, 1.70, 1.78);
 
         // Subtle damp moisture darkening near base & sheltered pockets.
         float damp_pockets = smoothstep(0.76, 0.38, rock_ao);
@@ -510,10 +510,10 @@ void main() {
         float moss = smoothstep(2.4, 0.25, v_local_pos.y) * smoothstep(0.35, 0.72, fissure);
         base_color = mix(base_color, vec3(0.032, 0.062, 0.022), moss * 0.65);
     } else if (v_archetype > 7.5) {
-        // Opaque lush Nordic meadow grass (zero discard): dark root -> sunlit golden-wheat mid/tip.
-        vec3 g_root = vec3(0.08, 0.065, 0.032);
-        vec3 g_mid = mix(vec3(0.22, 0.175, 0.072), vec3(0.29, 0.225, 0.088), smoothstep(0.25, 0.85, v_biome_var));
-        vec3 g_tip = mix(vec3(0.38, 0.31, 0.13), vec3(0.48, 0.38, 0.155), smoothstep(0.20, 0.82, v_biome_var));
+        // Opaque lush Nordic meadow grass (zero discard): warm golden-amber-tan carpet.
+        vec3 g_root = vec3(0.085, 0.062, 0.028);
+        vec3 g_mid = mix(vec3(0.24, 0.168, 0.062), vec3(0.32, 0.215, 0.076), smoothstep(0.25, 0.85, v_biome_var));
+        vec3 g_tip = mix(vec3(0.42, 0.305, 0.115), vec3(0.52, 0.375, 0.145), smoothstep(0.20, 0.82, v_biome_var));
         vec3 grass_col = (v_tip_weight < 0.5)
             ? mix(g_root, g_mid, v_tip_weight * 2.0)
             : mix(g_mid, g_tip, (v_tip_weight - 0.5) * 2.0);
@@ -644,7 +644,10 @@ void main() {
         sky_irrad = mix(sky_irrad, vec3(0.38, 0.42, 0.46) * day_k, precip_lit * 0.78);
     }
     vec3 ground_bounce = (sky_mid_sun * 0.08 + sun_t * 0.06 * max(l.y, 0.04)) * clamp(1.0 - n_shade.y * 0.6, 0.25, 1.0) * sun_above;
-    vec3 ambient = base_color * (sky_irrad * 1.02 + ground_bounce) * INV_PI * gtao_multi_bounce(ao_term, base_color);
+    vec3 grass_sky = (v_archetype > 7.5)
+        ? mix(sky_irrad, vec3(0.26, 0.22, 0.15), 0.35)
+        : sky_irrad;
+    vec3 ambient = base_color * (grass_sky * 1.02 + ground_bounce) * INV_PI * gtao_multi_bounce(ao_term, base_color);
     if (v_archetype > 7.5) {
         ambient *= 1.25;
     }

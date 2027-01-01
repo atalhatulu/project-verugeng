@@ -218,19 +218,20 @@ void main() {
         biome_var = edge_stress;
     } else if (pc.archetype == 6u) {
         if (pc.grid_spacing < 4.0) {
-            // Small/medium broken hillside & shoreline scree stones (0-185 m).
+            // Small/medium broken hillside & ridge-top light-grey scree stones (0-95 m).
             float dist3d = length(vec3(world_xz.x, h, world_xz.y) - cam_pos);
-            if (dist3d > 185.0) {
+            if (dist3d > 95.0) {
                 return;
             }
             float c_scree = grove_noise(world_xz * 0.055 + vec2(7.3, 19.1));
-            bool on_slope = (slope > 0.10 && slope < 0.72 && h > water_level - 0.3 && h < 350.0);
+            bool on_ridge = (slope < 0.78 && h > water_level - 0.3 && h < 350.0);
             bool on_shore = (h >= water_level - 0.4 && h <= water_level + 8.0 && slope < 0.65);
-            keep = (on_slope || on_shore) && (c_scree > 0.10) && (r > mix(0.45, 0.14, clamp(c_scree, 0.0, 1.0)));
+            float scree_thresh = (slope > 0.25) ? 0.12 : 0.28;
+            keep = (on_ridge || on_shore) && (slope > 0.25 || c_scree > 0.0) && (r > scree_thresh);
             biome_var = on_shore ? 0.18 : 0.52;
             float h_s = hash21(cell_id + vec2(13.7, 4.9));
-            scale = mix(0.25, 0.72, h_s * h_s) * (1.0 - smoothstep(150.0, 185.0, dist3d));
-            sink = -0.18 * scale;
+            scale = mix(0.42, 1.05, h_s) * (1.0 - smoothstep(75.0, 95.0, dist3d));
+            sink = -0.10 * scale;
         } else {
             // Fractured granite boulders: shoreline slabs, headland/ridge outcrops, forest/talus erratics.
             float c_rock = grove_noise(world_xz * 0.032 + vec2(11.4, 2.7));

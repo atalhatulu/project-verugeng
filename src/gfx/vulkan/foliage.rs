@@ -1024,10 +1024,10 @@ impl FoliageSystem {
         let passes = [
             (0u32, 6.2_f32, 256u32),  // trees
             (6u32, 8.0_f32, 144u32),  // macro boulders
-            (6u32, 1.4_f32, 128u32),  // small/medium broken hillside & shoreline scree rocks
+            (6u32, 1.8_f32, 108u32),  // small/medium broken hillside & ridge-top scree rocks
             (7u32, 3.6_f32, 168u32),  // denser low Nordic shrubs
-            (8u32, 0.30_f32, 192u32), // near ultra-dense grass carpet (0-29 m)
-            (8u32, 0.75_f32, 208u32), // mid-field 3D grass tussocks (25-78 m)
+            (8u32, 0.36_f32, 160u32), // near dense grass carpet (0-29 m)
+            (8u32, 0.90_f32, 168u32), // mid-field 3D grass tussocks (25-76 m)
         ];
         for (archetype, spacing, side) in passes {
             if archetype == 8 && !include_grass {
@@ -3776,7 +3776,7 @@ fn push_grass_clump(verts: &mut Vec<FoliageVertex>, indices: &mut Vec<u32>) {
         };
         let root = outward * radial;
         let height = 0.22 + 0.46 * h2;
-        let base_half_w = (0.065 + 0.030 * h3) * 0.5;
+        let base_half_w = (0.078 + 0.032 * h3) * 0.5;
         let bend = 0.22 + 0.48 * h0;
 
         let normal = (outward * 0.45 + Vec3::Y * 0.9).normalize().to_array();

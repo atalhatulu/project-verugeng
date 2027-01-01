@@ -565,7 +565,7 @@ void main() {
         } else {
             // Blend true linear PBR ground albedo toned toward earthy brown-olive humus.
             float tl_luma = dot(turf_lin, vec3(0.2126, 0.7152, 0.0722));
-            vec3 turf_humus = mix(turf_lin, vec3(tl_luma), 0.26) * vec3(1.04, 0.94, 0.86);
+            vec3 turf_humus = mix(turf_lin, vec3(tl_luma), 0.55) * vec3(0.95, 0.86, 0.72);
             vec3 turf_true = turf_humus * mix(0.80, 1.16, flow_n) * mix(vec3(1.0), vec3(1.03, 0.96, 0.90), tundra_t * 0.45);
             grass_col = mix(grass_col, turf_true, turf_mid_fade * mix(0.68, 0.95, near_fade));
         }
@@ -778,14 +778,14 @@ void main() {
         }
         rock_ao = pbr_no.b;
         float iron_stain = fbm3(v_world_pos.xz * 0.011 + vec2(v_world_pos.y * 0.008));
-        vec3 rock_macro_tint = mix(vec3(0.84, 0.89, 0.98), vec3(1.04, 1.02, 0.98), iron_stain);
+        vec3 rock_macro_tint = mix(vec3(0.86, 0.91, 0.98), vec3(0.94, 0.96, 1.00), iron_stain);
         // Remove double AO multiply (pbr_ao modulates ao below) and grade warm sandstone to cool Nordic granite.
         vec3 rock_pbr_lin = srgb_to_linear(pbr_r.rgb);
         if (raw_mat) {
             rock_col = rock_pbr_lin;
         } else {
             float rock_luma = dot(rock_pbr_lin, vec3(0.2126, 0.7152, 0.0722));
-            rock_pbr_lin = mix(rock_pbr_lin, vec3(rock_luma), 0.36) * vec3(1.38, 1.40, 1.44);
+            rock_pbr_lin = mix(rock_pbr_lin, vec3(rock_luma), 0.65) * vec3(1.32, 1.38, 1.48);
             rock_col = mix(rock_col, rock_pbr_lin * rock_cavity_mod, 0.85) * rock_macro_tint;
         }
         rock_rough = mix(rock_rough, clamp(pbr_no.a, 0.60, 0.85), 0.70);
