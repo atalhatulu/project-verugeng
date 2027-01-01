@@ -41,12 +41,39 @@ pub fn scan_dir(path: &Path, depth: usize, max_depth: usize) -> Option<FsEntry> 
     })
 }
 
+/// One-line description of a browser entry: kind plus size on disk (0 B when unreadable).
+pub fn asset_hint(path: &str, is_scene: bool) -> String {
+    let kind = if is_scene {
+        "Scene"
+    } else if path.ends_with(".ron") {
+        "RON data"
+    } else if path.ends_with(".png") {
+        "Image"
+    } else if path.ends_with(".gltf") || path.ends_with(".glb") {
+        "glTF model"
+    } else if path.ends_with(".wgsl")
+        || path.ends_with(".vert")
+        || path.ends_with(".frag")
+        || path.ends_with(".comp")
+        || path.ends_with(".glsl")
+    {
+        "Shader"
+    } else if path.ends_with(".rs") {
+        "Rust source"
+    } else {
+        "File"
+    };
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    format!("{kind} · {} KB", size.div_ceil(1024))
+}
+
 fn draw_fs_tree(
     ui: &mut egui::Ui,
     entries: &[FsEntry],
     filter: &str,
     selected_path: &mut String,
     open_scene_path: &mut Option<String>,
+    instantiate_prefab: &mut Option<String>,
 ) {
     for entry in entries {
         let norm_path = entry.path.replace('\\', "/");
@@ -72,7 +99,14 @@ fn draw_fs_tree(
             .id_salt(&entry.path)
             .default_open(open_by_default)
             .show(ui, |ui| {
-                draw_fs_tree(ui, &entry.children, filter, selected_path, open_scene_path);
+                draw_fs_tree(
+                    ui,
+                    &entry.children,
+                    filter,
+                    selected_path,
+                    open_scene_path,
+                    instantiate_prefab,
+                );
             });
             if header.header_response.clicked() {
                 *selected_path = res_path;
@@ -94,7 +128,7 @@ fn draw_fs_tree(
                         TEXT_MUTED
                     },
                 );
-                let lbl = ui.selectable_label(
+                ui.selectable_label(
                     is_sel,
                     egui::RichText::new(&entry.name)
                         .size(11.0)
@@ -105,18 +139,35 @@ fn draw_fs_tree(
                         } else {
                             TEXT_SECONDARY
                         }),
-                );
-                if is_scene {
-                    lbl.on_hover_text("Double-click to open scene")
-                } else {
-                    lbl
-                }
+                )
             });
             if resp.inner.clicked() {
                 *selected_path = res_path;
             }
             if is_scene && resp.inner.double_clicked() {
                 *open_scene_path = Some(entry.path.clone());
+            }
+            if resp.inner.hovered() || resp.inner.has_focus() {
+                let hint = asset_hint(&entry.path, is_scene);
+                resp.inner.clone().on_hover_ui_at_pointer(|ui| {
+                    ui.label(egui::RichText::new(hint).size(11.0));
+                });
+            }
+            if is_scene {
+                resp.inner.context_menu(|ui| {
+                    if ui.button("Open Scene").clicked() {
+                        *open_scene_path = Some(entry.path.clone());
+                        ui.close();
+                    }
+                    if ui
+                        .button("Instance as Prefab")
+                        .on_hover_text("Link this scene into the open document as a sub-scene")
+                        .clicked()
+                    {
+                        *instantiate_prefab = Some(entry.path.clone());
+                        ui.close();
+                    }
+                });
             }
         }
     }
@@ -253,6 +304,7 @@ fn draw_left_panel_contents(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let mut open_scene_path: Option<String> = None;
+                    let mut instantiate_prefab: Option<String> = None;
                     egui::CollapsingHeader::new(
                         egui::RichText::new("res://")
                             .strong()
@@ -267,10 +319,14 @@ fn draw_left_panel_contents(
                             &fqf,
                             &mut editor.chrome.selected_fs_path,
                             &mut open_scene_path,
+                            &mut instantiate_prefab,
                         );
                     });
                     if let Some(path) = open_scene_path {
                         editor.chrome.load_scene_from_path(&path, scene);
+                    }
+                    if let Some(path) = instantiate_prefab {
+                        editor.chrome.instantiate_prefab(scene, &path);
                     }
                     ui.add_space(SPACE_SM);
                 });
@@ -634,5 +690,21 @@ fn draw_runtime_node_tree(
         for child in children {
             draw_runtime_node_tree(ui, editor, scene, child, filter, depth + 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asset_hint;
+
+    #[test]
+    fn asset_hint_reports_kind_and_size_on_disk() {
+        let hint = asset_hint("assets/scenes/terrain.scene.ron", true);
+        assert!(hint.starts_with("Scene · "), "{hint}");
+        assert!(hint.ends_with(" KB"), "{hint}");
+        assert_eq!(asset_hint("missing/file.png", false), "Image · 0 KB");
+        assert_eq!(asset_hint("missing/shader.comp", false), "Shader · 0 KB");
+        assert_eq!(asset_hint("missing/model.glb", false), "glTF model · 0 KB");
+        assert_eq!(asset_hint("missing/data.ron", false), "RON data · 0 KB");
     }
 }
