@@ -1,0 +1,141 @@
+#version 460
+
+#include "frame_constants.glsl"
+#include "atmosphere_constants.glsl"
+#include "terrain_constants.glsl"
+#include "fog_fluid_constants.glsl"
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(set = 0, binding = 3) uniform sampler2D u_heightmap;
+layout(set = 0, binding = 4) uniform sampler3D u_prev_fog;
+layout(rgba16f, set = 0, binding = 5) writeonly uniform image3D o_next_fog;
+
+layout(push_constant) uniform FogFluidPush {
+    float time_sec;
+    float dt_sec;
+    float reset;
+    float _pad;
+    vec4 domain_origin; // xyz: world-space volume min (m)
+    vec4 domain_size;   // xyz: world-space volume extent (m)
+} pc;
+
+float hash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float noise3d(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+    float nx00 = mix(n000, n100, u.x);
+    float nx10 = mix(n010, n110, u.x);
+    float nx01 = mix(n001, n101, u.x);
+    float nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+vec3 fluid_wind(vec3 p_norm, float time_sec, float gust) {
+    float speed_scale = clamp(u_atmo.tuning_b.x, 0.2, 2.5);
+    float angle = 0.38 + 0.35 * sin(time_sec * 0.07) + 0.20 * sin(time_sec * 0.031 + 1.7);
+    float speed = (2.4 + 2.4 * gust) * speed_scale;
+    vec3 wind = vec3(cos(angle), 0.0, sin(angle)) * speed;
+    // Gentle divergence-free-ish curl swirl layered on the dominant wind.
+    wind += vec3(
+        sin(p_norm.z * 11.0 + time_sec * 0.21),
+        0.0,
+        cos(p_norm.x * 9.5 - time_sec * 0.17)
+    ) * 0.85;
+    return wind;
+}
+
+float sample_terrain_height(vec3 world_pos) {
+    float world_size = max(u_terrain.world_size_and_elevation.x, 1.0);
+    vec2 uv = clamp(world_pos.xz / world_size + 0.5, vec2(0.0), vec2(1.0));
+    return texture(u_heightmap, uv).r;
+}
+
+void main() {
+    ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+    if (any(greaterThanEqual(coord, FOG_FLUID_RES))) {
+        return;
+    }
+
+    vec3 domain_min = pc.domain_origin.xyz;
+    vec3 domain_extent = max(pc.domain_size.xyz, vec3(1.0));
+    vec3 uvw = (vec3(coord) + 0.5) / vec3(FOG_FLUID_RES);
+    vec3 p = domain_min + uvw * domain_extent;
+    float time_sec = pc.time_sec;
+    float dt = clamp(pc.dt_sec, 1e-4, 0.05);
+
+    float fog_scale = clamp(u_atmo.tuning_a.x, 0.0, 3.0);
+    float rain_f = clamp(u_atmo.weather_and_season.y, 0.0, 1.0);
+    float snow_f = clamp(u_atmo.weather_and_season.z, 0.0, 1.0);
+    float precip = max(rain_f, snow_f);
+
+    float gust_n = noise3d(vec3(time_sec * 0.05, 1.7, time_sec * 0.03));
+    float gust = smoothstep(0.25, 0.85, gust_n);
+    vec3 wind = fluid_wind(uvw, time_sec, gust);
+
+    float ground;
+    if (u_terrain.clipmap_params.w > 0.5) {
+        float terrain_h = sample_terrain_height(p);
+        ground = smoothstep(0.0, 5.0, p.y - terrain_h);
+    } else {
+        // Isolated studio/lab: flat floor at y = 0.
+        ground = smoothstep(0.0, 1.5, p.y);
+    }
+
+    // Domain-relative source pattern so small lab volume and terrain share the solver.
+    vec2 drift = wind.xz * time_sec * 0.30 / domain_extent.xz;
+    vec3 nuv = vec3(uvw.x * 5.0, uvw.y * 2.5, uvw.z * 5.0) - vec3(drift.x, 0.0, drift.y);
+    float n1 = noise3d(nuv);
+    float n2 = noise3d(nuv * 2.1 + vec3(3.7, 1.1, 7.3));
+    float lab_mode = (domain_extent.x < 128.0) ? 1.0 : 0.0;
+    float patch_lo = mix(0.38, 0.20, lab_mode);
+    float patch_hi = mix(0.64, 0.50, lab_mode);
+    float mist_patch = smoothstep(patch_lo, patch_hi, n1 * 0.62 + n2 * 0.38);
+
+    float ny = clamp(uvw.y, 0.0, 1.0);
+    float env = smoothstep(0.035, 0.085, ny)
+        * exp(-max(ny - 0.09, 0.0) * 4.6)
+        * (1.0 - smoothstep(0.32, 0.58, ny));
+    float precip_mix = mix(mix(0.45, 0.95, precip), 1.0, lab_mode);
+    float target = env * mist_patch * ground * precip_mix * clamp(fog_scale, 0.0, 1.5);
+
+    float adv = 0.0;
+    if (pc.reset < 0.5) {
+        vec3 src_uvw = uvw - (wind * dt) / domain_extent;
+        if (all(greaterThanEqual(src_uvw, vec3(0.0))) && all(lessThanEqual(src_uvw, vec3(1.0)))) {
+            float pd = texture(u_prev_fog, src_uvw).r;
+            if (!isnan(pd) && !isinf(pd)) {
+                adv = clamp(pd, 0.0, 1.0) * exp(-dt * 0.18);
+            }
+        }
+    }
+
+    float dens;
+    if (pc.reset > 0.5) {
+        dens = target;
+    } else {
+        float relax = 1.0 - exp(-dt * 0.16);
+        dens = mix(adv, target, relax);
+    }
+
+    if (isnan(dens) || isinf(dens) || ground <= 0.001) {
+        dens = 0.0;
+    }
+    dens = clamp(dens, 0.0, 1.0);
+
+    imageStore(o_next_fog, coord, vec4(dens, 0.0, 0.0, 1.0));
+}

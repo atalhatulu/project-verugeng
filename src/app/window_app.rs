@@ -135,7 +135,8 @@ pub fn run_windowed(
             }
             crate::scene::presets::ScenePreset::ClothLab
             | crate::scene::presets::ScenePreset::EmptyScene
-            | crate::scene::presets::ScenePreset::FogLab => {
+            | crate::scene::presets::ScenePreset::FogLab
+            | crate::scene::presets::ScenePreset::FogFluidLab => {
                 scene.water_lab_mode = false;
                 scene.water_sim_enabled = water_sim_cli.unwrap_or(false);
             }

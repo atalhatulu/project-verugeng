@@ -3,6 +3,7 @@
 #include "frame_constants.glsl"
 #include "atmosphere_constants.glsl"
 #include "shadow_constants.glsl"
+#include "fog_fluid_constants.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -17,6 +18,12 @@ layout(std140, set = 0, binding = 8) uniform FroxelTerrainUniforms {
     vec4 detail_params;
 } u_terrain;
 layout(set = 0, binding = 9) uniform sampler2D u_heightmap;
+layout(set = 0, binding = 10) uniform sampler3D u_fog_fluid;
+
+layout(push_constant) uniform FroxelInjectPush {
+    vec4 domain_origin; // xyz: fluid fog volume min (m)
+    vec4 domain_size;   // xyz: fluid fog volume extent (m)
+} pc;
 
 const float FROXEL_NEAR = 1.0;
 const float FROXEL_FAR = 1200.0;
@@ -66,6 +73,10 @@ float noise3d(vec3 p) {
 }
 
 float sample_terrain_horizon_vis(vec3 world_pos, vec3 light_dir) {
+    // Isolated lab scenes have no mountain horizon occluder.
+    if (u_terrain.clipmap_params.w < 0.5) {
+        return 1.0;
+    }
     float horiz_len = length(light_dir.xz);
     if (horiz_len < 1e-4 || light_dir.y < 0.0) {
         return 0.0;
@@ -156,10 +167,19 @@ void main() {
     vec3 bank_p = world_pos * vec3(0.0032, 0.016, 0.0032) + drift * 0.010;
     float bank_n = noise3d(bank_p) * 0.65 + noise3d(bank_p * 2.1 - vec3(1.7, 0.4, 3.1)) * 0.35;
     float bank_mod = mix(0.18, 1.55, smoothstep(0.28, 0.78, bank_n));
-    float valley_dist = smoothstep(75.0, 260.0, dist);
-    float valley_mist = 0.0019 * valley_dist * exp(-max(fog_y - 195.0, 0.0) * 0.014) * bank_mod;
+    float valley_dist = smoothstep(1.5, 14.0, dist);
+    vec3 fluid_uvw = (world_pos - pc.domain_origin.xyz) / max(pc.domain_size.xyz, vec3(1.0));
+    float fluid_density = 0.0;
+    if (all(greaterThanEqual(fluid_uvw, vec3(0.0))) && all(lessThanEqual(fluid_uvw, vec3(1.0)))) {
+        fluid_density = clamp(texture(u_fog_fluid, fluid_uvw).r, 0.0, 1.0);
+    }
+    // Fluid-advected valley/lake mist drives the bulk motion; procedural noise adds fine wisps.
+    // Small lab volumes need a much larger extinction per metre to read over short view paths.
+    float mist_coeff = mix(0.250, 0.0032, smoothstep(128.0, 512.0, pc.domain_size.x));
+    float valley_mist = mist_coeff * fluid_density * valley_dist * mix(0.55, 1.35, smoothstep(0.28, 0.78, bank_n));
     float air_haze = 0.00022 * exp(-max(fog_y - 180.0, 0.0) / 1700.0);
-    float density = valley_mist + air_haze;
+    // Lab volume reads directly from the fluid field (no far-valley distance gate).
+    float density = ((pc.domain_size.x < 128.0) ? (mist_coeff * fluid_density) : valley_mist) + air_haze;
 
     // 3D height-adaptive, domain-warped billowing mist plumes & peak-wrapping clouds.
     float rain_f = clamp(u_atmo.weather_and_season.y, 0.0, 1.0);

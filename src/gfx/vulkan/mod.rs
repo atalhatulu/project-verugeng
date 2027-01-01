@@ -368,6 +368,8 @@ impl VulkanRenderer {
             &shadow_ubos,
             shadows.csm_map.view,
             shadows.sampler,
+            post.froxel_integrated.view,
+            post.linear_sampler,
             context.wireframe_supported,
         )?;
         let fog_lab = FogLabPass::new(
@@ -1148,7 +1150,28 @@ impl VulkanRenderer {
                 vk::AccessFlags2::SHADER_SAMPLED_READ
                     | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
             );
-            self.post.record_gtao_and_froxels(device, cmd, frame_idx);
+            let (fluid_origin, fluid_size) = if scene.active_preset
+                == Some(crate::scene::presets::ScenePreset::FogFluidLab)
+            {
+                (
+                    [-32.0, -2.0, -32.0, 0.0],
+                    [64.0, 32.0, 64.0, 0.0],
+                )
+            } else {
+                (
+                    [-1024.0, 185.0, -1024.0, 0.0],
+                    [2048.0, 180.0, 2048.0, 0.0],
+                )
+            };
+            self.post.record_gtao_and_froxels(
+                device,
+                cmd,
+                frame_idx,
+                scene.elapsed_sec as f32,
+                dt_sec,
+                fluid_origin,
+                fluid_size,
+            );
             write_ts(7);
 
             // 4. Half-res clouds compute.

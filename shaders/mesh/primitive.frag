@@ -9,6 +9,7 @@ layout(location = 1) in vec3 v_world_normal;
 layout(location = 0) out vec4 o_color;
 
 layout(set = 0, binding = 8) uniform sampler2DArray u_csm;
+layout(set = 0, binding = 9) uniform sampler3D u_froxel_fog;
 
 layout(push_constant) uniform MeshPush {
     mat4 model;
@@ -121,6 +122,13 @@ void main() {
         float att = pow(clamp(1.0 - dist / rad, 0.0, 1.0), 2.0) * intensity / (1.0 + dist * dist * 0.08);
         color += albedo * u_shadow.point_lights_col_int[i].rgb * (ndl * att);
     }
+
+    // Apply 3D froxel volumetric fog (same accumulation as terrain/water/foliage).
+    vec2 screen_uv = gl_FragCoord.xy / max(u_frame.resolution_and_time.xy, vec2(1.0));
+    float view_dist = length(v_world_pos - u_frame.camera_pos_and_near.xyz);
+    float froxel_z = clamp(log(max(view_dist, 1.0)) / log(1200.0), 0.0, 1.0);
+    vec4 fog_vol = texture(u_froxel_fog, vec3(screen_uv, froxel_z));
+    color = color * fog_vol.a + fog_vol.rgb;
 
     if (output_srgb) {
         color = color / (color + vec3(1.0));

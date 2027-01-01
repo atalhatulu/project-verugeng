@@ -140,6 +140,8 @@ impl PrimitiveMeshSystem {
         shadow_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         csm_view: vk::ImageView,
         csm_sampler: vk::Sampler,
+        froxel_view: vk::ImageView,
+        post_sampler: vk::Sampler,
         wireframe_supported: bool,
     ) -> Result<Self, EngineError> {
         let (cv, ci) = build_cube();
@@ -156,7 +158,7 @@ impl PrimitiveMeshSystem {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 4,
+                descriptor_count: 8,
             },
         ];
         let pool = unsafe {
@@ -182,6 +184,11 @@ impl PrimitiveMeshSystem {
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(8)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(9)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
@@ -265,6 +272,10 @@ impl PrimitiveMeshSystem {
             .sampler(csm_sampler)
             .image_view(csm_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let froxel_info = [vk::DescriptorImageInfo::default()
+            .sampler(post_sampler)
+            .image_view(froxel_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         for i in 0..FRAMES_IN_FLIGHT {
             let f_info = [vk::DescriptorBufferInfo::default()
                 .buffer(frame_ubos[i].buffer)
@@ -290,6 +301,11 @@ impl PrimitiveMeshSystem {
                     .dst_binding(8)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(&csm_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(sets[i])
+                    .dst_binding(9)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&froxel_info),
                 vk::WriteDescriptorSet::default()
                     .dst_set(shadow_sets[i])
                     .dst_binding(7)

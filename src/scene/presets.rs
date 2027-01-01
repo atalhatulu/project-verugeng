@@ -15,6 +15,7 @@ pub enum ScenePreset {
     ClothLab,
     WaterfallLab,
     FogLab,
+    FogFluidLab,
 }
 
 impl ScenePreset {
@@ -26,6 +27,7 @@ impl ScenePreset {
             "cloth_lab" => Some(Self::ClothLab),
             "waterfall_lab" => Some(Self::WaterfallLab),
             "fog_lab" => Some(Self::FogLab),
+            "fog_fluid_lab" => Some(Self::FogFluidLab),
             _ => None,
         }
     }
@@ -38,6 +40,7 @@ impl ScenePreset {
             Self::ClothLab => "cloth_lab",
             Self::WaterfallLab => "waterfall_lab",
             Self::FogLab => "fog_lab",
+            Self::FogFluidLab => "fog_fluid_lab",
         }
     }
 
@@ -545,6 +548,70 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
             );
             log::info!("fog_lab (empty studio) initialized with 32x16x32 semi-Lagrangian fog");
         }
+        ScenePreset::FogFluidLab => {
+            reset_empty_studio(scene);
+            scene.environment_mode = EnvironmentMode::Procedural;
+            scene.show_terrain = false;
+            scene.show_foliage = false;
+            scene.water_sim_enabled = false;
+            scene.water_lab_mode = false;
+            scene.tuning.fog_density_scale = 1.35;
+            scene.set_time_of_day(17.4);
+            scene.set_weather_immediate(crate::scene::world::WeatherPreset::Clear);
+            if scene.elapsed_sec < 1.0 {
+                scene.elapsed_sec = 1.0;
+            }
+
+            let sky = scene
+                .runtime
+                .create_entity("Sun & Sky", None, TransformData::default());
+            scene
+                .runtime
+                .set_feature(sky, Some(SceneFeature::SunAndSky));
+            let fog = scene
+                .runtime
+                .create_entity("Volumetric Fog", None, TransformData::default());
+            scene
+                .runtime
+                .set_feature(fog, Some(SceneFeature::VolumetricFog));
+
+            let floor = scene.runtime.create_entity(
+                "lab_floor",
+                None,
+                TransformData {
+                    position: [0.0, 0.0, 0.0],
+                    rotation_deg: [0.0; 3],
+                    scale: [48.0, 1.0, 48.0],
+                },
+            );
+            scene.runtime.set_mesh(floor, Some(PrimitiveKind::Plane));
+
+            for (name, pos, scale) in [
+                ("lab_block_a", [-4.0_f32, 1.2, 0.0], [2.0_f32, 2.4, 2.0]),
+                ("lab_block_b", [3.0_f32, 1.6, 2.0], [1.6, 3.2, 1.6]),
+                ("lab_pillar", [-2.5_f32, 1.5, -4.0], [1.2, 3.0, 1.2]),
+            ] {
+                let block = scene.runtime.create_entity(
+                    name,
+                    None,
+                    TransformData {
+                        position: pos,
+                        rotation_deg: [0.0; 3],
+                        scale,
+                    },
+                );
+                scene.runtime.set_mesh(block, Some(PrimitiveKind::Cube));
+            }
+
+            frame_camera(
+                scene,
+                glam::Vec3::new(10.0, 3.6, 14.0),
+                glam::Vec3::new(0.0, 2.0, 0.0),
+            );
+            log::info!(
+                "fog_fluid_lab initialized: 64x32x64 m fluid volume, 128x32x128 grid, ground y=0"
+            );
+        }
     }
     if !matches!(preset, ScenePreset::EmptyScene) {
         scene.camera_rig.clear();
@@ -577,6 +644,12 @@ mod tests {
 
         let es = vec!["verugeng".into(), "--scene=empty_scene".into()];
         assert_eq!(ScenePreset::parse_cli_args(&es), Some(ScenePreset::EmptyScene));
+
+        let ff = vec!["verugeng".into(), "--scene=fog_fluid_lab".into()];
+        assert_eq!(
+            ScenePreset::parse_cli_args(&ff),
+            Some(ScenePreset::FogFluidLab)
+        );
 
         let bad = vec!["verugeng".into(), "--scene=unknown".into()];
         assert_eq!(ScenePreset::parse_cli_args(&bad), None);

@@ -37,6 +37,26 @@ const FROXEL_INTEGRATE_SPV: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/shaders/post/froxel_integrate.comp.spv"
 ));
+const FOG_FLUID_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/sim/fog_fluid.comp.spv"));
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FogFluidPush {
+    time_sec: f32,
+    dt_sec: f32,
+    reset: f32,
+    _pad: f32,
+    domain_origin: [f32; 4],
+    domain_size: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FroxelInjectPush {
+    domain_origin: [f32; 4],
+    domain_size: [f32; 4],
+}
 const TAA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/post/taa.comp.spv"));
 const EXP_HIST_SPV: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
@@ -67,6 +87,7 @@ pub struct PostProcessSystem {
     pub froxel_curr: GpuImage,
     pub froxel_raw: [GpuImage; 2],
     pub froxel_integrated: GpuImage,
+    pub fog_fluid: [GpuImage; 2],
     pub taa_history: [GpuImage; 2],
     pub bloom_chain: GpuImage,
     pub dof_bokeh: GpuImage,
@@ -105,6 +126,11 @@ pub struct PostProcessSystem {
     froxel_int_pipe_layout: vk::PipelineLayout,
     froxel_int_pipe: vk::Pipeline,
     froxel_int_sets: [vk::DescriptorSet; 2],
+
+    fog_fluid_layout: vk::DescriptorSetLayout,
+    fog_fluid_pipe_layout: vk::PipelineLayout,
+    fog_fluid_pipe: vk::Pipeline,
+    fog_fluid_sets: [[vk::DescriptorSet; 2]; FRAMES_IN_FLIGHT],
 
     taa_layout: vk::DescriptorSetLayout,
     taa_pipe_layout: vk::PipelineLayout,
@@ -147,6 +173,10 @@ pub struct PostProcessSystem {
     froxel_curr_initialized: std::cell::Cell<bool>,
     froxel_raw_initialized: std::cell::Cell<[bool; 2]>,
     froxel_int_initialized: std::cell::Cell<bool>,
+    fog_fluid_ping: std::cell::Cell<usize>,
+    fog_fluid_layouts: std::cell::Cell<[vk::ImageLayout; 2]>,
+    fog_fluid_initialized: std::cell::Cell<bool>,
+    fog_fluid_domain: std::cell::Cell<[[f32; 4]; 2]>,
     dof_bokeh_initialized: bool,
     hdr_format: vk::Format,
 }
@@ -191,6 +221,7 @@ impl PostProcessSystem {
         let (ao_raw, ao_blur) = create_ao_images(device, allocator, budget, half)?;
         let (froxel_max_depth, froxel_curr, froxel_raw, froxel_integrated) =
             create_froxel_images(device, allocator, budget)?;
+        let fog_fluid = create_fog_fluid_images(device, allocator, budget)?;
         let taa_history = create_taa_images(device, allocator, budget, extent, hdr_format)?;
         let bloom_chain = create_bloom_image(device, allocator, budget, half, hdr_format)?;
         let dof_bokeh = create_dof_bokeh_image(device, allocator, budget, half)?;
@@ -282,11 +313,36 @@ impl PostProcessSystem {
                 b_ubo(7),
                 b_ubo(8),
                 b_samp(9),
+                b_samp(10),
             ],
         )?;
-        let froxel_inj_pipe_layout = create_pipe_layout(device, froxel_inj_layout, &[])?;
+        let froxel_inj_pipe_layout = create_pipe_layout(
+            device,
+            froxel_inj_layout,
+            &[vk::PushConstantRange {
+                stage_flags: vk::ShaderStageFlags::COMPUTE,
+                offset: 0,
+                size: std::mem::size_of::<FroxelInjectPush>() as u32,
+            }],
+        )?;
         let froxel_inj_pipe =
             create_compute_pipeline(device, froxel_inj_pipe_layout, FROXEL_INJECT_SPV)?;
+
+        let fog_fluid_layout = create_layout(
+            device,
+            &[b_ubo(0), b_ubo(1), b_ubo(2), b_samp(3), b_samp(4), b_store(5)],
+        )?;
+        let fog_fluid_pipe_layout = create_pipe_layout(
+            device,
+            fog_fluid_layout,
+            &[vk::PushConstantRange {
+                stage_flags: vk::ShaderStageFlags::COMPUTE,
+                offset: 0,
+                size: std::mem::size_of::<FogFluidPush>() as u32,
+            }],
+        )?;
+        let fog_fluid_pipe =
+            create_compute_pipeline(device, fog_fluid_pipe_layout, FOG_FLUID_SPV)?;
 
         let froxel_temp_layout =
             create_layout(device, &[b_ubo(0), b_store(1), b_samp(2), b_store(3)])?;
@@ -383,6 +439,12 @@ impl PostProcessSystem {
             alloc_set(device, pool, froxel_int_layout)?,
             alloc_set(device, pool, froxel_int_layout)?,
         ];
+        let mut fog_fluid_sets = [[vk::DescriptorSet::null(); 2]; FRAMES_IN_FLIGHT];
+        for frame_sets in &mut fog_fluid_sets {
+            for set in frame_sets.iter_mut() {
+                *set = alloc_set(device, pool, fog_fluid_layout)?;
+            }
+        }
         let taa_sets = [
             [
                 alloc_set(device, pool, taa_layout)?,
@@ -436,6 +498,7 @@ impl PostProcessSystem {
             froxel_curr,
             froxel_raw,
             froxel_integrated,
+            fog_fluid,
             taa_history,
             bloom_chain,
             dof_bokeh,
@@ -467,6 +530,10 @@ impl PostProcessSystem {
             froxel_int_pipe_layout,
             froxel_int_pipe,
             froxel_int_sets,
+            fog_fluid_layout,
+            fog_fluid_pipe_layout,
+            fog_fluid_pipe,
+            fog_fluid_sets,
             taa_layout,
             taa_pipe_layout,
             taa_pipe,
@@ -502,6 +569,13 @@ impl PostProcessSystem {
             froxel_curr_initialized: std::cell::Cell::new(false),
             froxel_raw_initialized: std::cell::Cell::new([false, false]),
             froxel_int_initialized: std::cell::Cell::new(false),
+            fog_fluid_ping: std::cell::Cell::new(0),
+            fog_fluid_layouts: std::cell::Cell::new([
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::UNDEFINED,
+            ]),
+            fog_fluid_initialized: std::cell::Cell::new(false),
+            fog_fluid_domain: std::cell::Cell::new([[0.0; 4]; 2]),
             dof_bokeh_initialized: false,
             hdr_format,
         };
@@ -621,6 +695,7 @@ impl PostProcessSystem {
         let frox_raw_samp_0 = [img_samp(self.linear_sampler, self.froxel_raw[0].view)];
         let frox_raw_samp_1 = [img_samp(self.linear_sampler, self.froxel_raw[1].view)];
         let frox_int_store = [img_store(self.froxel_integrated.view)];
+        let fog_fluid_samp_0 = [img_samp(self.linear_sampler, self.fog_fluid[0].view)];
         let trans_samp = [img_samp(sky_sampler, transmittance_view)];
         let sky_samp = [img_samp(sky_sampler, sky_view_view)];
         let csm_samp = [img_samp(csm_sampler, csm_view)];
@@ -652,6 +727,7 @@ impl PostProcessSystem {
                 w_ubo(self.froxel_inj_sets[i], 7, &s_buf),
                 w_ubo(self.froxel_inj_sets[i], 8, &t_buf),
                 w_samp(self.froxel_inj_sets[i], 9, &hmap_samp),
+                w_samp(self.froxel_inj_sets[i], 10, &fog_fluid_samp_0),
                 w_ubo(self.exp_adapt_sets[i], 0, &f_buf),
                 w_ssbo(self.exp_adapt_sets[i], 1, &hist_ssbo),
                 w_ssbo(self.exp_adapt_sets[i], 2, &exp_ssbo),
@@ -660,6 +736,21 @@ impl PostProcessSystem {
                 w_ssbo(self.dof_af_sets[i], 2, &dof_ssbo),
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
+
+            for ping in 0..2 {
+                let prev_idx = 1 - ping;
+                let prev_samp = [img_samp(self.linear_sampler, self.fog_fluid[prev_idx].view)];
+                let dst_store = [img_store(self.fog_fluid[ping].view)];
+                let sim_writes = [
+                    w_ubo(self.fog_fluid_sets[i][ping], 0, &f_buf),
+                    w_ubo(self.fog_fluid_sets[i][ping], 1, &a_buf),
+                    w_ubo(self.fog_fluid_sets[i][ping], 2, &t_buf),
+                    w_samp(self.fog_fluid_sets[i][ping], 3, &hmap_samp),
+                    w_samp(self.fog_fluid_sets[i][ping], 4, &prev_samp),
+                    w_store(self.fog_fluid_sets[i][ping], 5, &dst_store),
+                ];
+                unsafe { device.update_descriptor_sets(&sim_writes, &[]) };
+            }
 
             for (ping, &temp_set) in self.froxel_temp_sets[i].iter().enumerate() {
                 let (dst_store, hist_samp) = if ping == 0 {
@@ -761,10 +852,14 @@ impl PostProcessSystem {
     }
 
     pub fn record_gtao_and_froxels(
-        &self,
+        &mut self,
         device: &ash::Device,
         cmd: vk::CommandBuffer,
         frame_idx: usize,
+        time_sec: f32,
+        dt_sec: f32,
+        fluid_origin: [f32; 4],
+        fluid_size: [f32; 4],
     ) {
         let half = self.ao_raw.extent;
         cmd_image_barrier(
@@ -840,6 +935,117 @@ impl PostProcessSystem {
             vk::PipelineStageFlags2::FRAGMENT_SHADER,
             vk::AccessFlags2::SHADER_SAMPLED_READ,
         );
+
+        // Fluid fog pass: world-space semi-Lagrangian advection into the ping-pong volume.
+        let fluid_write = self.fog_fluid_ping.get();
+        let fluid_read = 1 - fluid_write;
+        let mut fluid_layouts = self.fog_fluid_layouts.get();
+        let domain_changed = self.fog_fluid_domain.get() != [fluid_origin, fluid_size];
+        let fluid_first = !self.fog_fluid_initialized.get() || domain_changed;
+        if fluid_layouts[fluid_read] != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+            let (src_stage, src_access) = if fluid_layouts[fluid_read] == vk::ImageLayout::UNDEFINED
+            {
+                (
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    vk::AccessFlags2::NONE,
+                )
+            } else {
+                (
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                )
+            };
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.fog_fluid[fluid_read].image,
+                vk::ImageAspectFlags::COLOR,
+                fluid_layouts[fluid_read],
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                src_stage,
+                src_access,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            );
+            fluid_layouts[fluid_read] = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        }
+        let write_old = fluid_layouts[fluid_write];
+        let (w_src_stage, w_src_access) = match write_old {
+            vk::ImageLayout::UNDEFINED => (
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+            ),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            ),
+            _ => (
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            ),
+        };
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.fog_fluid[fluid_write].image,
+            vk::ImageAspectFlags::COLOR,
+            write_old,
+            vk::ImageLayout::GENERAL,
+            w_src_stage,
+            w_src_access,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+        );
+        self.fog_fluid_domain.set([fluid_origin, fluid_size]);
+        let fluid_push = FogFluidPush {
+            time_sec,
+            dt_sec,
+            reset: if fluid_first { 1.0 } else { 0.0 },
+            _pad: 0.0,
+            domain_origin: fluid_origin,
+            domain_size: fluid_size,
+        };
+        unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.fog_fluid_pipe);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.fog_fluid_pipe_layout,
+                0,
+                &[self.fog_fluid_sets[frame_idx][fluid_write]],
+                &[],
+            );
+            device.cmd_push_constants(
+                cmd,
+                self.fog_fluid_pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&fluid_push),
+            );
+            device.cmd_dispatch(cmd, 32, 8, 32);
+        }
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.fog_fluid[fluid_write].image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+        );
+        fluid_layouts[fluid_write] = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        self.fog_fluid_layouts.set(fluid_layouts);
+        self.fog_fluid_ping.set(fluid_read);
+        self.fog_fluid_initialized.set(true);
+        let fluid_samp = [img_samp(
+            self.linear_sampler,
+            self.fog_fluid[fluid_write].view,
+        )];
+        let fluid_desc_write = [w_samp(self.froxel_inj_sets[frame_idx], 10, &fluid_samp)];
+        unsafe { device.update_descriptor_sets(&fluid_desc_write, &[]) };
 
         let ping = self.froxel_ping.get();
         let prev = 1 - ping;
@@ -931,8 +1137,19 @@ impl PostProcessSystem {
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_STORAGE_WRITE,
         );
+        let inject_push = FroxelInjectPush {
+            domain_origin: fluid_origin,
+            domain_size: fluid_size,
+        };
         unsafe {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.froxel_inj_pipe);
+            device.cmd_push_constants(
+                cmd,
+                self.froxel_inj_pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&inject_push),
+            );
             device.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -1501,6 +1718,10 @@ impl PostProcessSystem {
             device.destroy_pipeline_layout(self.froxel_temp_pipe_layout, None);
             device.destroy_descriptor_set_layout(self.froxel_temp_layout, None);
 
+            device.destroy_pipeline(self.fog_fluid_pipe, None);
+            device.destroy_pipeline_layout(self.fog_fluid_pipe_layout, None);
+            device.destroy_descriptor_set_layout(self.fog_fluid_layout, None);
+
             device.destroy_pipeline(self.froxel_inj_pipe, None);
             device.destroy_pipeline_layout(self.froxel_inj_pipe_layout, None);
             device.destroy_descriptor_set_layout(self.froxel_inj_layout, None);
@@ -1529,6 +1750,9 @@ impl PostProcessSystem {
             img.destroy(device, allocator, budget);
         }
         self.froxel_integrated.destroy(device, allocator, budget);
+        for img in &mut self.fog_fluid {
+            img.destroy(device, allocator, budget);
+        }
         for img in &mut self.froxel_raw {
             img.destroy(device, allocator, budget);
         }
@@ -1645,6 +1869,43 @@ fn create_froxel_images(
         VramCategory::AtmosphereAndClouds,
     )?;
     Ok((max_depth, curr, raw, integrated))
+}
+
+fn create_fog_fluid_images(
+    device: &ash::Device,
+    allocator: &mut Allocator,
+    budget: &mut VramBudgetTracker,
+) -> Result<[GpuImage; 2], EngineError> {
+    let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
+    let extent = vk::Extent3D {
+        width: 128,
+        height: 32,
+        depth: 128,
+    };
+    Ok([
+        GpuImage::new_3d(
+            device,
+            allocator,
+            budget,
+            "fog_fluid_0",
+            extent,
+            vk::Format::R16G16B16A16_SFLOAT,
+            usage,
+            vk::ImageAspectFlags::COLOR,
+            VramCategory::AtmosphereAndClouds,
+        )?,
+        GpuImage::new_3d(
+            device,
+            allocator,
+            budget,
+            "fog_fluid_1",
+            extent,
+            vk::Format::R16G16B16A16_SFLOAT,
+            usage,
+            vk::ImageAspectFlags::COLOR,
+            VramCategory::AtmosphereAndClouds,
+        )?,
+    ])
 }
 
 fn create_taa_images(
