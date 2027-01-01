@@ -546,6 +546,37 @@ impl PostProcessSystem {
         csm_view: vk::ImageView,
         csm_sampler: vk::Sampler,
     ) -> Result<(), EngineError> {
+        let half = half_extent(extent);
+        // Build every replacement target before destroying the ones in use: a failure at any step
+        // frees what was already built and leaves the post stack exactly as it was.
+        let (new_ao_raw, new_ao_blur) = create_ao_images(device, allocator, budget, half)?;
+        let mut new_taa_history =
+            match create_taa_images(device, allocator, budget, extent, self.hdr_format) {
+                Ok(images) => images,
+                Err(err) => {
+                    free_images(device, allocator, budget, &mut [new_ao_raw, new_ao_blur]);
+                    return Err(err);
+                }
+            };
+        let new_bloom_chain =
+            match create_bloom_image(device, allocator, budget, half, self.hdr_format) {
+                Ok(image) => image,
+                Err(err) => {
+                    free_images(device, allocator, budget, &mut new_taa_history);
+                    free_images(device, allocator, budget, &mut [new_ao_raw, new_ao_blur]);
+                    return Err(err);
+                }
+            };
+        let new_dof_bokeh = match create_dof_bokeh_image(device, allocator, budget, half) {
+            Ok(image) => image,
+            Err(err) => {
+                free_images(device, allocator, budget, &mut [new_bloom_chain]);
+                free_images(device, allocator, budget, &mut new_taa_history);
+                free_images(device, allocator, budget, &mut [new_ao_raw, new_ao_blur]);
+                return Err(err);
+            }
+        };
+
         self.dof_bokeh.destroy(device, allocator, budget);
         self.bloom_chain.destroy(device, allocator, budget);
         for img in &mut self.taa_history {
@@ -554,13 +585,11 @@ impl PostProcessSystem {
         self.ao_blur.destroy(device, allocator, budget);
         self.ao_raw.destroy(device, allocator, budget);
 
-        let half = half_extent(extent);
-        let (ao_raw, ao_blur) = create_ao_images(device, allocator, budget, half)?;
-        self.ao_raw = ao_raw;
-        self.ao_blur = ao_blur;
-        self.taa_history = create_taa_images(device, allocator, budget, extent, self.hdr_format)?;
-        self.bloom_chain = create_bloom_image(device, allocator, budget, half, self.hdr_format)?;
-        self.dof_bokeh = create_dof_bokeh_image(device, allocator, budget, half)?;
+        self.ao_raw = new_ao_raw;
+        self.ao_blur = new_ao_blur;
+        self.taa_history = new_taa_history;
+        self.bloom_chain = new_bloom_chain;
+        self.dof_bokeh = new_dof_bokeh;
         self.taa_history_valid = false;
         self.froxel_history_valid.set(false);
         self.dof_bokeh_initialized = false;
@@ -1543,6 +1572,18 @@ fn half_extent(e: vk::Extent2D) -> vk::Extent2D {
     vk::Extent2D {
         width: (e.width / 2).max(1),
         height: (e.height / 2).max(1),
+    }
+}
+
+/// Destroys a partially built group of resized targets after a later allocation failed.
+fn free_images(
+    device: &ash::Device,
+    allocator: &mut Allocator,
+    budget: &mut VramBudgetTracker,
+    images: &mut [GpuImage],
+) {
+    for img in images {
+        img.destroy(device, allocator, budget);
     }
 }
 

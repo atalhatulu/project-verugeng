@@ -532,11 +532,14 @@ impl CloudSystem {
         sky_view_view: vk::ImageView,
         sky_sampler: vk::Sampler,
     ) -> Result<(), EngineError> {
+        let half = half_extent(extent);
+        // Build the new history before destroying the old one: a failure here leaves the cloud
+        // pass usable instead of holding destroyed images.
+        let new_history = create_cloud_history(device, allocator, budget, half)?;
         for img in &mut self.cloud_history {
             img.destroy(device, allocator, budget);
         }
-        let half = half_extent(extent);
-        self.cloud_history = create_cloud_history(device, allocator, budget, half)?;
+        self.cloud_history = new_history;
         self.write_idx = 0;
         self.history_valid = false;
         self.write_dynamic_descriptors(

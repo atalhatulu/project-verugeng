@@ -592,9 +592,11 @@ impl WaterSystem {
         weather_view: vk::ImageView,
         weather_sampler: vk::Sampler,
     ) -> Result<(), EngineError> {
+        // Build the replacement before destroying the one in use, so an allocation failure
+        // leaves the water pass intact instead of resized-and-empty.
+        let new_copy = create_scene_copy(device, allocator, budget, extent, self.hdr_format)?;
         self.scene_color_copy.destroy(device, allocator, budget);
-        self.scene_color_copy =
-            create_scene_copy(device, allocator, budget, extent, self.hdr_format)?;
+        self.scene_color_copy = new_copy;
         self.write_descriptors(
             device,
             frame_ubos,
