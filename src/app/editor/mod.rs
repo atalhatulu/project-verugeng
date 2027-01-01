@@ -776,6 +776,90 @@ impl EngineChromeState {
         }
     }
 
+    /// Scene files that can be dropped into the active document as prefab instances.
+    pub fn prefab_candidates(&self) -> Vec<String> {
+        let active = self
+            .active_tab()
+            .and_then(|t| t.path.clone())
+            .map(|p| p.trim_start_matches("./").to_string());
+        let mut out = Vec::new();
+        for dir in ["assets/prefabs", "assets/scenes"] {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.ends_with(".scene.ron") {
+                    continue;
+                }
+                let rel = format!("{dir}/{name}");
+                if active.as_deref() == Some(rel.as_str()) {
+                    continue; // never instance the document being edited into itself
+                }
+                out.push(rel);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Instances `prefab_path` as a sub-scene of the active document and reloads the runtime so
+    /// the prefab's entities show up immediately. The link stays live: saving writes a
+    /// `sub_scenes` entry, not a copy of the prefab's entities. Returns the new instance id.
+    pub fn instantiate_prefab(
+        &mut self,
+        scene: &mut SceneState,
+        prefab_path: &str,
+    ) -> Option<String> {
+        let disk_path = prefab_path.trim_start_matches("res://");
+        let raw = std::fs::read_to_string(disk_path).ok()?;
+        // Only link files that parse as a scene document.
+        SceneAsset::from_ron_str(&raw).ok()?;
+        let name = self
+            .active_tab()
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "untitled".into());
+        let mut doc = build_scene_asset(scene, &name, true);
+        let stem = Path::new(prefab_path)
+            .file_name()?
+            .to_string_lossy()
+            .replace(".scene.ron", "");
+        let mut n = 1usize;
+        let instance_id = loop {
+            let candidate = format!("{stem}_{n}");
+            if doc.sub_scenes.iter().all(|s| s.instance_id != candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        let pos = scene.camera.position + scene.camera.forward() * 6.0;
+        doc.sub_scenes.push(crate::scene::asset::SubSceneInstance {
+            instance_id: instance_id.clone(),
+            path: res_scene_path(prefab_path),
+            parent: None,
+            transform: TransformData {
+                position: pos.to_array(),
+                rotation_deg: [0.0; 3],
+                scale: [1.0; 3],
+            },
+            overrides: Vec::new(),
+        });
+        if scene.prefab_source.is_none() {
+            scene.prefab_source = Some(
+                self.active_tab()
+                    .and_then(|t| t.path.clone())
+                    .map(|p| res_scene_path(&p))
+                    .unwrap_or_else(|| format!("res://__editor_unsaved__/{name}.scene.ron")),
+            );
+        }
+        apply_asset_to_scene(scene, &doc);
+        self.push_log(format!("Instanced {prefab_path} as {instance_id}"));
+        Some(instance_id)
+    }
+
     pub fn load_scene_from_path(&mut self, path: &str, scene: &mut SceneState) {
         fn norm(p: &str) -> &str {
             p.trim_start_matches("./")
@@ -1441,6 +1525,51 @@ mod tests {
         assert_eq!(undone.runtime.door_is_open(door3), Some(false));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn instantiate_prefab_links_a_sub_scene_and_expands_it_in_the_runtime() {
+        let mut editor = EditorState::default();
+        let mut scene = SceneState::new(7);
+        let first = editor
+            .chrome
+            .instantiate_prefab(&mut scene, "tests/fixtures/door.scene.ron")
+            .expect("first instance");
+        assert_eq!(first, "door_1");
+        let door1 =
+            crate::scene::runtime::PersistentId::new(vec!["door_1".to_owned()], "door_body");
+        assert!(scene.runtime.handle_by_id(&door1).is_some());
+        assert_eq!(
+            scene.prefab_doc.as_ref().map(|d| d.sub_scenes.len()),
+            Some(1),
+            "the link lives in the document, not in flattened entities"
+        );
+        assert!(
+            scene
+                .runtime
+                .to_scene_asset("x".into(), None, None)
+                .entities
+                .iter()
+                .all(|e| !e.id.contains("door_1"))
+        );
+
+        let second = editor
+            .chrome
+            .instantiate_prefab(&mut scene, "tests/fixtures/door.scene.ron")
+            .expect("second instance");
+        assert_eq!(second, "door_2");
+        assert!(scene.runtime.handle_by_id(&door1).is_some());
+        let door2 =
+            crate::scene::runtime::PersistentId::new(vec!["door_2".to_owned()], "door_body");
+        assert!(scene.runtime.handle_by_id(&door2).is_some());
+        // The edited document round-trips both links.
+        let saved = build_scene_asset(&scene, "untitled", true);
+        let ids: Vec<&str> = saved
+            .sub_scenes
+            .iter()
+            .map(|s| s.instance_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["door_1", "door_2"]);
     }
 
     #[test]

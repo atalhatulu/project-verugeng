@@ -5,6 +5,7 @@ use crate::scene::asset::{
 };
 use crate::scene::runtime::{EntityHandle, PointLightState, SceneFeature};
 use crate::scene::world::SceneState;
+use std::path::Path;
 
 use super::EditorState;
 use super::theme::{
@@ -317,6 +318,7 @@ pub fn draw_create_node_modal(
 
     let mut close = false;
     let mut create_id: Option<&'static str> = None;
+    let mut create_prefab: Option<String> = None;
 
     let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -328,7 +330,7 @@ pub fn draw_create_node_modal(
     egui::Window::new("Create New Node")
         .collapsible(false)
         .resizable(false)
-        .fixed_size([640.0, 460.0])
+        .fixed_size([640.0, 500.0])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(
             egui::Frame::NONE
@@ -615,6 +617,36 @@ pub fn draw_create_node_modal(
 
             ui.add_space(SPACE_XS);
             ui.separator();
+            let prefabs = editor.chrome.prefab_candidates();
+            if !prefabs.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Prefab:")
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    egui::ScrollArea::horizontal()
+                        .id_salt("cnn_prefab_row")
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for path in &prefabs {
+                                    let label = Path::new(path)
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().replace(".scene.ron", ""))
+                                        .unwrap_or_else(|| path.clone());
+                                    if ui
+                                        .button(egui::RichText::new(label).size(11.0))
+                                        .on_hover_text(format!("Instance {path} as a sub-scene"))
+                                        .clicked()
+                                    {
+                                        create_prefab = Some(path.clone());
+                                    }
+                                }
+                            });
+                        });
+                });
+                ui.separator();
+            }
             ui.horizontal(|ui| {
                 if let Some(sel) = editor
                     .chrome
@@ -653,7 +685,10 @@ pub fn draw_create_node_modal(
             }
         });
 
-    if let Some(id) = create_id {
+    if let Some(path) = create_prefab {
+        editor.chrome.instantiate_prefab(scene, &path);
+        editor.chrome.add_node_menu_open = false;
+    } else if let Some(id) = create_id {
         spawn_node_template(editor, scene, id);
     } else if close {
         editor.chrome.add_node_menu_open = false;
