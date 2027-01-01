@@ -460,6 +460,12 @@ impl RuntimeScene {
             if !self.alive[i] {
                 continue;
             }
+            // Entities owned by a sub-scene instance (or its synthetic `__root__` node) live in
+            // the referenced prefab file; writing them here would duplicate them on reload and
+            // would bury the `sub_scenes` link that produced them.
+            if !self.ids[i].chain.is_empty() {
+                continue;
+            }
             let id = format_pid(&self.ids[i]);
             let parent = self.parents[i]
                 .filter(|&ph| self.is_alive(ph))
@@ -1342,6 +1348,28 @@ mod tests {
     const DOOR_RON: &str = include_str!("../../tests/fixtures/door.scene.ron");
     const BUTTON_RON: &str = include_str!("../../tests/fixtures/button.scene.ron");
     const ROOM_RON: &str = include_str!("../../tests/fixtures/room.scene.ron");
+
+    #[test]
+    fn to_scene_asset_writes_only_root_entities_for_prefab_scenes() {
+        let src = MemSource::new(&[
+            ("res://assets/scenes/door.scene.ron", DOOR_RON),
+            ("res://assets/scenes/button.scene.ron", BUTTON_RON),
+            ("res://assets/scenes/room.scene.ron", ROOM_RON),
+        ]);
+        let scene = RuntimeScene::load_root("res://assets/scenes/room.scene.ron", &src).unwrap();
+        let door_pid = PersistentId::new(vec!["main_door".to_owned()], "door_body");
+        assert!(
+            scene.handle_by_id(&door_pid).is_some(),
+            "prefab entity must exist in the expanded runtime"
+        );
+        let asset = scene.to_scene_asset("Room".into(), None, None);
+        let ids: Vec<&str> = asset.entities.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["room_light"],
+            "instance-owned entities would duplicate on reload and must stay in the prefab file"
+        );
+    }
 
     #[test]
     fn loads_nested_scenes_without_id_collisions_and_keeps_environment_separate() {

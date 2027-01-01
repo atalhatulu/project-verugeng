@@ -570,6 +570,13 @@ pub struct SceneState {
     pub snow_intensity: f32,
     pub ground_wetness: f32,
     pub runtime: crate::scene::runtime::RuntimeScene,
+    /// Document parts that the runtime cannot rebuild from its own tables (sub-scene prefab
+    /// instances, connections, exposed ports) captured when a scene file was opened, so that
+    /// saving an edited scene keeps its prefab structure instead of flattening it.
+    pub prefab_doc: Option<Box<crate::scene::asset::SceneAsset>>,
+    /// `res://` path of the file `prefab_doc` came from; sub-scene `path` entries resolve
+    /// relative to the project root, not to this file, but it anchors reloads/diagnostics.
+    pub prefab_source: Option<String>,
     pub point_lights_enabled: bool,
     pub hovered_light: Option<crate::scene::runtime::EntityHandle>,
     pub held_light: Option<crate::scene::runtime::EntityHandle>,
@@ -652,6 +659,8 @@ impl SceneState {
             snow_intensity: 0.0,
             ground_wetness: 0.0,
             runtime: crate::scene::runtime::RuntimeScene::default(),
+            prefab_doc: None,
+            prefab_source: None,
             point_lights_enabled: true,
             hovered_light: None,
             held_light: None,

@@ -274,8 +274,67 @@ pub fn build_scene_asset(scene: &SceneState, name: &str, include_camera: bool) -
             .runtime
             .to_scene_asset(name.to_string(), terrain_section_from_scene(scene), cam_tr);
     asset.environment = Some(environment_from_scene(scene));
-    // Editor currently owns only runtime tables; sub-scenes/connections are flattened on save.
+    // The runtime only owns the root entity tables. Prefab instances, connections and exposed
+    // ports are document-level and are carried over from the opened file unchanged, otherwise
+    // saving an edited scene would flatten every prefab into loose root entities.
+    if let Some(doc) = scene.prefab_doc.as_deref() {
+        asset.exposed = doc.exposed.clone();
+        asset.exposed_signals = doc.exposed_signals.clone();
+        asset.exposed_slots = doc.exposed_slots.clone();
+        asset.sub_scenes = doc.sub_scenes.clone();
+        asset.connections = doc.connections.clone();
+    }
     asset
+}
+
+/// `res://` form of a filesystem scene path (`assets/scenes/x.scene.ron` -> `res://...`).
+pub fn res_scene_path(path: &str) -> String {
+    if path.starts_with("res://") {
+        path.to_string()
+    } else {
+        format!("res://{}", path.trim_start_matches("./"))
+    }
+}
+
+/// Serves the in-memory document for the root scene and the filesystem for its sub-scenes, so a
+/// document with prefab instances expands against real prefab files without losing unsaved root
+/// edits (undo/redo snapshots go through this too).
+struct DocumentSource {
+    root: String,
+    root_ron: String,
+    disk: crate::scene::runtime::FsSceneSource,
+}
+
+impl crate::scene::runtime::SceneSource for DocumentSource {
+    fn load_ron(&self, path: &str) -> Result<String, crate::scene::runtime::SceneError> {
+        if path == self.root {
+            return Ok(self.root_ron.clone());
+        }
+        self.disk.load_ron(path)
+    }
+}
+
+fn runtime_from_document(
+    asset: &SceneAsset,
+    root: Option<&str>,
+) -> Result<crate::scene::runtime::RuntimeScene, String> {
+    if asset.sub_scenes.is_empty() {
+        return crate::scene::runtime::RuntimeScene::from_asset(asset).map_err(|e| e.to_string());
+    }
+    let Some(root) = root else {
+        return Err(format!(
+            "scene `{}` has {} prefab instance(s) but no source path; prefabs are skipped",
+            asset.name,
+            asset.sub_scenes.len()
+        ));
+    };
+    let root_ron = asset.to_ron_string().map_err(|e| e.to_string())?;
+    let source = DocumentSource {
+        root: root.to_string(),
+        root_ron,
+        disk: crate::scene::runtime::FsSceneSource::new("."),
+    };
+    crate::scene::runtime::RuntimeScene::load_root(root, &source).map_err(|e| e.to_string())
 }
 
 /// Captures a document snapshot used for undo/redo/dirty comparison (camera excluded).
@@ -303,11 +362,17 @@ pub fn apply_asset_to_scene(scene: &mut SceneState, asset: &SceneAsset) {
         scene.terrain.water_level_m = t.water_level_m;
         scene.terrain.static_erosion_iterations = t.static_erosion_iterations;
     }
-    match RuntimeScene::from_asset(asset) {
+    if asset.sub_scenes.is_empty() {
+        scene.prefab_doc = None;
+        scene.prefab_source = None;
+    } else {
+        scene.prefab_doc = Some(Box::new(asset.clone()));
+    }
+    match runtime_from_document(asset, scene.prefab_source.as_deref()) {
         Ok(rt) => scene.runtime = rt,
         Err(err) => {
             log::warn!("scene asset has invalid runtime references: {err}");
-            scene.runtime = RuntimeScene::default();
+            scene.runtime = RuntimeScene::from_asset(asset).unwrap_or_default();
         }
     }
     scene.hovered_light = None;
@@ -753,6 +818,11 @@ impl EngineChromeState {
             .as_ref()
             .map(|e| e.mode)
             .unwrap_or(EnvironmentMode::Procedural);
+        if asset.sub_scenes.is_empty() {
+            scene.prefab_source = None;
+        } else {
+            scene.prefab_source = Some(res_scene_path(path));
+        }
         apply_asset_to_scene(scene, &asset);
         if let Some(preset) = crate::scene::presets::ScenePreset::from_name(&asset.name) {
             scene.active_preset = Some(preset);
@@ -1272,6 +1342,105 @@ mod tests {
         assert_eq!(parse_hhmm("24:00"), None);
         assert_eq!(parse_hhmm("25:00"), None);
         assert_eq!(parse_hhmm("abc"), None);
+    }
+
+    #[test]
+    fn saving_a_scene_with_prefab_instances_keeps_links_and_expands_on_load() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = format!("target/verugeng_prefab_test_{nanos}");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(
+            "tests/fixtures/button.scene.ron",
+            format!("{dir}/button.scene.ron"),
+        )
+        .unwrap();
+        std::fs::copy(
+            "tests/fixtures/door.scene.ron",
+            format!("{dir}/door.scene.ron"),
+        )
+        .unwrap();
+        let room = format!(
+            r#"(
+            name: "PrefabRoom",
+            entities: [
+                (
+                    id: "room_light",
+                    name: "Ceiling Lamp",
+                    components: [
+                        Transform((position: (0.0, 3.0, 0.0))),
+                        PointLight(color: (1.0, 0.92, 0.8), intensity: 2.5),
+                    ],
+                ),
+            ],
+            sub_scenes: [
+                (instance_id: "main_door", path: "res://{dir}/door.scene.ron", transform: (position: (4.0, 0.0, 0.0))),
+                (instance_id: "wall_btn", path: "res://{dir}/button.scene.ron", transform: (position: (3.2, 0.0, 0.5))),
+            ],
+            connections: [
+                (source_id: "wall_btn/btn_switch", signal: "pressed", target_id: "main_door/door_body", slot: "open"),
+            ],
+        )"#
+        );
+        let room_path = format!("{dir}/room.scene.ron");
+        std::fs::write(&room_path, &room).unwrap();
+
+        let mut scene = SceneState::new(7);
+        let mut chrome = EngineChromeState::default();
+        chrome.load_scene_from_path(&room_path, &mut scene);
+
+        let door_pid =
+            crate::scene::runtime::PersistentId::new(vec!["main_door".to_owned()], "door_body");
+        let btn_pid =
+            crate::scene::runtime::PersistentId::new(vec!["wall_btn".to_owned()], "btn_switch");
+        let door_h = scene
+            .runtime
+            .handle_by_id(&door_pid)
+            .expect("door_body expanded from the prefab file");
+        assert_eq!(scene.runtime.door_is_open(door_h), Some(false));
+
+        // Saving an edited scene keeps the prefab structure instead of flattening it.
+        assert!(chrome.save_active_scene(&scene, None));
+        let saved_raw = std::fs::read_to_string(&room_path).unwrap();
+        let saved = SceneAsset::from_ron_str(&saved_raw).unwrap();
+        let ids: Vec<&str> = saved.entities.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["room_light"]);
+        assert_eq!(saved.sub_scenes.len(), 2);
+        assert_eq!(saved.connections.len(), 1);
+        assert_eq!(saved.connections[0].source_id, "wall_btn/btn_switch");
+
+        // Reopening the saved file expands both prefabs again and the connection still fires.
+        let mut reloaded = SceneState::new(7);
+        let mut chrome2 = EngineChromeState::default();
+        chrome2.load_scene_from_path(&room_path, &mut reloaded);
+        let btn = reloaded
+            .runtime
+            .handle_by_id(&btn_pid)
+            .expect("btn_switch after reload");
+        let door2 = reloaded
+            .runtime
+            .handle_by_id(&door_pid)
+            .expect("door_body after reload");
+        let mut queue = crate::scene::runtime::EventQueue::default();
+        queue.emit(btn, "pressed");
+        queue.flush(&mut reloaded.runtime);
+        assert_eq!(reloaded.runtime.door_is_open(door2), Some(true));
+
+        // Undo snapshots replay the same document loader: the root document comes from memory
+        // while prefab instances still resolve from their files.
+        let snapshot = capture_doc_asset(&reloaded, "PrefabRoom");
+        let mut undone = SceneState::new(7);
+        undone.prefab_source = reloaded.prefab_source.clone();
+        apply_asset_to_scene(&mut undone, &snapshot);
+        let door3 = undone
+            .runtime
+            .handle_by_id(&door_pid)
+            .expect("prefab expansion survives an undo snapshot replay");
+        assert_eq!(undone.runtime.door_is_open(door3), Some(false));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
