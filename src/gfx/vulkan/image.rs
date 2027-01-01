@@ -227,7 +227,12 @@ impl GpuImage {
             .map_err(|e| EngineError::Vulkan(format!("create_image `{name}` failed: {e}")))?;
 
         let requirements = unsafe { device.get_image_memory_requirements(image) };
-        budget.allocate(category, requirements.size)?;
+        if let Err(e) = budget.allocate(category, requirements.size) {
+            // Rejected by the VRAM budget: the image was already created, so destroy it
+            // instead of leaking a vkImage.
+            unsafe { device.destroy_image(image, None) };
+            return Err(e);
+        }
 
         let allocation = allocator
             .allocate(&AllocationCreateDesc {
@@ -278,48 +283,71 @@ impl GpuImage {
             }
         };
 
-        let mut layer_views = Vec::new();
-        if create_layer_views {
-            for layer in 0..array_layers {
-                let info = vk::ImageViewCreateInfo::default()
-                    .image(image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(format)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: aspect,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: layer,
-                        layer_count: 1,
-                    });
-                let lv = unsafe { device.create_image_view(&info, None) }.map_err(|e| {
-                    EngineError::Vulkan(format!(
-                        "create layer view {layer} for `{name}` failed: {e}"
-                    ))
-                })?;
-                layer_views.push(lv);
+        let mut layer_views: Vec<vk::ImageView> = Vec::new();
+        let mut mip_views: Vec<vk::ImageView> = Vec::new();
+        let views_result: Result<(), EngineError> = (|| {
+            if create_layer_views {
+                for layer in 0..array_layers {
+                    let info = vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: aspect,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: layer,
+                            layer_count: 1,
+                        });
+                    let lv = unsafe { device.create_image_view(&info, None) }.map_err(|e| {
+                        EngineError::Vulkan(format!(
+                            "create layer view {layer} for `{name}` failed: {e}"
+                        ))
+                    })?;
+                    layer_views.push(lv);
+                }
             }
-        }
 
-        let mut mip_views = Vec::new();
-        if create_mip_views {
-            for mip in 0..mip_levels {
-                let info = vk::ImageViewCreateInfo::default()
-                    .image(image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(format)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: aspect,
-                        base_mip_level: mip,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    });
-                let mv = unsafe { device.create_image_view(&info, None) }.map_err(|e| {
-                    EngineError::Vulkan(format!("create mip view {mip} for `{name}` failed: {e}"))
-                })?;
-                mip_views.push(mv);
+            if create_mip_views {
+                for mip in 0..mip_levels {
+                    let info = vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: aspect,
+                            base_mip_level: mip,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        });
+                    let mv = unsafe { device.create_image_view(&info, None) }.map_err(|e| {
+                        EngineError::Vulkan(format!(
+                            "create mip view {mip} for `{name}` failed: {e}"
+                        ))
+                    })?;
+                    mip_views.push(mv);
+                }
             }
+            Ok(())
+        })();
+
+        if let Err(e) = views_result {
+            // A view failed to create: tear down everything this call acquired so a failed
+            // image never leaks views, the image, its allocation or its budget entry.
+            unsafe {
+                for lv in layer_views.drain(..) {
+                    device.destroy_image_view(lv, None);
+                }
+                for mv in mip_views.drain(..) {
+                    device.destroy_image_view(mv, None);
+                }
+                device.destroy_image_view(view, None);
+                device.destroy_image(image, None);
+            }
+            let _ = allocator.free(allocation);
+            budget.release(category, requirements.size);
+            return Err(e);
         }
 
         Ok(Self {
