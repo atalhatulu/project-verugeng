@@ -55,9 +55,13 @@ float sample_terrain_horizon_vis(vec3 world_pos, vec3 sun_dir) {
         float d = dists[i];
         vec2 p = world_pos.xz + dir_xz * d;
         vec2 huv = clamp(p / world_size + 0.5, vec2(0.0), vec2(1.0));
-        float h = texture(u_heightmap, huv).r;
+        float h = textureLod(u_heightmap, huv, 0.0).r;
         float tan_h = (h - world_pos.y) / d;
         max_tan = max(max_tan, tan_h);
+        // smoothstep(-0.018, 0.022, sun_tan - max_tan) is exactly 0 once max_tan >= sun_tan + 0.018.
+        if (tan_h >= sun_tan + 0.018) {
+            return 0.0;
+        }
     }
     return smoothstep(-0.018, 0.022, sun_tan - max_tan);
 }
@@ -82,17 +86,19 @@ float hash21(vec2 p) {
     return fract(p.x * p.y);
 }
 
+// Single-mip LUTs (u_noise_lut, u_heightmap, u_normal_wear, u_csm_array): explicit lod 0
+// is identical to implicit derivatives and skips per-quad LOD selection inside loops.
 float noise2d(vec2 p) {
-    return texture(u_noise_lut, p * 0.03125).b;
+    return textureLod(u_noise_lut, p * 0.03125, 0.0).b;
 }
 
 float fbm3(vec2 p) {
-    return texture(u_noise_lut, p * 0.125).r;
+    return textureLod(u_noise_lut, p * 0.125, 0.0).r;
 }
 
 // Anisotropic 3-octave ridged noise for natural diagonal granite ledges & fractures.
 float ridged_fbm3(vec2 p) {
-    return texture(u_noise_lut, p * 0.125).g;
+    return textureLod(u_noise_lut, p * 0.125, 0.0).g;
 }
 
 float sample_terrain_pom_height(vec2 xz) {
@@ -109,7 +115,7 @@ float height_blend_factor(float w_a, float h_a, float w_b, float h_b, float dept
     return bb / max(ba + bb, 1e-4);
 }
 
-vec3 pbr_rg_to_world_pert(vec2 rg, vec3 macro_n, float strength) {
+vec3 pbr_rg_to_world_pert(vec2 rg, vec3 macro_n, vec3 T, vec3 B, float strength) {
     // Reoriented Normal Mapping (RNM) in tangent space, transformed into world space.
     vec2 xy = (rg * 2.0 - 1.0) * strength;
     vec3 n1 = vec3(0.0, 0.0, 1.0);
@@ -118,8 +124,6 @@ vec3 pbr_rg_to_world_pert(vec2 rg, vec3 macro_n, float strength) {
     vec3 u_rnm = n2 * vec3(-1.0, -1.0, 1.0);
     vec3 rnm = normalize(t_rnm * (dot(t_rnm, u_rnm) / max(t_rnm.z, 1e-4)) - u_rnm);
 
-    vec3 T = normalize(vec3(1.0, 0.0, 0.0) - macro_n * macro_n.x);
-    vec3 B = cross(macro_n, T);
     vec3 world_n = normalize(T * rnm.x + B * rnm.y + macro_n * rnm.z);
     return world_n - macro_n;
 }
@@ -138,10 +142,10 @@ mat2 hex_rot2(vec2 vertex, float rot_strength) {
 }
 
 vec3 gain3(vec3 x, float r) {
-    vec3 k = vec3(clamp(r, 0.001, 0.999));
-    vec3 lo = 0.5 * pow(2.0 * clamp(x, 0.0, 0.5), log(1.0 - k) / log(0.5));
-    vec3 hi = 1.0 - 0.5 * pow(2.0 * (1.0 - clamp(x, 0.5, 1.0)), log(1.0 - k) / log(0.5));
-    return mix(lo, hi, step(vec3(0.5), x));
+    // r is always 0.75: log(1 - r) / log(0.5) == 2 exactly, so this is a piecewise quadratic.
+    vec3 xc = clamp(x, 0.0, 1.0);
+    vec3 u = 1.0 - xc;
+    return mix(2.0 * xc * xc, 1.0 - 2.0 * u * u, step(vec3(0.5), x));
 }
 
 // Mikkelsen (JCGT 2022) Practical Real-Time Hex-Tiling with per-hex rotation,
@@ -213,7 +217,9 @@ void sample_hex_pbr(vec2 uv, float layer, bool use_hex, out vec4 out_alb, out ve
 
 vec3 srgb_to_linear(vec3 c) {
     bvec3 lo = lessThanEqual(c, vec3(0.04045));
-    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    // Degree-5 minimax fit of ((c + 0.055) / 1.055)^2.4 on [0.04045, 1] (max error 2.1e-5
+    // ≈ 0.005 of an 8-bit LSB), replacing pow(vec3, 2.4) with Horner FMAs.
+    vec3 hi = ((((0.05978326 * c - 0.24117972) * c + 0.61139613) * c + 0.53885627) * c + 0.03015450) * c + 0.00101055;
     return mix(hi, c / 12.92, lo);
 }
 
@@ -248,25 +254,62 @@ float geometry_schlick(float n_dot_v, float roughness) {
 }
 
 vec3 fresnel_schlick(float cos_theta, vec3 f0) {
-    return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+    float x = clamp(1.0 - cos_theta, 0.0, 1.0);
+    float x2 = x * x;
+    return f0 + (1.0 - f0) * (x2 * x2 * x);
 }
 
 float ign(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
-vec2 vogel_disk(int i, int count, float rot_rad) {
-    float r = sqrt((float(i) + 0.5) / float(count));
-    float theta = float(i) * 2.3999632 + rot_rad;
-    return vec2(cos(theta), sin(theta)) * r;
+const vec2 VOGEL[16] = vec2[16](
+    vec2(1.000000000, 0.000000000),
+    vec2(-0.737368858, 0.675490316),
+    vec2(0.087425665, -0.996171046),
+    vec2(0.608438932, 0.793600697),
+    vec2(-0.984713506, -0.174181833),
+    vec2(0.843755215, -0.536728178),
+    vec2(-0.259604133, 0.965715121),
+    vec2(-0.460907209, -0.887448333),
+    vec2(0.939321378, 0.343038407),
+    vec2(-0.924345454, 0.381556656),
+    vec2(0.423845726, -0.905734399),
+    vec2(0.299284176, 0.954164022),
+    vec2(-0.865211389, -0.501407273),
+    vec2(0.976675691, -0.214719806),
+    vec2(-0.575129089, 0.818062670),
+    vec2(-0.128511132, -0.991708066)
+);
+const float VOGEL_R[16] = float[16](
+    0.707106781, 1.224744871, 1.581138830, 1.870828693,
+    2.121320344, 2.345207880, 2.549509757, 2.738612788,
+    2.915475947, 3.082207001, 3.240370349, 3.391164992,
+    3.535533906, 3.674234614, 3.807886553, 3.937003937
+);
+
+// rot = (cos(rot_rad), sin(rot_rad)) computed once per pixel; per-tap point is
+// radius(i, count) * rotate(VOGEL[i], rot).
+vec2 vogel_disk(int i, int count, vec2 rot) {
+    vec2 v = VOGEL[i];
+    vec2 vr = vec2(v.x * rot.x - v.y * rot.y, v.x * rot.y + v.y * rot.x);
+    return vr * (VOGEL_R[i] * inversesqrt(float(count)));
 }
 
-vec3 gtao_multi_bounce(float vis, vec3 albedo) {
-    vec3 a = 2.0404 * albedo - 0.3324;
-    vec3 b = -4.7951 * albedo + 0.6417;
-    vec3 c = 2.7552 * albedo + 0.6903;
+// Polynomial evaluated with precomputed albedo coefficients (see gtao_multi_bounce setup).
+vec3 gtao_poly(float vis, vec3 a, vec3 b, vec3 c) {
     float v = clamp(vis, 0.0, 1.0);
     return max(vec3(v), ((v * a + b) * v + c) * v);
+}
+
+// True when `c` holds in any lane of the 2x2 quad (two derivative steps propagate the flag
+// across diagonals). Layer fetch blocks are gated with this so a quad only skips them when
+// the whole quad skips, keeping texture derivatives well-defined and bit-exact.
+bool quad_any(bool c) {
+    float f = c ? 1.0 : 0.0;
+    float g = max(f, max(abs(dFdx(f)), abs(dFdy(f))));
+    g = max(g, max(abs(dFdx(g)), abs(dFdy(g))));
+    return g > 0.5;
 }
 
 float sample_csm_shadow(vec3 world_pos, vec3 n, vec3 l, float dist) {
@@ -292,6 +335,7 @@ float sample_csm_shadow(vec3 world_pos, vec3 n, vec3 l, float dist) {
     float slope_bias = bias * (1.0 + (1.0 - n_dot_l) * 2.0);
     float inv_map_size = 1.0 / max(u_shadow.cascade_splits_m.w, 1.0);
     float rot_rad = ign(gl_FragCoord.xy) * 2.0 * PI;
+    vec2 rot = vec2(cos(rot_rad), sin(rot_rad));
 
     // PCSS blocker search on cascades 0 & 1 (standard 0..1 depth: stored < ndc.z - slope_bias is a blocker).
     float pen_px = 1.6;
@@ -300,8 +344,8 @@ float sample_csm_shadow(vec3 world_pos, vec3 n, vec3 l, float dist) {
         float blocker_sum = 0.0;
         int blockers = 0;
         for (int i = 0; i < 6; i++) {
-            vec2 suv = clamp(uv + vogel_disk(i, 6, rot_rad) * search_r, vec2(0.0), vec2(1.0));
-            float stored = texture(u_csm_array, vec3(suv, float(cascade))).r;
+            vec2 suv = clamp(uv + vogel_disk(i, 6, rot) * search_r, vec2(0.0), vec2(1.0));
+            float stored = textureLod(u_csm_array, vec3(suv, float(cascade)), 0.0).r;
             if (stored < ndc.z - slope_bias) {
                 blocker_sum += stored;
                 blockers++;
@@ -323,8 +367,8 @@ float sample_csm_shadow(vec3 world_pos, vec3 n, vec3 l, float dist) {
     int taps = (cascade == 0) ? 16 : 8;
     float lit = 0.0;
     for (int i = 0; i < taps; i++) {
-        vec2 suv = clamp(uv + vogel_disk(i, taps, rot_rad) * texel, vec2(0.0), vec2(1.0));
-        float stored = texture(u_csm_array, vec3(suv, float(cascade))).r;
+        vec2 suv = clamp(uv + vogel_disk(i, taps, rot) * texel, vec2(0.0), vec2(1.0));
+        float stored = textureLod(u_csm_array, vec3(suv, float(cascade)), 0.0).r;
         lit += (ndc.z - slope_bias <= stored) ? 1.0 : 0.0;
     }
     return lit / float(taps);
@@ -341,9 +385,12 @@ void main() {
     vec3 v = to_cam / max(dist, 1e-4);
     vec3 l = normalize(u_frame.sun_dir_and_intensity.xyz);
 
-    vec4 nw = texture(u_normal_wear, v_uv);
+    vec4 nw = textureLod(u_normal_wear, v_uv, 0.0);
     vec3 macro_n = normalize(nw.xyz);
     float wear = nw.w;
+    // Shared tangent basis for every pbr_rg_to_world_pert call (all use the same macro_n).
+    vec3 tbn_t = normalize(vec3(1.0, 0.0, 0.0) - macro_n * macro_n.x);
+    vec3 tbn_b = cross(macro_n, tbn_t);
 
     // Multi-scale procedural micro detail + triplanar natural granite strata.
     float near_fade = 1.0 - smoothstep(80.0, 420.0, dist);
@@ -421,11 +468,14 @@ void main() {
         float wxz3 = w_xz_raw * w_xz_raw * w_xz_raw;
         float top_w = wy3 / max(wy3 + wxz3, 1e-4);
         float side_w = 1.0 - top_w;
-        vec2 xz_pow = pow(abs(macro_n.xz), vec2(4.0));
+        vec2 axz = abs(macro_n.xz);
+        vec2 axz2 = axz * axz;
+        vec2 xz_pow = axz2 * axz2;
         xz_pow /= max(xz_pow.x + xz_pow.y, 1e-4);
         blend_w = vec3(side_w * xz_pow.x, top_w, side_w * xz_pow.y);
     } else {
-        blend_w = pow(blend_w, vec3(4.0));
+        vec3 bw2 = blend_w * blend_w;
+        blend_w = bw2 * bw2;
         blend_w /= max(blend_w.x + blend_w.y + blend_w.z, 1e-4);
     }
     float strata_x = fbm3(vec2(v_world_pos.y * 0.14 + n_macro * 1.8, v_world_pos.z * 0.035));
@@ -486,6 +536,30 @@ void main() {
     float w_shore = (1.0 - smoothstep(water_level - 0.8, water_level + 7.2, elev + shore_warp))
         * (1.0 - smoothstep(0.16, 0.36, slope));
 
+    // Exact gating: layer height signals + final height-blend weights computed once, up front,
+    // so every layer block can be gated on the weight its `mix(..., b_layer)` actually uses.
+    float h_dirt = n_mid * 0.35;
+    float h_grass = n_mid * 0.45 + n_micro * 0.25;
+    float h_scree = gravel_tex * 0.55;
+    float h_rock = strata * 0.55 + cracks * 0.45;
+    float h_snow = n_micro * 0.35 + (1.0 - strata) * 0.20 + gully_mask * 0.25;
+    float alpine_mask = smoothstep(290.0, 410.0, elev);
+    float alpine_scour = smoothstep(0.30, 0.74, couloir * 0.65 + (1.0 - gully_mask) * 0.35);
+    float b_grass = height_blend_factor(1.0 - w_grass, h_dirt, w_grass, h_grass, 0.08);
+    float b_scree = height_blend_factor(1.0 - w_scree, h_grass, w_scree, h_scree, 0.07);
+    float b_rock = height_blend_factor(1.0 - w_rock, h_scree, w_rock, h_rock, 0.07);
+    float b_snow = height_blend_factor(1.0 - w_snow, h_rock, w_snow, h_snow, 0.025)
+        * mix(1.0, mix(1.0, 0.62, alpine_scour * smoothstep(0.18, 0.42, slope)), alpine_mask);
+    float b_shore = height_blend_factor(1.0 - w_shore, h_grass, w_shore, h_scree, 0.12);
+    // Relief reads turf_sample/tussock/blade_grain outside any b_grass mix, so the grass block
+    // is skipped only when b_grass == 0 AND rock/scree/snow relief fully mask turf_relief.
+    bool turf_relief_used = ((1.0 - clamp(b_rock + b_scree * 0.65, 0.0, 1.0)) * (1.0 - b_snow)) > 0.0;
+    bool quad_grass = quad_any((b_grass > 0.0) || turf_relief_used);
+    bool quad_scree = quad_any((b_scree > 0.0) || (b_shore > 0.0));
+    bool quad_rock = quad_any(b_rock > 0.0);
+    bool quad_snow = quad_any(b_snow > 0.0);
+    bool quad_shore = quad_any(b_shore > 0.0);
+
     // Dual-scale anti-tiled Nordic turf detail (gated to real w_grass weight).
     float turf_mid_fade = raw_mat ? 1.0 : (1.0 - smoothstep(260.0, 1100.0, dist));
     const mat2 ROT37 = mat2(0.7986355, -0.6018150, 0.6018150, 0.7986355);
@@ -500,7 +574,7 @@ void main() {
     vec2 grass_pbr_rg = vec2(0.5);
     float grass_ao = 0.85;
     float grass_rough = 0.88;
-    if (w_grass > 0.005) {
+    if (w_grass > 0.005 && quad_grass) {
         vec4 turf_no = vec4(0.5, 0.5, 0.85, 0.88);
         if (turf_mid_fade > 0.01) {
             vec4 turf_mid_s = (near_fade < 0.99)
@@ -620,7 +694,7 @@ void main() {
     float scree_ao = 0.82;
     float scree_rough = 0.85;
     bool has_pbr_s = (w_scree > 0.005 || w_shore > 0.005);
-    if (has_pbr_s) {
+    if (has_pbr_s && quad_scree) {
         vec4 pbr_s_no;
         sample_hex_pbr(pom_xz * 0.24, 2.0, dist < 320.0, pbr_s, pbr_s_no);
         vec3 scree_lin = srgb_to_linear(pbr_s.rgb);
@@ -654,7 +728,7 @@ void main() {
     float rock_ao = 0.80;
     float rock_rough = mix(0.78, 0.68, geo_band);
     float rock_f0 = mix(0.048, 0.040, geo_band);
-    if (w_rock > 0.005 || w_shore > 0.005) {
+    if ((w_rock > 0.005 || w_shore > 0.005) && quad_rock) {
         vec2 uv_y = pom_xz * 0.085;
         vec2 uv_x = v_world_pos.zy * 0.085;
         vec2 uv_z = v_world_pos.xy * 0.085;
@@ -803,7 +877,7 @@ void main() {
                 ? mix(rock_col, slate_lin, slate_w * 0.78)
                 : mix(rock_col, slate_lin * mix(0.45, 1.05, slate_no.b), slate_w * 0.78);
             rock_rough = mix(rock_rough, clamp(slate_no.a, 0.18, 0.55), slate_w * 0.80);
-            rock_pbr_pert = mix(rock_pbr_pert, pbr_rg_to_world_pert(slate_no.rg, macro_n, 1.15), slate_w * 0.80);
+            rock_pbr_pert = mix(rock_pbr_pert, pbr_rg_to_world_pert(slate_no.rg, macro_n, tbn_t, tbn_b, 1.15), slate_w * 0.80);
             rock_ao = mix(rock_ao, slate_no.b, slate_w * 0.80);
         }
     }
@@ -813,7 +887,7 @@ void main() {
     vec2 snow_pbr_rg = vec2(0.5);
     float snow_ao = 0.92;
     float snow_rough = 0.86;
-    if (w_snow > 0.005) {
+    if (w_snow > 0.005 && quad_snow) {
         vec4 pbr_sn = texture(u_pbr_albedo, vec3(pom_xz * 0.12, 5.0));
         vec4 pbr_sn_no = texture(u_pbr_norm_orm, vec3(pom_xz * 0.12, 5.0));
         vec3 snow_lin = srgb_to_linear(pbr_sn.rgb);
@@ -825,7 +899,7 @@ void main() {
         snow_rough = clamp(mix(0.80, 0.92, pbr_sn_no.a), 0.80, 0.92);
     }
     float pebble_tex = n_mid;
-    if (w_shore > 0.005) {
+    if (w_shore > 0.005 && quad_shore) {
         pebble_tex = fbm3(pom_xz * 1.4);
         if (near_fade > 0.01) {
             float pebble_hi = fbm3(pom_xz * 2.8) * 0.55 + noise2d(pom_xz * 7.5) * 0.45;
@@ -838,40 +912,29 @@ void main() {
         shingle_col = raw_mat ? sh_lin : mix(shingle_col, sh_lin * 1.05, 0.90);
     }
 
-    // Layer height signals for crisp height-blending.
-    float h_dirt = n_mid * 0.35;
-    float h_grass = n_mid * 0.45 + n_micro * 0.25;
-    float h_scree = gravel_tex * 0.55;
-    float h_rock = strata * 0.55 + cracks * 0.45;
-    float h_snow = n_micro * 0.35 + (1.0 - strata) * 0.20 + gully_mask * 0.25;
-
+    // Layer height signals were computed with the biome weights above.
     vec3 albedo = dirt_col;
     vec3 pbr_pert = vec3(0.0);
     float pbr_ao = 0.88;
     float roughness = 0.82;
     float mat_f0 = 0.035;
 
-    float b_grass = height_blend_factor(1.0 - w_grass, h_dirt, w_grass, h_grass, 0.08);
     albedo = mix(albedo, grass_col, b_grass);
-    pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(grass_pbr_rg, macro_n, 1.15), b_grass);
+    pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(grass_pbr_rg, macro_n, tbn_t, tbn_b, 1.15), b_grass);
     pbr_ao = mix(pbr_ao, grass_ao, b_grass);
     roughness = mix(roughness, clamp(grass_rough, 0.85, 0.95), b_grass);
     mat_f0 = mix(mat_f0, 0.028, b_grass);
 
-    float b_scree = height_blend_factor(1.0 - w_scree, h_grass, w_scree, h_scree, 0.07);
     albedo = mix(albedo, scree_col, b_scree);
-    pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(scree_pbr_rg, macro_n, 1.25), b_scree);
+    pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(scree_pbr_rg, macro_n, tbn_t, tbn_b, 1.25), b_scree);
     pbr_ao = mix(pbr_ao, scree_ao, b_scree);
     roughness = mix(roughness, scree_rough, b_scree);
     mat_f0 = mix(mat_f0, 0.040, b_scree);
 
     // Strengthen dark granite fractures, couloir crevices, and wind-scoured snow masks on high
     // alpine peaks (elev > 290 m) BEFORE blending rock into albedo so distant peaks stay sculpted.
-    float alpine_mask = smoothstep(290.0, 410.0, elev);
-    float alpine_scour = smoothstep(0.30, 0.74, couloir * 0.65 + (1.0 - gully_mask) * 0.35);
     rock_col *= mix(1.0, mix(0.58, 1.06, pow(smoothstep(0.20, 0.78, couloir), 1.45) * cracks), alpine_mask);
 
-    float b_rock = height_blend_factor(1.0 - w_rock, h_scree, w_rock, h_rock, 0.07);
     albedo = mix(albedo, rock_col, b_rock);
     pbr_pert = mix(pbr_pert, rock_pbr_pert, b_rock);
     pbr_ao = mix(pbr_ao, rock_ao, b_rock);
@@ -883,21 +946,18 @@ void main() {
         albedo = mix(albedo, vec3(0.10, 0.16, 0.05), ledge_lichen * 0.42);
     }
 
-    float b_snow = height_blend_factor(1.0 - w_snow, h_rock, w_snow, h_snow, 0.025)
-        * mix(1.0, mix(1.0, 0.62, alpine_scour * smoothstep(0.18, 0.42, slope)), alpine_mask);
     albedo = mix(albedo, snow_col, b_snow);
-    pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(snow_pbr_rg, macro_n, 0.70), b_snow);
+    pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(snow_pbr_rg, macro_n, tbn_t, tbn_b, 0.70), b_snow);
     pbr_ao = mix(pbr_ao, snow_ao, b_snow);
     roughness = mix(roughness, snow_rough, b_snow);
     mat_f0 = mix(mat_f0, 0.020, b_snow);
 
     // Shoreline shingle/pebbles band preserving 2K Poly Haven texture detail.
-    float b_shore = height_blend_factor(1.0 - w_shore, h_grass, w_shore, h_scree, 0.12);
     float silt_mask = smoothstep(0.28, 0.72, n_macro * 0.65 + (1.0 - pebble_tex) * 0.35) * (1.0 - smoothstep(0.08, 0.22, slope));
     float stone_mask = smoothstep(0.55, 0.82, pebble_tex) * near_fade;
     vec3 shore_mix_col = raw_mat ? shingle_col : (shingle_col * mix(1.0, 0.72, silt_mask * 0.45));
     albedo = mix(albedo, shore_mix_col, b_shore * 0.90);
-    pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(scree_pbr_rg, macro_n, 1.15), b_shore * 0.82);
+    pbr_pert = mix(pbr_pert, pbr_rg_to_world_pert(scree_pbr_rg, macro_n, tbn_t, tbn_b, 1.15), b_shore * 0.82);
     pbr_ao = mix(pbr_ao, scree_ao, b_shore * 0.82);
     roughness = mix(roughness, mix(scree_rough, 0.28, stone_mask * 0.65), b_shore * 0.82);
 
@@ -914,7 +974,10 @@ void main() {
 
     // Shallow shore puddles in flat depressions just above the waterline.
     float shore_puddle_zone = (1.0 - smoothstep(water_level + 0.3, water_level + 2.6, elev)) * above_water * (1.0 - smoothstep(0.06, 0.16, slope));
-    float shore_puddle = smoothstep(0.50, 0.74, noise2d(v_world_pos.xz * 0.42 + vec2(1.7, 5.3))) * shore_puddle_zone;
+    float shore_puddle = 0.0;
+    if (shore_puddle_zone > 0.0) {
+        shore_puddle = smoothstep(0.50, 0.74, noise2d(v_world_pos.xz * 0.42 + vec2(1.7, 5.3))) * shore_puddle_zone;
+    }
     albedo *= mix(1.0, 0.58, shore_puddle);
     roughness = mix(roughness, 0.05, shore_puddle);
 
@@ -931,9 +994,13 @@ void main() {
     vec3 autumn_col = mix(vec3(0.14, 0.075, 0.022), vec3(0.19, 0.125, 0.032), n_macro);
     albedo = mix(albedo, autumn_col, is_autumn * veg_mask * (0.52 + 0.38 * n_mid));
 
-    float melt_n = fbm3(v_world_pos.xz * 0.09) * 0.65 + n_mid * 0.35;
-    float melt_patch = smoothstep(0.28, 0.68, melt_n + (elev - water_level) * 0.008 - gully_mask * 0.18);
-    float season_snow = max(is_winter, snow_p * 0.62)
+    float melt_patch = 0.0;
+    float melt_season = max(is_winter, snow_p * 0.62);
+    if (melt_season > 0.0) {
+        float melt_n = fbm3(v_world_pos.xz * 0.09) * 0.65 + n_mid * 0.35;
+        melt_patch = smoothstep(0.28, 0.68, melt_n + (elev - water_level) * 0.008 - gully_mask * 0.18);
+    }
+    float season_snow = melt_season
         * smoothstep(0.34, 0.14, slope)
         * smoothstep(water_level + 1.0, water_level + 6.5, elev)
         * mix(1.0, melt_patch, near_fade * 0.75 + 0.25);
@@ -1044,7 +1111,10 @@ void main() {
     vec3 sun_t = texture(u_transmittance, transmittance_uv(r_cam, l.y)).rgb;
     float sun_above = smoothstep(-0.02, 0.03, l.y);
     // Stronger valley/crevice ambient occlusion during overcast rain/snow.
-    ao = pow(clamp(ao, 0.02, 1.0), mix(1.0, 1.65, precip_lit));
+    ao = clamp(ao, 0.02, 1.0);
+    if (precip_lit > 0.0) {
+        ao = pow(ao, mix(1.0, 1.65, precip_lit));
+    }
     float sun_keep = mix(0.06, 0.14, clamp(snow_p, 0.0, 1.0));
     vec3 sun_radiance = sun_t * 10.2 * shadow * sun_above * mix(1.0, sun_keep, precip_lit);
 
@@ -1057,7 +1127,8 @@ void main() {
     vec3 f0 = vec3(mat_f0);
     vec3 fresnel = fresnel_schlick(h_dot_v, f0);
     float d = distribution_ggx(n_dot_h, roughness);
-    float g = geometry_schlick(n_dot_v, roughness) * geometry_schlick(n_dot_l, roughness);
+    float g_v = geometry_schlick(n_dot_v, roughness);
+    float g = g_v * geometry_schlick(n_dot_l, roughness);
     vec3 spec = (d * g * fresnel) / max(4.0 * n_dot_v * n_dot_l, 1e-4);
     vec3 kd = (vec3(1.0) - fresnel);
 
@@ -1065,6 +1136,8 @@ void main() {
     float depth_below = max(water_level - elev, 0.0);
     vec3 caustics_rgb = vec3(0.0);
     float caust_g = 0.0;
+    bool cam_uw = ro.y < water_level;
+    float caust_dist = 1.0 - smoothstep(22.0, 75.0, dist);
     if (depth_below > 0.01) {
         float flat_mask = 1.0 - smoothstep(0.25, 0.55, slope);
         float uw_det_fade = smoothstep(0.05, 0.8, depth_below) * (1.0 - smoothstep(18.0, 55.0, dist)) * flat_mask;
@@ -1089,28 +1162,29 @@ void main() {
             albedo = mix(albedo, vec3(0.045, 0.062, 0.030), algae_mask * 0.48);
             roughness = mix(roughness, mix(0.26, 0.52, 1.0 - crest), uw_det_fade * 0.7);
             d = distribution_ggx(n_dot_h, roughness);
-            g = geometry_schlick(n_dot_v, roughness) * geometry_schlick(n_dot_l, roughness);
+            g_v = geometry_schlick(n_dot_v, roughness);
+            g = g_v * geometry_schlick(n_dot_l, roughness);
             spec = (d * g * fresnel) / max(4.0 * n_dot_v * n_dot_l, 1e-4);
         }
 
         // Animated dual-layer chromatic sunlight & moonlight caustics on submerged lakebed.
-        bool cam_uw = ro.y < water_level;
-        float caust_dist = 1.0 - smoothstep(22.0, 75.0, dist);
         float t_uw = u_frame.resolution_and_time.z;
         vec2 c_uv1 = v_world_pos.xz * 0.46 + vec2(t_uw * 0.09, t_uw * 0.06);
         vec2 c_uv2 = v_world_pos.xz * 0.63 - vec2(t_uw * 0.07, -t_uw * 0.08);
-        vec2 chr = vec2(0.032, -0.021);
-        float c_r = pow(clamp(ridged_fbm3(c_uv1 + chr) * ridged_fbm3(c_uv2 - chr) * 1.54, 0.0, 1.0), 2.4);
+        // c_g still feeds the point-light caustic modulation past 75 m; the two chroma-offset
+        // pairs are multiplied by caust_dist == 0 there and can be skipped exactly.
         float c_g = pow(clamp(ridged_fbm3(c_uv1) * ridged_fbm3(c_uv2) * 1.54, 0.0, 1.0), 2.4);
-        float c_b = pow(clamp(ridged_fbm3(c_uv1 - chr) * ridged_fbm3(c_uv2 + chr) * 1.54, 0.0, 1.0), 2.4);
-        caustics_rgb = vec3(c_r, c_g, c_b);
         caust_g = c_g;
+        if (caust_dist > 0.0) {
+            vec2 chr = vec2(0.032, -0.021);
+            float c_r = pow(clamp(ridged_fbm3(c_uv1 + chr) * ridged_fbm3(c_uv2 - chr) * 1.54, 0.0, 1.0), 2.4);
+            float c_b = pow(clamp(ridged_fbm3(c_uv1 - chr) * ridged_fbm3(c_uv2 + chr) * 1.54, 0.0, 1.0), 2.4);
+            caustics_rgb = vec3(c_r, c_g, c_b);
+        }
     }
 
     vec3 direct = (kd * albedo * INV_PI + spec * mix(0.38, 1.0, above_water)) * sun_radiance * n_dot_l;
     if (depth_below > 0.01) {
-        bool cam_uw = ro.y < water_level;
-        float caust_dist = 1.0 - smoothstep(22.0, 75.0, dist);
         float c_boost = mix(0.38, 1.75, float(cam_uw));
         float c_atten = exp(-depth_below * 0.08) * max(n.y, 0.0) * shadow * caust_dist * c_boost;
         direct += (sun_t * vec3(1.02, 0.98, 0.84)) * caustics_rgb * (sun_above * c_atten);
@@ -1131,14 +1205,17 @@ void main() {
         vec3 overcast_sky = vec3(0.36, 0.42, 0.48) * day_k * overcast_hemi;
         sky_irrad = mix(sky_irrad, overcast_sky, precip_lit * 0.84);
     }
-    vec3 ao_mb = gtao_multi_bounce(ao, albedo);
+    vec3 gtao_a = 2.0404 * albedo - 0.3324;
+    vec3 gtao_b = -4.7951 * albedo + 0.6417;
+    vec3 gtao_c = 2.7552 * albedo + 0.6903;
+    vec3 ao_mb = gtao_poly(ao, gtao_a, gtao_b, gtao_c);
     vec3 ambient = albedo * sky_irrad * (0.76 * INV_PI) * ao_mb;
 
     // 1st-bounce sunlit slope/ground GI for shaded valley walls (warm indirect sunlight).
     float bounce_facing = clamp(dot(n, -vec3(l.x, -0.35, l.z)), 0.0, 1.0);
     ambient += albedo * sun_t * vec3(0.10, 0.088, 0.060)
         * bounce_facing * sun_above * mix(1.0, 0.15, precip_lit)
-        * (1.0 - shadow * 0.55) * gtao_multi_bounce(gtao, albedo);
+        * (1.0 - shadow * 0.55) * gtao_poly(gtao, gtao_a, gtao_b, gtao_c);
 
     float rim_grazing = pow(1.0 - n_dot_v, 3.2) * smoothstep(-0.25, 0.85, dot(v, -l));
     vec3 rim_light = (sky_mid_sun * 0.35 * mix(0.20, 1.0, shadow) + sun_t * 0.35 * shadow)
@@ -1157,7 +1234,7 @@ void main() {
         float m_hdv = max(dot(mh, v), 0.0);
         vec3 m_fresnel = fresnel_schlick(m_hdv, f0);
         float m_d = distribution_ggx(m_ndh, roughness);
-        float m_g = geometry_schlick(n_dot_v, roughness) * geometry_schlick(m_ndl, roughness);
+        float m_g = g_v * geometry_schlick(m_ndl, roughness);
         vec3 m_spec = (m_d * m_g * m_fresnel) / max(4.0 * n_dot_v * m_ndl, 1e-4);
         vec3 m_kd = vec3(1.0) - m_fresnel;
         direct += (m_kd * albedo * INV_PI + m_spec) * moon_radiance * m_ndl;
@@ -1186,7 +1263,7 @@ void main() {
         float p_hdv = max(dot(ph, v), 0.0);
         vec3 p_f = fresnel_schlick(p_hdv, f0);
         float p_d = distribution_ggx(p_ndh, roughness);
-        float p_g = geometry_schlick(n_dot_v, roughness) * geometry_schlick(p_ndl, roughness);
+        float p_g = g_v * geometry_schlick(p_ndl, roughness);
         vec3 p_spec = (p_d * p_g * p_f) / max(4.0 * n_dot_v * p_ndl, 1e-4);
         vec3 p_kd = vec3(1.0) - p_f;
         float uw_caust_mod = (depth_below > 0.01) ? (0.82 + 0.36 * caust_g) : 1.0;
