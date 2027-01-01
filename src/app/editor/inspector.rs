@@ -15,6 +15,15 @@ use super::widgets::{
 };
 use super::{EditorMetrics, EditorState};
 
+fn format_override_value(v: &crate::scene::asset::OverrideValue) -> String {
+    use crate::scene::asset::OverrideValue;
+    match v {
+        OverrideValue::Bool(b) => b.to_string(),
+        OverrideValue::Float(f) => format!("{f:.2}"),
+        OverrideValue::Vec3(p) => format!("({:.2}, {:.2}, {:.2})", p[0], p[1], p[2]),
+    }
+}
+
 fn draw_inspector_contents(
     ui: &mut egui::Ui,
     editor: &mut EditorState,
@@ -734,6 +743,45 @@ fn draw_entity_inspector(
             "This node comes from a prefab file. Edits to exposed fields are saved as \
              overrides on the instance; fields the prefab does not expose are not saved.",
         );
+        let exposed = scene.runtime.exposed_fields_for(handle);
+        if !exposed.is_empty() {
+            ui.add_space(SPACE_XS);
+            ui.label(
+                egui::RichText::new("Prefab overrides")
+                    .size(11.0)
+                    .color(TEXT_SECONDARY),
+            );
+            for (field, default) in exposed {
+                let current = scene
+                    .runtime
+                    .override_value_at(handle, &field)
+                    .unwrap_or_else(|| default.clone());
+                let changed = current != default;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(egui::RichText::new(&field).size(10.5).color(if changed {
+                        ACCENT
+                    } else {
+                        TEXT_MUTED
+                    }));
+                    ui.label(
+                        egui::RichText::new(format_override_value(&current))
+                            .size(10.5)
+                            .color(if changed { TEXT_PRIMARY } else { TEXT_MUTED }),
+                    );
+                    if changed
+                        && action_button(ui, "Reset", false, 46.0)
+                            .on_hover_text(format!(
+                                "Back to the prefab value {}",
+                                format_override_value(&default)
+                            ))
+                            .clicked()
+                    {
+                        scene.runtime.set_override_value(handle, &field, &default);
+                    }
+                });
+            }
+        }
     }
     ui.add_space(SPACE_XS);
 

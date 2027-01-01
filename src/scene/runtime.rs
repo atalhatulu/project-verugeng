@@ -965,6 +965,78 @@ impl RuntimeScene {
         }
     }
 
+    /// Exposed fields of a prefab-owned entity with the value the prefab itself declares.
+    /// Non-prefab entities (and unexposed fields) return nothing.
+    pub fn exposed_fields_for(
+        &self,
+        h: EntityHandle,
+    ) -> Vec<(String, super::asset::OverrideValue)> {
+        let Some(pid) = self.ids.get(h.index as usize) else {
+            return Vec::new();
+        };
+        self.exposed_defaults
+            .iter()
+            .filter(|d| &d.pid == pid)
+            .map(|d| (d.field.clone(), d.value.clone()))
+            .collect()
+    }
+
+    /// Current value of an exposed field of a live entity, in `FieldOverride` shape.
+    pub fn override_value_at(
+        &self,
+        h: EntityHandle,
+        field: &str,
+    ) -> Option<super::asset::OverrideValue> {
+        let idx = h.index as usize;
+        if idx >= self.alive.len() || !self.alive[idx] {
+            return None;
+        }
+        self.override_value(idx, field)
+    }
+
+    /// Writes an exposed field back to a value (the Inspector's reset-to-prefab action and its
+    /// editing path). Returns false when the entity, field or value type does not match.
+    pub fn set_override_value(
+        &mut self,
+        h: EntityHandle,
+        field: &str,
+        value: &super::asset::OverrideValue,
+    ) -> bool {
+        use super::asset::OverrideValue;
+        let idx = h.index as usize;
+        if idx >= self.alive.len() || !self.alive[idx] {
+            return false;
+        }
+        match (field, value) {
+            ("door.open", OverrideValue::Bool(v)) => match self.doors[idx].as_mut() {
+                Some(d) => {
+                    d.open = *v;
+                    true
+                }
+                None => false,
+            },
+            ("button.pressed", OverrideValue::Bool(v)) => match self.buttons[idx].as_mut() {
+                Some(b) => {
+                    b.pressed = *v;
+                    true
+                }
+                None => false,
+            },
+            ("light.intensity", OverrideValue::Float(v)) => match self.lights[idx].as_mut() {
+                Some(l) => {
+                    l.intensity = *v;
+                    true
+                }
+                None => false,
+            },
+            ("transform.position", OverrideValue::Vec3(v)) => {
+                self.local_transforms[idx].position = *v;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Overrides the scene document needs so that reopening it reproduces the current runtime
     /// state for prefab-owned entities: `(instance_id, target_local_id, field, value)`.
     ///
@@ -1498,6 +1570,77 @@ mod tests {
                 .all(|(inst, _, field, _)| !(inst == "a" && field == "light.radius")),
             "unexposed fields must stay prefab-owned"
         );
+    }
+
+    #[test]
+    fn exposed_fields_report_defaults_and_reset_clears_the_override() {
+        use super::super::asset::OverrideValue;
+        let prefab = r#"(
+            name: "LampSet",
+            exposed: [
+                (entity_id: "lamp", field: "light.intensity"),
+                (entity_id: "lamp", field: "transform.position"),
+            ],
+            entities: [
+                (
+                    id: "lamp",
+                    name: "Lamp",
+                    components: [
+                        Transform((position: (0.0, 2.0, 0.0))),
+                        PointLight(color: (1.0, 1.0, 1.0), intensity: 3.0),
+                    ],
+                ),
+            ],
+        )"#;
+        let root = r#"(
+            name: "Root",
+            sub_scenes: [
+                (
+                    instance_id: "b",
+                    path: "res://lamp.scene.ron",
+                    overrides: [ (target_id: "lamp", field: "light.intensity", value: Float(9.0)) ],
+                ),
+            ],
+        )"#;
+        let src = MemSource::new(&[
+            ("res://lamp.scene.ron", prefab),
+            ("res://root.scene.ron", root),
+        ]);
+        let mut scene = RuntimeScene::load_root("res://root.scene.ron", &src).unwrap();
+        let lamp = scene
+            .handle_by_id(&PersistentId::new(vec!["b".to_owned()], "lamp"))
+            .unwrap();
+
+        let fields = scene.exposed_fields_for(lamp);
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].0, "light.intensity");
+        assert_eq!(
+            fields[0].1,
+            OverrideValue::Float(3.0),
+            "default is the prefab's own value"
+        );
+        assert_eq!(fields[1].1, OverrideValue::Vec3([0.0, 2.0, 0.0]));
+        assert_eq!(
+            scene.override_value_at(lamp, "light.intensity"),
+            Some(OverrideValue::Float(9.0)),
+            "override from the file is the live value"
+        );
+
+        // Wrong type is rejected, the right one writes and clears the override from the diff.
+        assert!(!scene.set_override_value(lamp, "light.intensity", &OverrideValue::Bool(true)));
+        assert!(scene.set_override_value(lamp, "light.intensity", &OverrideValue::Float(3.0)));
+        assert_eq!(
+            scene.override_value_at(lamp, "light.intensity"),
+            Some(OverrideValue::Float(3.0))
+        );
+        assert!(
+            scene.collect_prefab_overrides().is_empty(),
+            "reset to the prefab default must not be written to the document"
+        );
+
+        // Plain (non-prefab) entities expose nothing.
+        let plain = scene.create_entity("Cube", None, TransformData::default());
+        assert!(scene.exposed_fields_for(plain).is_empty());
     }
 
     #[test]
