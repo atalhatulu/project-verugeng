@@ -941,6 +941,21 @@ impl ApplicationHandler for VerugengApp {
                         sz.width as f32,
                         sz.height as f32,
                     );
+                    // Workbench spawn brushes: place the active brush where the cursor ray
+                    // meets the water plane.
+                    if let Some(kind) = self.editor.workbench.active_brush {
+                        let (ro, rd) = screen_ray(
+                            &self.scene.camera,
+                            (cx, cy),
+                            sz.width as f32,
+                            sz.height as f32,
+                        );
+                        if let Some(hit) = ray_plane_y(ro, rd, self.scene.terrain.water_level_m)
+                            && let Some(handle) = self.scene.spawn_brush_at(kind, hit)
+                        {
+                            self.editor.chrome.selected_entity = Some(handle);
+                        }
+                    }
                 }
                 if self.scene.cloth_sim.is_some()
                     && button == winit::event::MouseButton::Left
@@ -1440,6 +1455,20 @@ fn screen_ray(
     let dir = (fwd + right * (ndc_x * tan_half_fov * aspect) + up * (ndc_y * tan_half_fov))
         .normalize_or(fwd);
     (cam.position, dir)
+}
+
+/// Intersects a ray with the horizontal plane `y = plane_y`, returning the hit point in front
+/// of the origin (used by the workbench spawn brushes).
+fn ray_plane_y(origin: glam::Vec3, dir: glam::Vec3, plane_y: f32) -> Option<glam::Vec3> {
+    let denom = dir.y;
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let t = (plane_y - origin.y) / denom;
+    if t <= 0.0 {
+        return None;
+    }
+    Some(origin + dir * t)
 }
 
 fn pick_mesh_at_cursor(
@@ -2355,4 +2384,25 @@ fn apply_menu_action(action: MenuAction, scene: &mut SceneState, dir: f32) -> bo
         MenuAction::ReloadShaders => return true,
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ray_plane_y;
+    use glam::Vec3;
+
+    #[test]
+    fn ray_plane_y_hits_in_front_and_misses_behind() {
+        let hit = ray_plane_y(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 2.0).expect("hits plane");
+        assert!((hit.y - 2.0).abs() < 1e-6);
+        assert!((hit.x).abs() < 1e-6 && (hit.z).abs() < 1e-6);
+
+        // Ray pointing away from the plane must not produce a hit behind the camera.
+        assert!(ray_plane_y(Vec3::new(0.0, 10.0, 0.0), Vec3::Y, 2.0).is_none());
+        // Parallel ray.
+        assert!(ray_plane_y(Vec3::new(0.0, 10.0, 0.0), Vec3::X, 2.0).is_none());
+        // Diagonal ray lands where expected.
+        let diag = ray_plane_y(Vec3::ZERO, Vec3::new(1.0, -1.0, 0.0), -4.0).expect("diagonal");
+        assert!((diag.x - 4.0).abs() < 1e-6 && (diag.y + 4.0).abs() < 1e-6);
+    }
 }
