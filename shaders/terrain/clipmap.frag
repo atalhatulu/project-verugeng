@@ -388,8 +388,8 @@ void main() {
             cur_h = sample_terrain_pom_height(cur_xz);
         }
         float after_diff = cur_h - cur_layer;
-        float denom = max(after_diff - prev_diff, 1e-4);
-        float w_interp = clamp(after_diff / denom, 0.0, 1.0);
+        float denom = max(prev_diff - after_diff, 1e-4);
+        float w_interp = clamp(-after_diff / denom, 0.0, 1.0);
         pom_xz = cur_xz + delta_xz * w_interp;
 
         // 2-step POM self-shadowing toward sun
