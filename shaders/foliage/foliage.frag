@@ -510,10 +510,10 @@ void main() {
         float moss = smoothstep(2.4, 0.25, v_local_pos.y) * smoothstep(0.35, 0.72, fissure);
         base_color = mix(base_color, vec3(0.032, 0.062, 0.022), moss * 0.65);
     } else if (v_archetype > 7.5) {
-        // Dry Nordic golden-straw / olive-brown tussocks (R > G > B) matching terrain earth.
-        vec3 g_root = vec3(0.042, 0.034, 0.017);
-        vec3 g_mid = mix(vec3(0.135, 0.112, 0.046), vec3(0.185, 0.140, 0.054), smoothstep(0.25, 0.85, v_biome_var));
-        vec3 g_tip = mix(vec3(0.245, 0.205, 0.088), vec3(0.320, 0.245, 0.102), smoothstep(0.20, 0.82, v_biome_var));
+        // Opaque lush Nordic meadow grass (zero discard): dark root -> golden-straw mid -> sunlit tip.
+        vec3 g_root = vec3(0.065, 0.052, 0.024);
+        vec3 g_mid = mix(vec3(0.18, 0.145, 0.058), vec3(0.24, 0.185, 0.072), smoothstep(0.25, 0.85, v_biome_var));
+        vec3 g_tip = mix(vec3(0.32, 0.265, 0.11), vec3(0.42, 0.33, 0.135), smoothstep(0.20, 0.82, v_biome_var));
         vec3 grass_col = (v_tip_weight < 0.5)
             ? mix(g_root, g_mid, v_tip_weight * 2.0)
             : mix(g_mid, g_tip, (v_tip_weight - 0.5) * 2.0);

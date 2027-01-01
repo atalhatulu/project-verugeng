@@ -224,13 +224,13 @@ void main() {
                 return;
             }
             float c_scree = grove_noise(world_xz * 0.055 + vec2(7.3, 19.1));
-            bool on_slope = (slope > 0.06 && slope < 0.68 && h > water_level - 0.3 && h < 350.0);
+            bool on_slope = (slope > 0.14 && slope < 0.68 && h > water_level - 0.3 && h < 350.0);
             bool on_shore = (h >= water_level - 0.4 && h <= water_level + 8.0 && slope < 0.65);
-            keep = (on_slope || on_shore) && (c_scree > 0.10) && (r > mix(0.56, 0.18, clamp(c_scree, 0.0, 1.0)));
+            keep = (on_slope || on_shore) && (c_scree > 0.18) && (r > mix(0.62, 0.24, clamp(c_scree, 0.0, 1.0)));
             biome_var = on_shore ? 0.18 : 0.52;
             float h_s = hash21(cell_id + vec2(13.7, 4.9));
-            scale = mix(0.20, 0.68, h_s * h_s) * (1.0 - smoothstep(150.0, 185.0, dist3d));
-            sink = -0.58 * scale;
+            scale = mix(0.22, 0.62, h_s * h_s) * (1.0 - smoothstep(150.0, 185.0, dist3d));
+            sink = -0.24 * scale;
         } else {
             // Fractured granite boulders: shoreline slabs, headland/ridge outcrops, forest/talus erratics.
             float c_rock = grove_noise(world_xz * 0.032 + vec2(11.4, 2.7));
@@ -266,13 +266,13 @@ void main() {
         float clump_g = grove_noise(world_xz * 0.085);
         float grove_macro = grove_noise(world_xz * 0.0038);
         float density = clump_g - grove_macro * 0.10;
-        keep = (h_shore > water_level + 0.35 + slope * 0.4) && (h < 335.0) && (slope < 0.52) && (wear < 0.72)
-            && (density > -0.15) && (r > mix(0.10, 0.0, clamp(density + 0.2, 0.0, 1.0)));
+        keep = (h_shore > water_level + 0.35 + slope * 0.4) && (h < 335.0) && (slope < 0.60) && (wear < 0.88)
+            && (density > 0.02) && (r > mix(0.22, 0.01, clamp(density, 0.0, 1.0)));
         float hs = hash21(cell_id + vec2(5.3, 9.7));
         if (outer_ring) {
-            scale = mix(1.45, 2.50, hs) * (1.0 - smoothstep(125.0, 155.0, dist3d));
+            scale = mix(1.35, 2.35, hs) * (1.0 - smoothstep(125.0, 155.0, dist3d));
         } else {
-            scale = mix(0.95, 1.65, hs);
+            scale = mix(0.85, 1.50, hs);
         }
         sink = -0.06;
         biome_var = clamp(hash21(cell_id + vec2(41.2, 17.6)) + clump_g * 0.25 - 0.12, 0.0, 1.0);
@@ -291,9 +291,9 @@ void main() {
         return;
     }
 
-    // Prevent plants, grass, and trees from clipping inside nearby boulder footprints.
-    if (pc.archetype != 6u && dist < 80.0) {
-        float pad = (pc.archetype == 8u) ? 0.28 : ((pc.archetype == 0u) ? 0.85 : 0.50);
+    // Prevent plants and trees from clipping inside nearby boulder footprints (grass grows right up to rocks).
+    if (pc.archetype != 6u && pc.archetype != 8u && dist < 80.0) {
+        float pad = (pc.archetype == 0u) ? 0.85 : 0.50;
         if (hits_boulder_footprint(world_xz, world_size, water_level, pad)) {
             return;
         }
