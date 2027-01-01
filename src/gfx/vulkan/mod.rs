@@ -671,12 +671,20 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    pub fn extent(&self) -> vk::Extent2D {
+        self.swapchain.extent
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), EngineError> {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        let latest = self.sync.latest_submitted_timeline_value();
-        self.sync.wait_for_timeline(&self.context.device, latest)?;
+        // A full device idle, not just our timeline: a pending present is a queue operation that
+        // still owns the swapchain image and the render-finished semaphore, so waiting for the
+        // submission to finish is not enough before destroying them (validation says "currently
+        // in use by VkQueue" otherwise).
+        unsafe { self.context.device.device_wait_idle() }
+            .map_err(|e| EngineError::Vulkan(format!("device_wait_idle failed: {e}")))?;
 
         let old_swapchain = self.swapchain.swapchain;
         let mut new_swapchain =

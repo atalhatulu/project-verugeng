@@ -274,6 +274,8 @@ pub fn run_windowed(
         smoothed_fps: 60.0,
         smoothed_frame_ms: 16.67,
         total_frames: 0,
+        resize_smoke: std::env::var("VERUGENG_RESIZE_SMOKE").is_ok_and(|v| v == "1"),
+        resize_smoke_base: None,
         validation_errors: 0,
         validation_warnings: 0,
         error: None,
@@ -336,6 +338,10 @@ struct VerugengApp {
     smoothed_fps: f32,
     smoothed_frame_ms: f32,
     total_frames: u32,
+    /// `VERUGENG_RESIZE_SMOKE=1`: the smoke harness resizes once and restores, so the
+    /// swapchain and render-target rebuild path is exercised by a headless run.
+    resize_smoke: bool,
+    resize_smoke_base: Option<(u32, u32)>,
     validation_errors: u64,
     validation_warnings: u64,
     error: Option<EngineError>,
@@ -1337,6 +1343,29 @@ impl ApplicationHandler for VerugengApp {
 
                     self.total_frames += 1;
                     self.fps_frames += 1;
+
+                    if self.resize_smoke
+                        && let Some(target) = self.smoke_frames
+                        && target >= 8
+                    {
+                        let current = renderer.extent();
+                        let resized = if self.total_frames == target - 3 {
+                            self.resize_smoke_base = Some((current.width, current.height));
+                            Some(((current.width / 2).max(64), (current.height / 2).max(64)))
+                        } else if self.total_frames == target - 1 {
+                            self.resize_smoke_base
+                        } else {
+                            None
+                        };
+                        if let Some((w, h)) = resized {
+                            log::info!("resize smoke: {w}x{h} at frame {}", self.total_frames);
+                            if let Err(err) = renderer.resize(w, h) {
+                                self.error = Some(err);
+                                self.capture_validation_and_exit(event_loop);
+                                return;
+                            }
+                        }
+                    }
 
                     let elapsed = self.fps_timer.elapsed().as_secs_f64();
                     if elapsed >= 1.0 {

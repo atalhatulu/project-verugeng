@@ -107,7 +107,10 @@ impl SyncState {
     }
 
     /// Blocks until every submission up to `value` has completed on the timeline semaphore.
-    /// Unlike `device_wait_idle` this drains our own queue only, which is all a resize needs.
+    ///
+    /// This covers submitted work only, not presentation: a pending present stays a queue operation
+    /// that owns the swapchain image and the render-finished semaphore, so this is NOT a substitute
+    /// for `device_wait_idle` before destroying swapchain resources.
     pub fn wait_for_timeline(&self, device: &ash::Device, value: u64) -> Result<(), EngineError> {
         if value == 0 {
             return Ok(());
