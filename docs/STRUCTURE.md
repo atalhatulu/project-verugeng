@@ -54,10 +54,12 @@ En büyük dosyalar: `src/gfx/vulkan/foliage.rs`, `src/gfx/vulkan/terrain.rs`, `
 
 ## Doğrulama Alışkanlıkları
 
-- `cargo test` → 145 test (138 lib + 2 main + 5 arch).
+- `cargo test` → 149 test (142 lib + 2 main + 5 arch).
 - `cargo clippy --all-targets` → 0 uyarı zorunlu.
 - **Validation** yalnızca debug build'de açıktır: `cargo build` + `--scene=<ad> --smoke-frames 8 --no-hud`
   çıktısındaki `validation N error(s), M warning(s)` satırı 0/0 olmalı. Release build'de bu sayı raporlanmaz.
+  `gamescope` altında koşarken tek bir `VK_EXT_swapchain_maintenance1` hatası görünür; bu gamescope WSI
+  katmanının kendi uzantısını eksik bağımlılıkla eklemesinden gelir, motorun hatası değildir.
 - Görsel doğrulama: `--screenshot <yol>` (PNG sıkıştırmalı, ~2.5 MB/1080p kare) + `--cam=x,y,z,pitch,yaw`.
   Masaüstünü meşgul etmemek için: `gamescope --backend headless -W 1920 -H 1080 -r 60 -- ./target/debug/verugeng ...`
 - Lab presetleri (`water_lab`, `cloth_lab`, `fog_lab`, `sea_5x5`, `waterfall_lab`) **şablon sahiplidir**:
