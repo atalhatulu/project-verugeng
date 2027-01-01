@@ -1113,6 +1113,9 @@ impl RuntimeScene {
             let mut door = None;
             let mut light = None;
             let mut mesh = None;
+            let mut mesh_mat = crate::scene::asset::MaterialData::default();
+            let mut collider = None;
+            let mut rigid_body = None;
             let mut feature = None;
             for comp in &edef.components {
                 if let Some(f) = SceneFeature::from_component(comp) {
@@ -1121,7 +1124,18 @@ impl RuntimeScene {
                 }
                 match comp {
                     ComponentData::Transform(t) => local_t = *t,
-                    ComponentData::Mesh(kind) => mesh = Some(*kind),
+                    ComponentData::Mesh(kind) => {
+                        mesh = Some(*kind);
+                        if collider.is_none() {
+                            collider = Some(crate::scene::asset::Collider3DData::default());
+                        }
+                    }
+                    ComponentData::Mesh3D(m) => {
+                        mesh = Some(m.shape);
+                        mesh_mat = m.material;
+                    }
+                    ComponentData::Collider3D(c) => collider = Some(*c),
+                    ComponentData::RigidBody3D(rb) => rigid_body = Some(*rb),
                     ComponentData::Button { pressed } => {
                         button = Some(ButtonState { pressed: *pressed })
                     }
@@ -1151,6 +1165,9 @@ impl RuntimeScene {
             self.doors[h.index as usize] = door;
             self.lights[h.index as usize] = light;
             self.meshes[h.index as usize] = mesh;
+            self.mesh_materials[h.index as usize] = mesh_mat;
+            self.colliders[h.index as usize] = collider;
+            self.rigid_bodies[h.index as usize] = rigid_body;
             self.features[h.index as usize] = feature;
             if let Some(parent_local) = &edef.parent {
                 pending_parents.push((h, PersistentId::parse_relative(chain, parent_local)));
@@ -1316,6 +1333,44 @@ mod tests {
         assert_ne!(main_door, side_door);
         assert_eq!(scene.door_is_open(main_door), Some(false));
         assert_eq!(scene.door_is_open(side_door), Some(true));
+    }
+
+    #[test]
+    fn nested_load_preserves_mesh_physics_and_material_components() {
+        const PHYS_RON: &str = r#"(
+    name: "PhysScene",
+    entities: [
+        (
+            id: "crate_a",
+            name: "Crate A",
+            components: [
+                Transform((position: (1.0, 2.0, 3.0))),
+                Mesh3D((shape: Cube, material: (albedo: (0.5, 0.2, 0.1), roughness: 0.4, metallic: 0.2))),
+                Collider3D((enabled: true)),
+                RigidBody3D((body_type: Dynamic)),
+            ],
+        ),
+    ],
+)"#;
+        let src = MemSource::new(&[("res://assets/scenes/phys.scene.ron", PHYS_RON)]);
+        let scene = RuntimeScene::load_root("res://assets/scenes/phys.scene.ron", &src).unwrap();
+        let h = scene
+            .handle_by_id(&PersistentId::new(Vec::new(), "crate_a"))
+            .unwrap();
+        let idx = h.index as usize;
+        assert_eq!(
+            scene.meshes[idx],
+            Some(crate::scene::asset::PrimitiveKind::Cube)
+        );
+        assert!(
+            scene.colliders[idx].is_some(),
+            "nested load must keep Collider3D"
+        );
+        assert!(
+            scene.rigid_bodies[idx].is_some(),
+            "nested load must keep RigidBody3D"
+        );
+        assert!((scene.mesh_materials[idx].roughness - 0.4).abs() < 1e-6);
     }
 
     #[test]
