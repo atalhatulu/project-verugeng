@@ -387,6 +387,7 @@ impl PhysicsSystem {
         time_sec: f32,
         dt_sec: f32,
         gust_boost: f32,
+        water_step: bool,
     ) {
         let push = SimPush {
             time_sec,
@@ -444,83 +445,87 @@ impl PhysicsSystem {
             vk::AccessFlags2::SHADER_SAMPLED_READ,
         );
 
-        // Two half-steps so swe_state[0] always holds the latest ripple map after this call.
-        let half_dt = dt_sec.clamp(0.001, 0.033) * 0.5;
-        let push_half0 = SimPush {
-            time_sec,
-            dt_sec: half_dt,
-            gust_boost,
-            _pad: 1.0, // apply impulses on first half-step only
-        };
-        let push_half1 = SimPush {
-            time_sec: time_sec + half_dt,
-            dt_sec: half_dt,
-            gust_boost,
-            _pad: 0.0,
-        };
-        unsafe {
-            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.swe_pipe);
-            device.cmd_bind_descriptor_sets(
+        // SWE shallow-water step only when the scene actually simulates water; the wind field
+        // above and the fracture pass below are needed by foliage/clouds/cloth either way.
+        if water_step {
+            // Two half-steps so swe_state[0] always holds the latest ripple map after this call.
+            let half_dt = dt_sec.clamp(0.001, 0.033) * 0.5;
+            let push_half0 = SimPush {
+                time_sec,
+                dt_sec: half_dt,
+                gust_boost,
+                _pad: 1.0, // apply impulses on first half-step only
+            };
+            let push_half1 = SimPush {
+                time_sec: time_sec + half_dt,
+                dt_sec: half_dt,
+                gust_boost,
+                _pad: 0.0,
+            };
+            unsafe {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.swe_pipe);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.swe_pipe_layout,
+                    0,
+                    &[self.swe_sets[0]],
+                    &[],
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    self.swe_pipe_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&push_half0),
+                );
+                device.cmd_dispatch(cmd, SWE_RES.div_ceil(8), SWE_RES.div_ceil(8), 1);
+            }
+            cmd_image_barrier(
+                device,
                 cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.swe_pipe_layout,
-                0,
-                &[self.swe_sets[0]],
-                &[],
+                self.swe_state[1].image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ,
             );
-            device.cmd_push_constants(
+            unsafe {
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.swe_pipe_layout,
+                    0,
+                    &[self.swe_sets[1]],
+                    &[],
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    self.swe_pipe_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&push_half1),
+                );
+                device.cmd_dispatch(cmd, SWE_RES.div_ceil(8), SWE_RES.div_ceil(8), 1);
+            }
+            cmd_image_barrier(
+                device,
                 cmd,
-                self.swe_pipe_layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                bytemuck::bytes_of(&push_half0),
+                self.swe_state[0].image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER
+                    | vk::PipelineStageFlags2::VERTEX_SHADER
+                    | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_SAMPLED_READ,
             );
-            device.cmd_dispatch(cmd, SWE_RES.div_ceil(8), SWE_RES.div_ceil(8), 1);
         }
-        cmd_image_barrier(
-            device,
-            cmd,
-            self.swe_state[1].image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::GENERAL,
-            vk::ImageLayout::GENERAL,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_WRITE,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_READ,
-        );
-        unsafe {
-            device.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.swe_pipe_layout,
-                0,
-                &[self.swe_sets[1]],
-                &[],
-            );
-            device.cmd_push_constants(
-                cmd,
-                self.swe_pipe_layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                bytemuck::bytes_of(&push_half1),
-            );
-            device.cmd_dispatch(cmd, SWE_RES.div_ceil(8), SWE_RES.div_ceil(8), 1);
-        }
-        cmd_image_barrier(
-            device,
-            cmd,
-            self.swe_state[0].image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::GENERAL,
-            vk::ImageLayout::GENERAL,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_WRITE,
-            vk::PipelineStageFlags2::COMPUTE_SHADER
-                | vk::PipelineStageFlags2::VERTEX_SHADER
-                | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_SAMPLED_READ,
-        );
         unsafe {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.frac_pipe);
             device.cmd_bind_descriptor_sets(

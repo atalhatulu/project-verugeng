@@ -970,17 +970,21 @@ impl VulkanRenderer {
         write_ts(0);
         self.sky.record_luts(device, cmd, frame_idx);
         self.physics.ensure_swe_ready(device, cmd);
+        // Wind (foliage sway, cloud drift, cloth) and branch fracture must step every frame;
+        // the SWE shallow-water step is gated by the scene flag inside.
+        let gust_boost = if scene.wind_storm_mode { 2.4 } else { 1.0 };
         if scene.water_sim_enabled {
             self.physics
                 .upload_impulses(scene.swe_origin_xz, 128.0, &scene.pending_water_impulses);
-            let gust_boost = if scene.wind_storm_mode { 2.4 } else { 1.0 };
-            self.physics
-                .record_step(device, cmd, scene.elapsed_sec as f32, dt_sec, gust_boost);
-        } else if scene.enable_physics_sim {
-            let gust_boost = if scene.wind_storm_mode { 2.4 } else { 1.0 };
-            self.physics
-                .record_step(device, cmd, scene.elapsed_sec as f32, dt_sec, gust_boost);
         }
+        self.physics.record_step(
+            device,
+            cmd,
+            scene.elapsed_sec as f32,
+            dt_sec,
+            gust_boost,
+            scene.water_sim_enabled,
+        );
         write_ts(1);
 
         let sc_image = self.swapchain.images[image_index as usize];
