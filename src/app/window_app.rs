@@ -391,7 +391,7 @@ impl VerugengApp {
             let (used_mib, budget_mib) = renderer.vram_summary_mib();
             let t = renderer.gpu_timings();
             log::info!(
-                "GPU pass timings (ms): sky={:.2} shadow={:.2} terrain={:.2} aof={:.2} clouds={:.2} water={:.2} foliage={:.2} post={:.2} total={:.2}",
+                "GPU pass timings (ms): sky={:.2} shadow={:.2} terrain={:.2} aof={:.2} clouds={:.2} water={:.2} foliage={:.2} (setup={:.2} draw={:.2}) post={:.2} total={:.2}",
                 t.sky_ms,
                 t.shadow_ms,
                 t.terrain_ms,
@@ -399,6 +399,8 @@ impl VerugengApp {
                 t.clouds_ms,
                 t.water_ms,
                 t.foliage_ms,
+                t.foliage_setup_ms,
+                t.foliage_draw_ms,
                 t.post_ms,
                 t.total_gpu_ms
             );

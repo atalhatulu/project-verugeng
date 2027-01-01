@@ -45,6 +45,10 @@ pub struct GpuPassTimings {
     pub clouds_ms: f32,
     pub water_ms: f32,
     pub foliage_ms: f32,
+    /// Scatter compute + foliage CSM shadow pass (first half of `foliage_ms`).
+    pub foliage_setup_ms: f32,
+    /// Main foliage colour pass (second half of `foliage_ms`).
+    pub foliage_draw_ms: f32,
     pub post_ms: f32,
     pub total_gpu_ms: f32,
 }

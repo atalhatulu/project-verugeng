@@ -961,6 +961,8 @@ impl VulkanRenderer {
                     aof_ms: dt(6, 7),
                     clouds_ms: dt(8, 9) + dt(18, 19),
                     foliage_ms: dt(10, 11) + dt(16, 17),
+                    foliage_setup_ms: dt(10, 11),
+                    foliage_draw_ms: dt(16, 17),
                     water_ms: dt(20, 21),
                     post_ms: dt(22, 23),
                     total_gpu_ms: dt(0, 23),
@@ -976,6 +978,14 @@ impl VulkanRenderer {
                         aof_ms: blend(self.gpu_timings.aof_ms, sample.aof_ms),
                         clouds_ms: blend(self.gpu_timings.clouds_ms, sample.clouds_ms),
                         foliage_ms: blend(self.gpu_timings.foliage_ms, sample.foliage_ms),
+                        foliage_setup_ms: blend(
+                            self.gpu_timings.foliage_setup_ms,
+                            sample.foliage_setup_ms,
+                        ),
+                        foliage_draw_ms: blend(
+                            self.gpu_timings.foliage_draw_ms,
+                            sample.foliage_draw_ms,
+                        ),
                         water_ms: blend(self.gpu_timings.water_ms, sample.water_ms),
                         post_ms: blend(self.gpu_timings.post_ms, sample.post_ms),
                         total_gpu_ms: blend(self.gpu_timings.total_gpu_ms, sample.total_gpu_ms),
