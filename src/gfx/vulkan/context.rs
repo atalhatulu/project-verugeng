@@ -132,8 +132,8 @@ impl VulkanContext {
                 .user_data(user_data);
             let messenger = unsafe { loader.create_debug_utils_messenger(&messenger_info, None) }
                 .map_err(|e| {
-                    EngineError::Vulkan(format!("create_debug_utils_messenger failed: {e}"))
-                })?;
+                EngineError::Vulkan(format!("create_debug_utils_messenger failed: {e}"))
+            })?;
             debug_user_data = Some(counter_arc);
             (Some(loader), messenger)
         } else {
