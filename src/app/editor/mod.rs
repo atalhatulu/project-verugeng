@@ -1221,6 +1221,36 @@ mod tests {
             .to_string()
     }
 
+    /// Measures the per-frame document snapshot the editor takes for undo/dirty detection.
+    /// The bound is deliberately loose: the point is to catch accidental super-linear growth
+    /// (the measured cost at 500 entities is ~0.2 ms in a debug build), not to police micro-cost.
+    #[test]
+    fn capture_doc_asset_cost_for_a_large_scene() {
+        let mut scene = SceneState::new(7);
+        for i in 0..500 {
+            scene.runtime.create_entity(
+                format!("entity_{i}"),
+                None,
+                TransformData {
+                    position: [i as f32, 0.0, 0.0],
+                    rotation_deg: [0.0; 3],
+                    scale: [1.0; 3],
+                },
+            );
+        }
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            let doc = capture_doc_asset(&scene, "bench");
+            std::hint::black_box(doc);
+        }
+        let per_capture = started.elapsed() / 10;
+        eprintln!("capture_doc_asset(500 entities) = {per_capture:?}");
+        assert!(
+            per_capture < std::time::Duration::from_millis(20),
+            "document snapshot became far too slow: {per_capture:?}"
+        );
+    }
+
     #[test]
     fn format_hhmm_rounds_safely_without_60_minutes_or_24_hours() {
         assert_eq!(format_hhmm(0.0), "00:00");
