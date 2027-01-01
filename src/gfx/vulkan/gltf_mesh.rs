@@ -1463,9 +1463,10 @@ fn create_shadow_pipeline(
             input_rate: vk::VertexInputRate::INSTANCE,
         },
     ];
+    // gltf_shadow.vert only reads position (0), uv (2) and the per-instance attributes (3, 4);
+    // the normal attribute is not part of the shadow vertex stage.
     let attrs = [
         vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
-        vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 12 },
         vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 24 },
         vk::VertexInputAttributeDescription { location: 3, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 0 },
         vk::VertexInputAttributeDescription { location: 4, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 16 },

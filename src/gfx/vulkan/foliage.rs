@@ -3800,24 +3800,14 @@ fn create_foliage_shadow_pipeline(
         stride: std::mem::size_of::<FoliageVertex>() as u32,
         input_rate: vk::VertexInputRate::VERTEX,
     }];
+    // Foliage shadow vertex stage only consumes i_pos (0) and i_uv (3). Declaring the normal (1)
+    // and tint/sway (2) attributes here triggered validation warnings for unused vertex inputs.
     let attrs = [
         vk::VertexInputAttributeDescription {
             location: 0,
             binding: 0,
             format: vk::Format::R32G32B32_SFLOAT,
             offset: 0,
-        },
-        vk::VertexInputAttributeDescription {
-            location: 1,
-            binding: 0,
-            format: vk::Format::R32G32B32_SFLOAT,
-            offset: 12,
-        },
-        vk::VertexInputAttributeDescription {
-            location: 2,
-            binding: 0,
-            format: vk::Format::R32G32B32A32_SFLOAT,
-            offset: 24,
         },
         vk::VertexInputAttributeDescription {
             location: 3,
