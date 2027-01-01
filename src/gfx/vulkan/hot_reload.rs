@@ -1,21 +1,19 @@
 //! Safe runtime GLSL-to-SPIR-V compilation for F5 manual shader hot-reload.
 
-use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
+/// Compiles `shaders/<relative_path>` to SPIR-V in memory.
+///
+/// glslc writes the module to its standard output (`-o -`) so no temporary file is created or
+/// left behind, and the result is optionally validated with `spirv-val` so a malformed module
+/// never reaches `vkCreateShaderModule`.
 pub fn compile_glsl_to_spv(relative_path: &str) -> Result<Vec<u8>, String> {
     let src_path = Path::new("shaders").join(relative_path);
     if !src_path.exists() {
         return Err(format!("shader source not found: {}", src_path.display()));
     }
-
-    let safe_name = relative_path.replace(['/', '\\'], "_");
-    let out_path = std::env::temp_dir().join(format!(
-        "verugeng_reload_{}_{}.spv",
-        std::process::id(),
-        safe_name
-    ));
 
     let output = Command::new("glslc")
         .arg("--target-env=vulkan1.3")
@@ -24,12 +22,11 @@ pub fn compile_glsl_to_spv(relative_path: &str) -> Result<Vec<u8>, String> {
         .arg("-O")
         .arg(&src_path)
         .arg("-o")
-        .arg(&out_path)
+        .arg("-")
         .output()
         .map_err(|e| format!("failed to run glslc: {e}"))?;
 
     if !output.status.success() {
-        let _ = fs::remove_file(&out_path);
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
             "glslc failed for {}:\n{}",
@@ -38,7 +35,63 @@ pub fn compile_glsl_to_spv(relative_path: &str) -> Result<Vec<u8>, String> {
         ));
     }
 
-    let bytes = fs::read(&out_path).map_err(|e| format!("failed to read SPV output: {e}"));
-    let _ = fs::remove_file(&out_path);
-    bytes
+    let bytes = output.stdout;
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return Err(format!(
+            "glslc produced {} byte(s) for {}, which is not a SPIR-V module",
+            bytes.len(),
+            src_path.display()
+        ));
+    }
+
+    validate_spirv(relative_path, &bytes)?;
+    Ok(bytes)
+}
+
+/// Runs `spirv-val` when the tool is installed; a missing validator is not an error.
+fn validate_spirv(relative_path: &str, bytes: &[u8]) -> Result<(), String> {
+    let mut child = match Command::new("spirv-val")
+        .arg("--target-env")
+        .arg("vulkan1.3")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return Ok(()),
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        // A validation failure closes the pipe early; that error is reported through stderr below.
+        let _ = stdin.write_all(bytes);
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("failed to run spirv-val: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "spirv-val rejected {relative_path}:\n{}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_source_is_an_error() {
+        assert!(compile_glsl_to_spv("does/not/exist.vert").is_err());
+    }
+
+    #[test]
+    fn compiles_a_real_shader_through_stdout() {
+        let bytes = compile_glsl_to_spv("sky/fullscreen.vert").expect("shader compiles");
+        assert_eq!(bytes.len() % 4, 0, "SPIR-V must be a whole number of words");
+        assert_eq!(&bytes[0..4], &[0x03, 0x02, 0x23, 0x07], "SPIR-V magic");
+    }
 }
