@@ -1013,16 +1013,23 @@ impl VulkanRenderer {
         // the SWE shallow-water step is gated by the scene flag inside.
         let gust_boost = if scene.wind_storm_mode { 2.4 } else { 1.0 };
         if scene.water_sim_enabled {
-            self.physics
-                .upload_impulses(scene.swe_origin_xz, 128.0, &scene.pending_water_impulses);
+            self.physics.upload_impulses(
+                frame_idx,
+                scene.swe_origin_xz,
+                128.0,
+                &scene.pending_water_impulses,
+            );
         }
         self.physics.record_step(
             device,
             cmd,
-            scene.elapsed_sec as f32,
-            dt_sec,
-            gust_boost,
-            scene.water_sim_enabled,
+            crate::gfx::vulkan::physics::StepParams {
+                frame_idx,
+                time_sec: scene.elapsed_sec as f32,
+                dt_sec,
+                gust_boost,
+                water_step: scene.water_sim_enabled,
+            },
         );
         write_ts(1);
 
@@ -1110,7 +1117,13 @@ impl VulkanRenderer {
                     vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
                     vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
                     vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    // Everything that may read this depth image later in the frame: the fog lab
+                    // samples it in fragment shaders, later passes also use it for depth tests
+                    // and computes.
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
                     vk::AccessFlags2::SHADER_SAMPLED_READ,
                 );
                 self.fog_lab
