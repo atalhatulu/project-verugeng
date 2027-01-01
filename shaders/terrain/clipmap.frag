@@ -467,9 +467,12 @@ void main() {
     float w_scree = clamp((gully_mask * 0.85 + smoothstep(0.22, 0.42, slope) * (1.0 - smoothstep(water_level + 1.0, water_level + 32.0, elev)) * 0.65) * smoothstep(0.10, 0.30, slope) * (1.0 - smoothstep(0.42, 0.60, slope)), 0.0, 1.0);
     float outcrop = smoothstep(0.58, 0.78, fbm3(v_world_pos.xz * 0.065 + vec2(n_macro * 1.2, n_mid * 0.4)) + slope * 0.55 + ridge_mask * 0.25);
     float low_rock_bias = 0.06 * (1.0 - smoothstep(grass_line - 60.0, grass_line + 20.0, elev));
+    // Expose slightly more cool grey fractured rock on steep ridge edges (slope > 0.36).
+    float ridge_rock_expose = smoothstep(0.32, 0.48, slope) * (0.28 + ridge_mask * 0.24);
     float w_rock = clamp(
         smoothstep(rock_slope + low_rock_bias - 0.08, rock_slope + low_rock_bias + 0.14, slope + (wear - 0.5) * 0.28)
         + ridge_mask * 0.38 * smoothstep(grass_line - 90.0, snow_line + 40.0, elev)
+        + ridge_rock_expose
         + outcrop * 0.30,
         0.0,
         1.0
@@ -488,11 +491,11 @@ void main() {
     const mat2 ROT37 = mat2(0.7986355, -0.6018150, 0.6018150, 0.7986355);
     vec4 turf_sample = vec4(0.35, 0.42, 0.22, 0.5);
 
-    // Natural Nordic mossy-green tundra palette (linear albedo).
-    vec3 moss_dark = vec3(0.024, 0.052, 0.017);
-    vec3 muted_turf = vec3(0.054, 0.088, 0.028);
-    vec3 rusty_heather = vec3(0.082, 0.084, 0.032);
-    vec3 forest_duff = vec3(0.028, 0.044, 0.018);
+    // Natural earthy brown-olive humus palette (linear albedo, toned down yellow cast).
+    vec3 moss_dark = vec3(0.032, 0.038, 0.020);
+    vec3 muted_turf = vec3(0.056, 0.058, 0.030);
+    vec3 rusty_heather = vec3(0.072, 0.058, 0.034);
+    vec3 forest_duff = vec3(0.034, 0.032, 0.018);
     vec3 grass_col = moss_dark;
     vec2 grass_pbr_rg = vec2(0.5);
     float grass_ao = 0.85;
@@ -560,11 +563,11 @@ void main() {
         if (raw_mat) {
             grass_col = turf_lin;
         } else {
-            // Desaturate warm mustard yellow into natural earthy dry-meadow straw & humus.
-            float turf_l = dot(turf_lin, vec3(0.2126, 0.7152, 0.0722));
-            vec3 turf_muted = mix(turf_lin, vec3(turf_l), 0.48) * vec3(0.92, 0.84, 0.68);
-            vec3 turf_true = turf_muted * mix(0.76, 1.14, flow_n) * mix(vec3(1.0), vec3(1.04, 0.96, 0.88), tundra_t * 0.40);
-            grass_col = mix(grass_col, turf_true, turf_mid_fade * mix(0.72, 0.96, near_fade));
+            // Blend true linear PBR ground albedo toned toward earthy brown-olive humus.
+            float tl_luma = dot(turf_lin, vec3(0.2126, 0.7152, 0.0722));
+            vec3 turf_humus = mix(turf_lin, vec3(tl_luma), 0.26) * vec3(1.04, 0.94, 0.86);
+            vec3 turf_true = turf_humus * mix(0.80, 1.16, flow_n) * mix(vec3(1.0), vec3(1.03, 0.96, 0.90), tundra_t * 0.45);
+            grass_col = mix(grass_col, turf_true, turf_mid_fade * mix(0.68, 0.95, near_fade));
         }
         // Ground spruce groves with conifer forest floor (layer 4) matching scatter.comp.
         float grove_m = fbm3(v_world_pos.xz * 0.030);
