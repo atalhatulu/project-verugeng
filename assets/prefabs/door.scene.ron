@@ -2,6 +2,7 @@
     name: "Door",
     exposed: [
         (entity_id: "door_body", field: "door.open"),
+        (entity_id: "door_body", field: "transform.position"),
     ],
     exposed_slots: [
         (entity_id: "door_body", name: "open"),

@@ -283,6 +283,23 @@ pub fn build_scene_asset(scene: &SceneState, name: &str, include_camera: bool) -
         asset.exposed_slots = doc.exposed_slots.clone();
         asset.sub_scenes = doc.sub_scenes.clone();
         asset.connections = doc.connections.clone();
+        // Write back only what actually differs from the prefab defaults: an opened door or a
+        // moved prefab part becomes an `overrides` entry on its instance, untouched fields stay
+        // with the prefab.
+        let live = scene.runtime.collect_prefab_overrides();
+        for inst in asset.sub_scenes.iter_mut() {
+            inst.overrides = live
+                .iter()
+                .filter(|(instance, ..)| *instance == inst.instance_id)
+                .map(
+                    |(_, target_id, field, value)| crate::scene::asset::FieldOverride {
+                        target_id: target_id.clone(),
+                        field: field.clone(),
+                        value: value.clone(),
+                    },
+                )
+                .collect();
+        }
     }
     asset
 }
@@ -1524,7 +1541,8 @@ mod tests {
             .runtime
             .handle_by_id(&door_pid)
             .expect("prefab expansion survives an undo snapshot replay");
-        assert_eq!(undone.runtime.door_is_open(door3), Some(false));
+        // The snapshot carries the live state as an override, so replaying it keeps the open door.
+        assert_eq!(undone.runtime.door_is_open(door3), Some(true));
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1572,6 +1590,112 @@ mod tests {
             .map(|s| s.instance_id.as_str())
             .collect();
         assert_eq!(ids, vec!["door_1", "door_2"]);
+    }
+
+    #[test]
+    fn prefab_edits_are_saved_as_field_overrides_only_where_values_differ() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = format!("target/verugeng_prefab_ov_{nanos}");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(
+            "tests/fixtures/button.scene.ron",
+            format!("{dir}/button.scene.ron"),
+        )
+        .unwrap();
+        std::fs::copy(
+            "tests/fixtures/door.scene.ron",
+            format!("{dir}/door.scene.ron"),
+        )
+        .unwrap();
+        let room = format!(
+            r#"(
+            name: "OverrideRoom",
+            sub_scenes: [
+                (instance_id: "main_door", path: "res://{dir}/door.scene.ron", transform: (position: (4.0, 0.0, 0.0))),
+                (
+                    instance_id: "side_door",
+                    path: "res://{dir}/door.scene.ron",
+                    transform: (position: (-4.0, 0.0, 0.0)),
+                    overrides: [ (target_id: "door_body", field: "door.open", value: Bool(true)) ],
+                ),
+                (instance_id: "wall_btn", path: "res://{dir}/button.scene.ron", transform: (position: (3.2, 0.0, 0.5))),
+            ],
+            connections: [
+                (source_id: "wall_btn/btn_switch", signal: "pressed", target_id: "main_door/door_body", slot: "open"),
+            ],
+        )"#
+        );
+        let room_path = format!("{dir}/room.scene.ron");
+        std::fs::write(&room_path, &room).unwrap();
+
+        let pid = |inst: &str, local: &str| {
+            crate::scene::runtime::PersistentId::new(vec![inst.to_owned()], local)
+        };
+        let mut scene = SceneState::new(7);
+        let mut chrome = EngineChromeState::default();
+        chrome.load_scene_from_path(&room_path, &mut scene);
+
+        // Nothing was edited yet: only the override the file already declared differs.
+        let live = scene.runtime.collect_prefab_overrides();
+        assert_eq!(live.len(), 1, "{live:?}");
+        assert_eq!(live[0].0, "side_door");
+        assert_eq!(live[0].2, "door.open");
+        assert_eq!(live[0].3, crate::scene::asset::OverrideValue::Bool(true));
+
+        // Open the main door through the scene connection.
+        let btn = scene
+            .runtime
+            .handle_by_id(&pid("wall_btn", "btn_switch"))
+            .unwrap();
+        let mut queue = crate::scene::runtime::EventQueue::default();
+        queue.emit(btn, "pressed");
+        queue.flush(&mut scene.runtime);
+        let main_door_body = scene
+            .runtime
+            .handle_by_id(&pid("main_door", "door_body"))
+            .unwrap();
+        assert_eq!(scene.runtime.door_is_open(main_door_body), Some(true));
+
+        assert!(chrome.save_active_scene(&scene, None));
+        let saved =
+            SceneAsset::from_ron_str(&std::fs::read_to_string(&room_path).unwrap()).unwrap();
+        let inst = |id: &str| {
+            saved
+                .sub_scenes
+                .iter()
+                .find(|s| s.instance_id == id)
+                .unwrap()
+        };
+        let main_ov = &inst("main_door").overrides;
+        assert_eq!(main_ov.len(), 1, "only door.open changed: {main_ov:?}");
+        assert!(main_ov.iter().any(|o| o.target_id == "door_body"
+            && o.field == "door.open"
+            && o.value == crate::scene::asset::OverrideValue::Bool(true)));
+        assert_eq!(inst("side_door").overrides.len(), 1);
+        assert!(
+            inst("wall_btn").overrides.is_empty(),
+            "untouched prefab writes no override"
+        );
+
+        // Reopening reproduces the edited state from the overrides alone.
+        let mut reloaded = SceneState::new(7);
+        let mut chrome2 = EngineChromeState::default();
+        chrome2.load_scene_from_path(&room_path, &mut reloaded);
+        let door = reloaded
+            .runtime
+            .handle_by_id(&pid("main_door", "door_body"))
+            .unwrap();
+        assert_eq!(reloaded.runtime.door_is_open(door), Some(true));
+        let side = reloaded
+            .runtime
+            .handle_by_id(&pid("side_door", "door_body"))
+            .unwrap();
+        assert_eq!(reloaded.runtime.door_is_open(side), Some(true));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

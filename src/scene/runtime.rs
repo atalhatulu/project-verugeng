@@ -269,7 +269,19 @@ pub struct RuntimeScene {
     pub features: Vec<Option<SceneFeature>>,
     pub connections: Vec<RuntimeConnection>,
     pub id_map: HashMap<PersistentId, EntityHandle>,
+    /// Every `exposed` field of every expanded prefab instance with the value the prefab itself
+    /// declares (recorded before any `overrides` entry is applied). The editor compares the live
+    /// runtime against these defaults to write back only the fields that really changed.
+    pub exposed_defaults: Vec<ExposedDefault>,
     next_id_counter: u64,
+}
+
+/// One overridable field of a prefab instance: which entity, which field, and the prefab default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExposedDefault {
+    pub pid: PersistentId,
+    pub field: String,
+    pub value: super::asset::OverrideValue,
 }
 
 fn transform_to_mat4(t: &TransformData) -> Mat4 {
@@ -941,6 +953,53 @@ impl RuntimeScene {
         }
     }
 
+    /// Current value of an overridable field, in the same shape `FieldOverride` uses.
+    fn override_value(&self, idx: usize, field: &str) -> Option<super::asset::OverrideValue> {
+        use super::asset::OverrideValue;
+        match field {
+            "door.open" => self.doors[idx].map(|d| OverrideValue::Bool(d.open)),
+            "button.pressed" => self.buttons[idx].map(|b| OverrideValue::Bool(b.pressed)),
+            "light.intensity" => self.lights[idx].map(|l| OverrideValue::Float(l.intensity)),
+            "transform.position" => Some(OverrideValue::Vec3(self.local_transforms[idx].position)),
+            _ => None,
+        }
+    }
+
+    /// Overrides the scene document needs so that reopening it reproduces the current runtime
+    /// state for prefab-owned entities: `(instance_id, target_local_id, field, value)`.
+    ///
+    /// Only fields the prefab exposes and whose current value differs from the prefab default are
+    /// returned; everything else is left to the prefab. Entities deeper than one instance level
+    /// (nested prefabs) are skipped because a root document can only override its own instances.
+    pub fn collect_prefab_overrides(
+        &self,
+    ) -> Vec<(String, String, String, super::asset::OverrideValue)> {
+        let mut out = Vec::new();
+        for def in &self.exposed_defaults {
+            if def.pid.chain.len() != 1 {
+                continue;
+            }
+            let Some(h) = self.id_map.get(&def.pid).copied() else {
+                continue;
+            };
+            if !self.is_alive(h) {
+                continue;
+            }
+            let Some(current) = self.override_value(h.index as usize, &def.field) else {
+                continue;
+            };
+            if current != def.value {
+                out.push((
+                    def.pid.chain[0].clone(),
+                    def.pid.local_id.clone(),
+                    def.field.clone(),
+                    current,
+                ));
+            }
+        }
+        out
+    }
+
     pub fn handle_by_id(&self, id: &PersistentId) -> Option<EntityHandle> {
         self.id_map.get(id).copied().filter(|h| self.is_alive(*h))
     }
@@ -1212,6 +1271,20 @@ impl RuntimeScene {
             local_handles.insert(edef.id.clone(), h);
         }
 
+        // Record the prefab's own values for its exposed fields before any override is applied.
+        for ex in &asset.exposed {
+            let Some(&h) = local_handles.get(&ex.entity_id) else {
+                continue;
+            };
+            if let Some(value) = self.override_value(h.index as usize, &ex.field) {
+                self.exposed_defaults.push(ExposedDefault {
+                    pid: PersistentId::new(chain.to_vec(), &ex.entity_id),
+                    field: ex.field.clone(),
+                    value,
+                });
+            }
+        }
+
         // Apply overrides strictly against `asset.exposed`.
         for ov in overrides {
             let exposed = asset
@@ -1348,6 +1421,84 @@ mod tests {
     const DOOR_RON: &str = include_str!("../../tests/fixtures/door.scene.ron");
     const BUTTON_RON: &str = include_str!("../../tests/fixtures/button.scene.ron");
     const ROOM_RON: &str = include_str!("../../tests/fixtures/room.scene.ron");
+
+    #[test]
+    fn collect_prefab_overrides_reports_only_changed_exposed_fields() {
+        let prefab = r#"(
+            name: "LampSet",
+            exposed: [
+                (entity_id: "lamp", field: "light.intensity"),
+                (entity_id: "lamp", field: "transform.position"),
+            ],
+            entities: [
+                (
+                    id: "lamp",
+                    name: "Lamp",
+                    components: [
+                        Transform((position: (0.0, 2.0, 0.0))),
+                        PointLight(color: (1.0, 1.0, 1.0), intensity: 3.0),
+                    ],
+                ),
+            ],
+        )"#;
+        let root = r#"(
+            name: "Root",
+            sub_scenes: [
+                (instance_id: "a", path: "res://lamp.scene.ron"),
+                (
+                    instance_id: "b",
+                    path: "res://lamp.scene.ron",
+                    overrides: [ (target_id: "lamp", field: "light.intensity", value: Float(9.0)) ],
+                ),
+            ],
+        )"#;
+        let src = MemSource::new(&[
+            ("res://lamp.scene.ron", prefab),
+            ("res://root.scene.ron", root),
+        ]);
+        let mut scene = RuntimeScene::load_root("res://root.scene.ron", &src).unwrap();
+        let live = scene.collect_prefab_overrides();
+        assert_eq!(
+            live,
+            vec![(
+                "b".to_string(),
+                "lamp".to_string(),
+                "light.intensity".to_string(),
+                super::super::asset::OverrideValue::Float(9.0)
+            )],
+            "an untouched instance writes nothing, only the declared override differs"
+        );
+
+        // Live edits to exposed fields are reported; moving a part is an exposed field here.
+        let a = scene
+            .handle_by_id(&PersistentId::new(vec!["a".to_owned()], "lamp"))
+            .unwrap();
+        scene.set_local_transform(
+            a,
+            TransformData {
+                position: [7.0, 0.0, 0.0],
+                ..Default::default()
+            },
+        );
+        let live = scene.collect_prefab_overrides();
+        assert!(live.iter().any(|(inst, target, field, value)| {
+            inst == "a"
+                && target == "lamp"
+                && field == "transform.position"
+                && *value == super::super::asset::OverrideValue::Vec3([7.0, 0.0, 0.0])
+        }));
+        assert!(!live.iter().any(|(inst, _, _, _)| inst == "a" && false));
+
+        // A field the prefab does not expose is never offered for write-back.
+        let lamp_idx = a.index as usize;
+        scene.lights[lamp_idx].as_mut().unwrap().radius = 42.0;
+        let live = scene.collect_prefab_overrides();
+        assert!(
+            live.iter()
+                .all(|(inst, _, field, _)| !(inst == "a" && field == "light.radius")),
+            "unexposed fields must stay prefab-owned"
+        );
+    }
 
     #[test]
     fn to_scene_asset_writes_only_root_entities_for_prefab_scenes() {
