@@ -45,6 +45,9 @@ pub struct PhysicsSystem {
     pub swe_state: [GpuImage; 2],
     pub fracture_buf: GpuBuffer,
     swe_impulse_buf: GpuBuffer,
+    /// Last payload written to `swe_impulse_buf`, so an unchanged frame does not rewrite it
+    /// while the previous frame may still be sampling it.
+    last_impulse_ubo: SweImpulseUbo,
     pub sampler: vk::Sampler,
 
     pool: vk::DescriptorPool,
@@ -158,7 +161,6 @@ impl PhysicsSystem {
             impulses: [[0.0; 4]; MAX_SWE_IMPULSES],
         };
         swe_impulse_buf.write_slice(&[zero_imp])?;
-
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
@@ -293,6 +295,7 @@ impl PhysicsSystem {
             swe_state,
             fracture_buf,
             swe_impulse_buf,
+            last_impulse_ubo: zero_imp,
             sampler,
             pool,
             wind_layout,
@@ -620,6 +623,10 @@ impl PhysicsSystem {
             ],
             impulses: buf,
         };
+        if bytemuck::bytes_of(&ubo) == bytemuck::bytes_of(&self.last_impulse_ubo) {
+            return;
+        }
+        self.last_impulse_ubo = ubo;
         let _ = self.swe_impulse_buf.write_slice(&[ubo]);
     }
 
