@@ -604,7 +604,7 @@ void main() {
     }
 
     vec3 dirt_col = mix(vec3(0.095, 0.075, 0.055), vec3(0.14, 0.11, 0.08), n_mid);
-    vec3 scree_col = mix(vec3(0.125, 0.118, 0.110), vec3(0.195, 0.185, 0.172), gravel_tex);
+    vec3 scree_col = mix(vec3(0.175, 0.172, 0.170), vec3(0.275, 0.270, 0.262), gravel_tex);
     vec4 pbr_s = vec4(0.5);
     vec2 scree_pbr_rg = vec2(0.5);
     float scree_ao = 0.82;
@@ -618,9 +618,9 @@ void main() {
             scree_col = scree_lin;
         } else {
             float scree_luma = dot(scree_lin, vec3(0.2126, 0.7152, 0.0722));
-            vec3 cool_scree = mix(scree_lin, vec3(scree_luma), 0.45) * vec3(0.92, 0.96, 1.03);
-            float scree_macro = mix(0.80, 1.18, fbm3(v_world_pos.xz * 0.018));
-            scree_col = mix(scree_col, cool_scree * 1.06, 0.88) * scree_macro;
+            scree_lin = mix(scree_lin, vec3(scree_luma), 0.28) * vec3(1.36, 1.38, 1.40);
+            float scree_macro = mix(0.86, 1.14, fbm3(v_world_pos.xz * 0.018));
+            scree_col = mix(scree_col, scree_lin, 0.86) * scree_macro;
         }
         scree_pbr_rg = pbr_s_no.rg;
         scree_ao = pbr_s_no.b;
@@ -631,13 +631,13 @@ void main() {
     float strata_warp = fbm3(v_world_pos.xz * 0.014) * 14.0;
     float geo_strata = sin(0.32 * (v_world_pos.y + v_world_pos.x * 0.22 - v_world_pos.z * 0.14 + strata_warp));
     float geo_band = smoothstep(-0.45, 0.55, geo_strata);
-    // Physical basalt cliff [0.07, 0.07, 0.08] vs dry granite [0.22, 0.22, 0.23].
-    vec3 rock_dark = vec3(0.07, 0.07, 0.08);
-    vec3 rock_light = vec3(0.22, 0.22, 0.23);
-    float rock_cavity_mod = mix(0.68, 1.18, dip_band)
-        * mix(0.32, 1.0, pow(smoothstep(0.18, 0.76, couloir), 1.35))
-        * mix(0.45, 1.0, cracks)
-        * mix(1.0, 1.18, ridge_mask);
+    // Bright sunlit cool silver-beige granite (~1.42x lift) while preserving dark sharp crevices.
+    vec3 rock_dark = vec3(0.10, 0.105, 0.115);
+    vec3 rock_light = vec3(0.32, 0.325, 0.335);
+    float rock_cavity_mod = mix(0.72, 1.16, dip_band)
+        * mix(0.42, 1.0, pow(smoothstep(0.18, 0.76, couloir), 1.35))
+        * mix(0.55, 1.0, cracks)
+        * mix(1.0, 1.16, ridge_mask);
     vec3 rock_col = mix(rock_dark, rock_light, mix(strata, geo_band, 0.35) * mix(0.70, 1.15, micro_grain))
         * rock_cavity_mod;
     vec3 rock_pbr_pert = vec3(0.0);
@@ -780,7 +780,7 @@ void main() {
             rock_col = rock_pbr_lin;
         } else {
             float rock_luma = dot(rock_pbr_lin, vec3(0.2126, 0.7152, 0.0722));
-            rock_pbr_lin = mix(rock_pbr_lin, vec3(rock_luma), 0.58) * vec3(0.91, 0.96, 1.05);
+            rock_pbr_lin = mix(rock_pbr_lin, vec3(rock_luma), 0.36) * vec3(1.38, 1.40, 1.44);
             rock_col = mix(rock_col, rock_pbr_lin * rock_cavity_mod, 0.85) * rock_macro_tint;
         }
         rock_rough = mix(rock_rough, clamp(pbr_no.a, 0.60, 0.85), 0.70);
@@ -1112,8 +1112,9 @@ void main() {
     vec3 sky_up = sample_sky(vec3(0.0, 0.96, 0.0));
     vec3 sky_mid_sun = sample_sky(normalize(vec3(l.x, 0.40, l.z)));
     vec3 sky_irrad = fix_sky_sh ? eval_sky_sh(bent_n) : (eval_sky_sh(bent_n) * INV_PI);
-    // Lift sunset/twilight shadows with authentic cool zenith blue sky fill instead of black-brown crush.
-    sky_irrad += (sky_up * 0.55 + vec3(0.018, 0.032, 0.068)) * (low_sun * clamp(bent_n.y * 0.5 + 0.5, 0.25, 1.0));
+    // Cool sky-blue daylight fill so shaded slopes stay readable instead of crushing near black.
+    sky_irrad += (sky_up * 0.65 + vec3(0.042, 0.068, 0.115)) * (sun_above * clamp(bent_n.y * 0.45 + 0.55, 0.38, 1.0));
+    sky_irrad += (sky_up * 0.35 + vec3(0.018, 0.032, 0.068)) * (low_sun * clamp(bent_n.y * 0.5 + 0.5, 0.25, 1.0));
     if (precip_lit > 0.001) {
         float day_k = smoothstep(-0.08, 0.22, l.y);
         float overcast_hemi = clamp(n.y * 0.45 + 0.55, 0.35, 1.0);
@@ -1121,11 +1122,11 @@ void main() {
         sky_irrad = mix(sky_irrad, overcast_sky, precip_lit * 0.84);
     }
     vec3 ao_mb = gtao_multi_bounce(ao, albedo);
-    vec3 ambient = albedo * sky_irrad * (1.18 * INV_PI) * ao_mb;
+    vec3 ambient = albedo * sky_irrad * (1.28 * INV_PI) * ao_mb;
 
     // 1st-bounce sunlit slope/ground GI for shaded valley walls (warm indirect sunlight).
     float bounce_facing = clamp(dot(n, -vec3(l.x, -0.35, l.z)), 0.0, 1.0);
-    ambient += albedo * sun_t * vec3(0.16, 0.14, 0.09)
+    ambient += albedo * sun_t * vec3(0.22, 0.19, 0.13)
         * bounce_facing * sun_above * mix(1.0, 0.15, precip_lit)
         * (1.0 - shadow * 0.55) * gtao_multi_bounce(gtao, albedo);
 
