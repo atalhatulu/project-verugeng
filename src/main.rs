@@ -17,6 +17,9 @@ fn main() -> ExitCode {
         config.window.width = w;
         config.window.height = h;
     }
+    if args.iter().any(|a| a == "--no-vsync") {
+        config.window.vsync = false;
+    }
 
     if args.iter().any(|a| a == "--bootstrap-only") {
         return match run_bootstrap_check(config) {
