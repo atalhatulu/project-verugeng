@@ -209,12 +209,12 @@ void main() {
     }
     v_archetype = archetype;
     v_tip_weight = is_grass
-        ? clamp(i_pos.y / 0.72, 0.0, 1.0)
+        ? clamp(i_pos.y / 0.36, 0.0, 1.0)
         : (is_tree
             ? smoothstep(0.45, 2.4, length(i_pos.xz))
             : (is_rock ? 0.0 : smoothstep(0.2, 0.9, i_pos.y)));
     v_crown_ao = is_grass
-        ? clamp(0.45 + v_tip_weight * 0.55, 0.40, 1.0)
+        ? clamp(0.65 + v_tip_weight * 0.35, 0.65, 1.0)
         : (is_tree
             ? clamp(0.42 + length(i_pos.xz) * 0.22 + i_pos.y * 0.055, 0.38, 1.0)
             : clamp(0.65 + i_pos.y * 0.35, 0.55, 1.0));

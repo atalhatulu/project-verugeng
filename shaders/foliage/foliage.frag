@@ -511,9 +511,9 @@ void main() {
         base_color = mix(base_color, vec3(0.032, 0.062, 0.022), moss * 0.65);
     } else if (v_archetype > 7.5) {
         // Opaque lush Nordic meadow grass (zero discard): dark root -> golden-straw mid -> sunlit tip.
-        vec3 g_root = vec3(0.042, 0.056, 0.022);
-        vec3 g_mid = mix(vec3(0.145, 0.168, 0.052), vec3(0.235, 0.195, 0.068), smoothstep(0.32, 0.88, v_biome_var));
-        vec3 g_tip = mix(vec3(0.285, 0.275, 0.095), vec3(0.385, 0.305, 0.105), smoothstep(0.28, 0.85, v_biome_var));
+        vec3 g_root = vec3(0.065, 0.052, 0.024);
+        vec3 g_mid = mix(vec3(0.18, 0.145, 0.058), vec3(0.24, 0.185, 0.072), smoothstep(0.25, 0.85, v_biome_var));
+        vec3 g_tip = mix(vec3(0.32, 0.265, 0.11), vec3(0.42, 0.33, 0.135), smoothstep(0.20, 0.82, v_biome_var));
         vec3 grass_col = (v_tip_weight < 0.5)
             ? mix(g_root, g_mid, v_tip_weight * 2.0)
             : mix(g_mid, g_tip, (v_tip_weight - 0.5) * 2.0);
