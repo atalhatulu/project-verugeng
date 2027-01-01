@@ -758,6 +758,54 @@ impl WaterSystem {
                 vk::AccessFlags2::SHADER_STORAGE_WRITE,
             );
         }
+        // FFT outputs are written by BOTH FFT passes (register 0 of the pass shader), so their
+        // GENERAL transition must precede the horizontal pass, not sit between the two passes.
+        cmd_fft_barrier(
+            device,
+            cmd,
+            self.fft_disp.image,
+            if first_frame {
+                vk::ImageLayout::UNDEFINED
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            },
+            vk::ImageLayout::GENERAL,
+            if first_frame {
+                vk::PipelineStageFlags2::TOP_OF_PIPE
+            } else {
+                vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER
+            },
+            if first_frame {
+                vk::AccessFlags2::NONE
+            } else {
+                vk::AccessFlags2::SHADER_SAMPLED_READ
+            },
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+        );
+        cmd_fft_barrier(
+            device,
+            cmd,
+            self.fft_grad_foam.image,
+            if first_frame {
+                vk::ImageLayout::UNDEFINED
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            },
+            vk::ImageLayout::GENERAL,
+            if first_frame {
+                vk::PipelineStageFlags2::TOP_OF_PIPE
+            } else {
+                vk::PipelineStageFlags2::FRAGMENT_SHADER
+            },
+            if first_frame {
+                vk::AccessFlags2::NONE
+            } else {
+                vk::AccessFlags2::SHADER_SAMPLED_READ
+            },
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+        );
         let axis_h: u32 = 0;
         unsafe {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.fft_pass_pipe);
@@ -791,40 +839,6 @@ impl WaterSystem {
                 vk::AccessFlags2::SHADER_STORAGE_READ,
             );
         }
-        cmd_fft_barrier(
-            device,
-            cmd,
-            self.fft_disp.image,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::GENERAL,
-            vk::PipelineStageFlags2::TOP_OF_PIPE,
-            vk::AccessFlags2::NONE,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_WRITE,
-        );
-        cmd_fft_barrier(
-            device,
-            cmd,
-            self.fft_grad_foam.image,
-            if first_frame {
-                vk::ImageLayout::UNDEFINED
-            } else {
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-            },
-            vk::ImageLayout::GENERAL,
-            if first_frame {
-                vk::PipelineStageFlags2::TOP_OF_PIPE
-            } else {
-                vk::PipelineStageFlags2::FRAGMENT_SHADER
-            },
-            if first_frame {
-                vk::AccessFlags2::NONE
-            } else {
-                vk::AccessFlags2::SHADER_SAMPLED_READ
-            },
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-        );
         let axis_v: u32 = 1;
         unsafe {
             device.cmd_bind_descriptor_sets(
