@@ -541,6 +541,21 @@ impl VulkanRenderer {
     }
 
     pub fn reload_shaders(&mut self) -> Result<(), String> {
+        let retire_after = self.sync.latest_submitted_timeline_value();
+        // Old pipelines handed back by subsystems that already swapped to the new ones. If a
+        // later step fails these are unreferenced but still alive, so they must be retired
+        // exactly like on the success path instead of leaking.
+        let mut retired: Vec<vk::Pipeline> = Vec::new();
+        macro_rules! abort_reload {
+            ($err:expr) => {{
+                for pipe in retired.drain(..) {
+                    self.deferred_deletions.push_pipeline(retire_after, pipe);
+                }
+                self.shader_status = "ERR".to_string();
+                return Err(format!("{}", $err));
+            }};
+        }
+
         let sky_view_spv = compile_glsl_to_spv("sky/sky_view.comp")?;
         let fullscreen_vert_spv = compile_glsl_to_spv("sky/fullscreen.vert")?;
         let sky_hdr_frag_spv = compile_glsl_to_spv("sky/sky_hdr.frag")?;
@@ -554,14 +569,14 @@ impl VulkanRenderer {
         let foliage_vert_spv = compile_glsl_to_spv("foliage/foliage.vert")?;
         let foliage_frag_spv = compile_glsl_to_spv("foliage/foliage.frag")?;
 
-        let new_terrain_pipe = self
-            .terrain
-            .create_draw_pipeline_from_spv(
-                &self.context.device,
-                &terrain_vert_spv,
-                &terrain_frag_spv,
-            )
-            .map_err(|e| format!("{e}"))?;
+        let new_terrain_pipe = match self.terrain.create_draw_pipeline_from_spv(
+            &self.context.device,
+            &terrain_vert_spv,
+            &terrain_frag_spv,
+        ) {
+            Ok(p) => p,
+            Err(e) => abort_reload!(e),
+        };
 
         let old_sky_pipes = match self.sky.reload_pipelines(
             &self.context.device,
@@ -576,8 +591,7 @@ impl VulkanRenderer {
             Ok(p) => p,
             Err(e) => {
                 unsafe { self.context.device.destroy_pipeline(new_terrain_pipe, None) };
-                self.shader_status = "ERR".to_string();
-                return Err(format!("{e}"));
+                abort_reload!(e)
             }
         };
 
@@ -590,8 +604,8 @@ impl VulkanRenderer {
             Ok(p) => p,
             Err(e) => {
                 unsafe { self.context.device.destroy_pipeline(new_terrain_pipe, None) };
-                self.shader_status = "ERR".to_string();
-                return Err(format!("{e}"));
+                retired.extend(old_sky_pipes);
+                abort_reload!(e)
             }
         };
 
@@ -603,8 +617,9 @@ impl VulkanRenderer {
                 Ok(p) => p,
                 Err(e) => {
                     unsafe { self.context.device.destroy_pipeline(new_terrain_pipe, None) };
-                    self.shader_status = "ERR".to_string();
-                    return Err(format!("{e}"));
+                    retired.extend(old_sky_pipes);
+                    retired.extend(old_cloud_pipes);
+                    abort_reload!(e)
                 }
             };
 
@@ -616,12 +631,14 @@ impl VulkanRenderer {
             Ok(p) => p,
             Err(e) => {
                 unsafe { self.context.device.destroy_pipeline(new_terrain_pipe, None) };
-                self.shader_status = "ERR".to_string();
-                return Err(format!("{e}"));
+                retired.extend(old_sky_pipes);
+                retired.extend(old_cloud_pipes);
+                retired.push(old_water_pipe);
+                retired.extend(old_water_wire);
+                abort_reload!(e)
             }
         };
 
-        let retire_after = self.sync.latest_submitted_timeline_value();
         let old_terrain_pipe = self.terrain.swap_draw_pipeline(new_terrain_pipe);
         self.deferred_deletions
             .push_pipeline(retire_after, old_terrain_pipe);
@@ -635,21 +652,14 @@ impl VulkanRenderer {
         {
             self.deferred_deletions.push_pipeline(retire_after, old_tw);
         }
-        self.deferred_deletions
-            .push_pipeline(retire_after, old_foliage_pipe);
-        if let Some(old_fw) = old_foliage_wire {
-            self.deferred_deletions.push_pipeline(retire_after, old_fw);
-        }
-        self.deferred_deletions
-            .push_pipeline(retire_after, old_water_pipe);
-        if let Some(old_ww) = old_water_wire {
-            self.deferred_deletions.push_pipeline(retire_after, old_ww);
-        }
-        for old_pipe in old_sky_pipes {
-            self.deferred_deletions
-                .push_pipeline(retire_after, old_pipe);
-        }
-        for old_pipe in old_cloud_pipes {
+        retired.push(old_foliage_pipe);
+        retired.extend(old_foliage_wire);
+        retired.push(old_water_pipe);
+        retired.extend(old_water_wire);
+        retired.extend(old_sky_pipes);
+        retired.extend(old_cloud_pipes);
+
+        for old_pipe in retired {
             self.deferred_deletions
                 .push_pipeline(retire_after, old_pipe);
         }
@@ -965,6 +975,22 @@ impl VulkanRenderer {
                 idx,
             );
         };
+        // A recording error must end the command buffer before returning; otherwise the next
+        // frame's reset_command_buffer fails with "buffer still in recording state" and every
+        // later frame cascades.
+        macro_rules! record_try {
+            ($expr:expr) => {
+                match $expr {
+                    Ok(value) => value,
+                    Err(err) => {
+                        unsafe {
+                            let _ = device.end_command_buffer(cmd);
+                        }
+                        return Err(err);
+                    }
+                }
+            };
+        }
 
         // 1. Sky LUTs + optional Phase 3 GPU physics step.
         write_ts(0);
@@ -1461,8 +1487,10 @@ impl VulkanRenderer {
             crate::scene::asset::EnvironmentMode::Empty { .. }
         ) && (scene.show_hud || scene.show_crosshair || scene.show_menu)
         {
-            self.hud
-                .record(device, cmd, frame_idx, sc_view, extent, hud_metrics)?;
+            record_try!(
+                self.hud
+                    .record(device, cmd, frame_idx, sc_view, extent, hud_metrics)
+            );
         }
 
         // 8b. Optional native egui Editor / Play overlay pass.
@@ -1509,7 +1537,7 @@ impl VulkanRenderer {
         let mut screenshot_buf =
             if screenshot_target.is_some() && self.swapchain.supports_transfer_src {
                 let byte_len = (extent.width as u64) * (extent.height as u64) * 4;
-                let buf = GpuBuffer::new_host_visible(
+                let buf = record_try!(GpuBuffer::new_host_visible(
                     device,
                     &mut self.context.allocator,
                     &mut self.budget,
@@ -1517,7 +1545,7 @@ impl VulkanRenderer {
                     byte_len,
                     vk::BufferUsageFlags::TRANSFER_DST,
                     VramCategory::Misc,
-                )?;
+                ));
                 cmd_image_barrier(
                     device,
                     cmd,
