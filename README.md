@@ -23,4 +23,4 @@ Mimari kararlar ve donanım bütçesi ayrıntıları için [docs/ARCHITECTURE_DE
 
 ## Durum
 
-Faz 0 → Faz 1a/1b → Faz 2a → Faz 2b-1/2b-2/2b-3 → Faz 3 tamamlandı (`AMD Radeon RX 5500 XT`, 39/39 test, **143 FPS / 7.04 ms**, VRAM **143.3 / 3062 MiB**, `validation: 0 error(s), 0 warning(s)`). Sabit kamera referans görüntüleri `screenshots/` klasöründedir (Git dışı).
+Faz 0 → Faz 1a/1b → Faz 2a → Faz 2b-1/2b-2/2b-3 → Faz 3 tamamlandı (`AMD Radeon RX 5500 XT`). Test: **145 geçen / 0 kırık** (`138` lib + `2` main + `5` arch). Debug build'de `VK_LAYER_KHRONOS_validation` açıkken `--scene=terrain`, `--tree-lab`, `--scene=cloth_lab` → `validation: 0 error(s), 0 warning(s)`. 1920×1046 karede VRAM ~**599 MiB**. Sabit kamera referans görüntüleri `screenshots/` klasöründedir (Git dışı). Açık işler: `cloth_lab` dışındaki stüdyo sahneleri ve `water_lab`'ın debug build'deki device-lost'u (release smoke'da çalışıyor; kök neden araştırılıyor).
