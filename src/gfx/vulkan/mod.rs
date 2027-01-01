@@ -392,8 +392,8 @@ impl VulkanRenderer {
             context.hdr_format,
             vk::Format::D32_SFLOAT,
             &[frame_ubos[0].buffer, frame_ubos[1].buffer],
-            atmo_ubos[0].buffer,
-            shadow_ubos[0].buffer,
+            &std::array::from_fn(|i| atmo_ubos[i].buffer),
+            &std::array::from_fn(|i| shadow_ubos[i].buffer),
             sky.transmittance_view(),
             sky.sky_view_view(),
             sky.sampler(),
@@ -939,6 +939,17 @@ impl VulkanRenderer {
                 )
                 .map_err(|e| EngineError::Vulkan(format!("begin_command_buffer failed: {e}")))?;
             device.cmd_reset_query_pool(cmd, query_pool, 0, 24);
+            // Frame-start barrier: single-copy render targets (hdr_color, depth, CSM, TAA/bloom/AO/froxel
+            // histories) are rewritten every frame while the previous frame may still be reading them.
+            // Submission only waits on the swapchain acquire semaphore, so without this the frame N writes
+            // can race frame N-1 reads (WAR). A global all-commands barrier covers every shared target.
+            let frame_start = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            let frame_start_dep = vk::DependencyInfo::default().memory_barriers(&frame_start);
+            device.cmd_pipeline_barrier2(cmd, &frame_start_dep);
         }
         let write_ts = |idx: u32| unsafe {
             device.cmd_write_timestamp2(
@@ -1829,10 +1840,10 @@ fn parse_gltf_bench_config_from_env() -> GltfBenchConfig {
             lineup = true;
         } else if let Some(v) = arg.strip_prefix("--gltf-lod-force=") {
             force_lod = v.parse::<u32>().ok();
-        } else if let Some(v) = arg.strip_prefix("--gltf-count=") {
-            if let Ok(n) = v.parse::<usize>() {
-                count = n.max(1);
-            }
+        } else if let Some(v) = arg.strip_prefix("--gltf-count=")
+            && let Ok(n) = v.parse::<usize>()
+        {
+            count = n.max(1);
         }
     }
     GltfBenchConfig {

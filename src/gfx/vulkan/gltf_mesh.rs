@@ -150,8 +150,8 @@ impl GltfMeshSystem {
         hdr_format: vk::Format,
         depth_format: vk::Format,
         frame_buffers: &[vk::Buffer; FRAMES_IN_FLIGHT],
-        atmo_buffer: vk::Buffer,
-        shadow_buffer: vk::Buffer,
+        atmo_buffers: &[vk::Buffer; FRAMES_IN_FLIGHT],
+        shadow_buffers: &[vk::Buffer; FRAMES_IN_FLIGHT],
         transmittance_view: vk::ImageView,
         sky_view_view: vk::ImageView,
         sky_sampler: vk::Sampler,
@@ -296,12 +296,12 @@ impl GltfMeshSystem {
                 range: vk::WHOLE_SIZE,
             }];
             let a_info = [vk::DescriptorBufferInfo {
-                buffer: atmo_buffer,
+                buffer: atmo_buffers[i],
                 offset: 0,
                 range: vk::WHOLE_SIZE,
             }];
             let s_info = [vk::DescriptorBufferInfo {
-                buffer: shadow_buffer,
+                buffer: shadow_buffers[i],
                 offset: 0,
                 range: vk::WHOLE_SIZE,
             }];
@@ -683,9 +683,14 @@ impl GltfMeshSystem {
                 &[self.scene_sets[frame_idx]],
                 &[],
             );
-            for cascade in 0..CSM_CASCADE_COUNT {
+            for (cascade, csm_layer_view) in csm_map
+                .layer_views
+                .iter()
+                .enumerate()
+                .take(CSM_CASCADE_COUNT)
+            {
                 let da = vk::RenderingAttachmentInfo::default()
-                    .image_view(csm_map.layer_views[cascade as usize])
+                    .image_view(*csm_layer_view)
                     .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
                     .load_op(vk::AttachmentLoadOp::LOAD)
                     .store_op(vk::AttachmentStoreOp::STORE);
@@ -951,7 +956,7 @@ fn build_instance_layout(count: usize) -> (Vec<[f32; 3]>, Vec<f32>) {
         let gx = (i % side) as f32 - half;
         let gz = (i / side) as f32 - half;
         positions.push([gx * spacing + 4.5, 0.0, gz * spacing]);
-        yaws.push((i as f32) * 1.618_034 * std::f32::consts::TAU);
+        yaws.push((i as f32) * std::f32::consts::GOLDEN_RATIO * std::f32::consts::TAU);
     }
     (positions, yaws)
 }
