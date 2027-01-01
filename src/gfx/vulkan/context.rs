@@ -57,6 +57,9 @@ pub struct VulkanContext {
     pub anisotropy_supported: bool,
     pub validation_enabled: bool,
     pub validation: ValidationCounters,
+    /// Owns the callback user data handed to the debug messenger; kept alive until Drop.
+    #[allow(dead_code)]
+    debug_user_data: Option<Arc<ValidationCounters>>,
     allocator_dropped: bool,
 }
 
@@ -107,9 +110,14 @@ impl VulkanContext {
         let instance = unsafe { entry.create_instance(&instance_info, None) }
             .map_err(|e| EngineError::Vulkan(format!("create_instance failed: {e}")))?;
 
+        let mut debug_user_data: Option<Arc<ValidationCounters>> = None;
         let (debug_utils_loader, debug_messenger) = if validation_available {
             let loader = debug_utils::Instance::new(&entry, &instance);
-            let user_data = Arc::into_raw(Arc::new(validation.clone())) as *mut c_void;
+            // Owned by the context for as long as the messenger exists (Drop destroys the
+            // messenger before the fields go away), so the callback pointer stays valid
+            // without leaking a raw Arc.
+            let counter_arc = Arc::new(validation.clone());
+            let user_data = Arc::as_ptr(&counter_arc) as *mut c_void;
             let messenger_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
                 .message_severity(
                     vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
@@ -124,10 +132,9 @@ impl VulkanContext {
                 .user_data(user_data);
             let messenger = unsafe { loader.create_debug_utils_messenger(&messenger_info, None) }
                 .map_err(|e| {
-                // Reclaim the cloned Arc if messenger creation fails.
-                let _ = unsafe { Arc::from_raw(user_data as *const ValidationCounters) };
                 EngineError::Vulkan(format!("create_debug_utils_messenger failed: {e}"))
             })?;
+            debug_user_data = Some(counter_arc);
             (Some(loader), messenger)
         } else {
             (None, vk::DebugUtilsMessengerEXT::null())
@@ -217,6 +224,7 @@ impl VulkanContext {
             anisotropy_supported,
             validation_enabled: validation_available,
             validation,
+            debug_user_data,
             allocator_dropped: false,
         })
     }

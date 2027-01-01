@@ -42,13 +42,13 @@ pub enum ScreenshotTarget<'a> {
 use crate::gfx::vulkan::buffer::GpuBuffer;
 use crate::gfx::vulkan::clouds::CloudSystem;
 use crate::gfx::vulkan::context::VulkanContext;
+use crate::gfx::vulkan::fog_lab::FogLabPass;
 use crate::gfx::vulkan::foliage::FoliageSystem;
 use crate::gfx::vulkan::gltf_mesh::{GltfBenchConfig, GltfMeshSystem};
 use crate::gfx::vulkan::hot_reload::compile_glsl_to_spv;
 use crate::gfx::vulkan::hud::{GpuPassTimings, HudMetrics, HudSystem};
 use crate::gfx::vulkan::image::GpuImage;
 use crate::gfx::vulkan::materials::MaterialLibrary;
-use crate::gfx::vulkan::fog_lab::FogLabPass;
 use crate::gfx::vulkan::mesh::PrimitiveMeshSystem;
 use crate::gfx::vulkan::physics::PhysicsSystem;
 use crate::gfx::vulkan::post::PostProcessSystem;
@@ -392,8 +392,8 @@ impl VulkanRenderer {
             context.hdr_format,
             vk::Format::D32_SFLOAT,
             &[frame_ubos[0].buffer, frame_ubos[1].buffer],
-            atmo_ubos[0].buffer,
-            shadow_ubos[0].buffer,
+            &std::array::from_fn(|i| atmo_ubos[i].buffer),
+            &std::array::from_fn(|i| shadow_ubos[i].buffer),
             sky.transmittance_view(),
             sky.sky_view_view(),
             sky.sampler(),
@@ -541,6 +541,21 @@ impl VulkanRenderer {
     }
 
     pub fn reload_shaders(&mut self) -> Result<(), String> {
+        let retire_after = self.sync.latest_submitted_timeline_value();
+        // Old pipelines handed back by subsystems that already swapped to the new ones. If a
+        // later step fails these are unreferenced but still alive, so they must be retired
+        // exactly like on the success path instead of leaking.
+        let mut retired: Vec<vk::Pipeline> = Vec::new();
+        macro_rules! abort_reload {
+            ($err:expr) => {{
+                for pipe in retired.drain(..) {
+                    self.deferred_deletions.push_pipeline(retire_after, pipe);
+                }
+                self.shader_status = "ERR".to_string();
+                return Err(format!("{}", $err));
+            }};
+        }
+
         let sky_view_spv = compile_glsl_to_spv("sky/sky_view.comp")?;
         let fullscreen_vert_spv = compile_glsl_to_spv("sky/fullscreen.vert")?;
         let sky_hdr_frag_spv = compile_glsl_to_spv("sky/sky_hdr.frag")?;
@@ -554,14 +569,14 @@ impl VulkanRenderer {
         let foliage_vert_spv = compile_glsl_to_spv("foliage/foliage.vert")?;
         let foliage_frag_spv = compile_glsl_to_spv("foliage/foliage.frag")?;
 
-        let new_terrain_pipe = self
-            .terrain
-            .create_draw_pipeline_from_spv(
-                &self.context.device,
-                &terrain_vert_spv,
-                &terrain_frag_spv,
-            )
-            .map_err(|e| format!("{e}"))?;
+        let new_terrain_pipe = match self.terrain.create_draw_pipeline_from_spv(
+            &self.context.device,
+            &terrain_vert_spv,
+            &terrain_frag_spv,
+        ) {
+            Ok(p) => p,
+            Err(e) => abort_reload!(e),
+        };
 
         let old_sky_pipes = match self.sky.reload_pipelines(
             &self.context.device,
@@ -576,8 +591,7 @@ impl VulkanRenderer {
             Ok(p) => p,
             Err(e) => {
                 unsafe { self.context.device.destroy_pipeline(new_terrain_pipe, None) };
-                self.shader_status = "ERR".to_string();
-                return Err(format!("{e}"));
+                abort_reload!(e)
             }
         };
 
@@ -590,8 +604,8 @@ impl VulkanRenderer {
             Ok(p) => p,
             Err(e) => {
                 unsafe { self.context.device.destroy_pipeline(new_terrain_pipe, None) };
-                self.shader_status = "ERR".to_string();
-                return Err(format!("{e}"));
+                retired.extend(old_sky_pipes);
+                abort_reload!(e)
             }
         };
 
@@ -603,8 +617,9 @@ impl VulkanRenderer {
                 Ok(p) => p,
                 Err(e) => {
                     unsafe { self.context.device.destroy_pipeline(new_terrain_pipe, None) };
-                    self.shader_status = "ERR".to_string();
-                    return Err(format!("{e}"));
+                    retired.extend(old_sky_pipes);
+                    retired.extend(old_cloud_pipes);
+                    abort_reload!(e)
                 }
             };
 
@@ -616,12 +631,14 @@ impl VulkanRenderer {
             Ok(p) => p,
             Err(e) => {
                 unsafe { self.context.device.destroy_pipeline(new_terrain_pipe, None) };
-                self.shader_status = "ERR".to_string();
-                return Err(format!("{e}"));
+                retired.extend(old_sky_pipes);
+                retired.extend(old_cloud_pipes);
+                retired.push(old_water_pipe);
+                retired.extend(old_water_wire);
+                abort_reload!(e)
             }
         };
 
-        let retire_after = self.sync.latest_submitted_timeline_value();
         let old_terrain_pipe = self.terrain.swap_draw_pipeline(new_terrain_pipe);
         self.deferred_deletions
             .push_pipeline(retire_after, old_terrain_pipe);
@@ -635,21 +652,14 @@ impl VulkanRenderer {
         {
             self.deferred_deletions.push_pipeline(retire_after, old_tw);
         }
-        self.deferred_deletions
-            .push_pipeline(retire_after, old_foliage_pipe);
-        if let Some(old_fw) = old_foliage_wire {
-            self.deferred_deletions.push_pipeline(retire_after, old_fw);
-        }
-        self.deferred_deletions
-            .push_pipeline(retire_after, old_water_pipe);
-        if let Some(old_ww) = old_water_wire {
-            self.deferred_deletions.push_pipeline(retire_after, old_ww);
-        }
-        for old_pipe in old_sky_pipes {
-            self.deferred_deletions
-                .push_pipeline(retire_after, old_pipe);
-        }
-        for old_pipe in old_cloud_pipes {
+        retired.push(old_foliage_pipe);
+        retired.extend(old_foliage_wire);
+        retired.push(old_water_pipe);
+        retired.extend(old_water_wire);
+        retired.extend(old_sky_pipes);
+        retired.extend(old_cloud_pipes);
+
+        for old_pipe in retired {
             self.deferred_deletions
                 .push_pipeline(retire_after, old_pipe);
         }
@@ -661,16 +671,112 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    pub fn extent(&self) -> vk::Extent2D {
+        self.swapchain.extent
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), EngineError> {
         if width == 0 || height == 0 {
             return Ok(());
         }
+        // A full device idle, not just our timeline: a pending present is a queue operation that
+        // still owns the swapchain image and the render-finished semaphore, so waiting for the
+        // submission to finish is not enough before destroying them (validation says "currently
+        // in use by VkQueue" otherwise).
         unsafe { self.context.device.device_wait_idle() }
             .map_err(|e| EngineError::Vulkan(format!("device_wait_idle failed: {e}")))?;
 
         let old_swapchain = self.swapchain.swapchain;
-        let new_swapchain =
+        let mut new_swapchain =
             SwapchainState::new(&self.context, width, height, self.vsync, old_swapchain)?;
+
+        let extent = new_swapchain.extent;
+        // Phase 1: build every replacement resource. Nothing live is destroyed until every
+        // allocation succeeded, so a failure (VRAM budget included) leaves the renderer at its
+        // previous size instead of half transitioned.
+        let (new_hdr_color, new_depth) =
+            match create_render_targets(&mut self.context, &mut self.budget, extent) {
+                Ok(targets) => targets,
+                Err(err) => {
+                    new_swapchain.destroy(&self.context.device);
+                    return Err(err);
+                }
+            };
+        let new_clouds = match self.clouds.prepare_resize(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+            extent,
+        ) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                discard_new_resize_targets(
+                    &self.context.device,
+                    &mut self.context.allocator,
+                    &mut self.budget,
+                    new_swapchain,
+                    new_hdr_color,
+                    new_depth,
+                );
+                return Err(err);
+            }
+        };
+        let new_post = match self.post.prepare_resize(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+            extent,
+        ) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                new_clouds.discard(
+                    &self.context.device,
+                    &mut self.context.allocator,
+                    &mut self.budget,
+                );
+                discard_new_resize_targets(
+                    &self.context.device,
+                    &mut self.context.allocator,
+                    &mut self.budget,
+                    new_swapchain,
+                    new_hdr_color,
+                    new_depth,
+                );
+                return Err(err);
+            }
+        };
+        let new_water = match self.water.prepare_resize(
+            &self.context.device,
+            &mut self.context.allocator,
+            &mut self.budget,
+            extent,
+        ) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                new_post.discard(
+                    &self.context.device,
+                    &mut self.context.allocator,
+                    &mut self.budget,
+                );
+                new_clouds.discard(
+                    &self.context.device,
+                    &mut self.context.allocator,
+                    &mut self.budget,
+                );
+                discard_new_resize_targets(
+                    &self.context.device,
+                    &mut self.context.allocator,
+                    &mut self.budget,
+                    new_swapchain,
+                    new_hdr_color,
+                    new_depth,
+                );
+                return Err(err);
+            }
+        };
+
+        // Phase 2: commit. Nothing below can fail except semaphore creation, and every target is
+        // already built.
         self.swapchain.destroy(&self.context.device);
         self.swapchain = new_swapchain;
         self.sync
@@ -687,29 +793,27 @@ impl VulkanRenderer {
             &mut self.budget,
         );
 
-        let (hdr_color, depth) =
-            create_render_targets(&mut self.context, &mut self.budget, self.swapchain.extent)?;
-        self.hdr_color = hdr_color;
-        self.depth = depth;
+        self.hdr_color = new_hdr_color;
+        self.depth = new_depth;
 
-        self.clouds.resize(
+        self.clouds.commit_resize(
             &self.context.device,
             &mut self.context.allocator,
             &mut self.budget,
-            self.swapchain.extent,
+            new_clouds,
             &self.frame_ubos,
             &self.atmo_ubos,
             self.depth.view,
             self.sky.transmittance_view(),
             self.sky.sky_view_view(),
             self.sky.sampler(),
-        )?;
+        );
 
-        self.post.resize(
+        self.post.commit_resize(
             &self.context.device,
             &mut self.context.allocator,
             &mut self.budget,
-            self.swapchain.extent,
+            new_post,
             &self.frame_ubos,
             &self.atmo_ubos,
             &self.terrain_ubos,
@@ -723,13 +827,13 @@ impl VulkanRenderer {
             self.sky.sampler(),
             self.shadows.csm_map.view,
             self.shadows.sampler,
-        )?;
+        );
 
-        self.water.resize(
+        self.water.commit_resize(
             &self.context.device,
             &mut self.context.allocator,
             &mut self.budget,
-            self.swapchain.extent,
+            new_water,
             &self.frame_ubos,
             &self.atmo_ubos,
             &self.terrain_ubos,
@@ -746,7 +850,7 @@ impl VulkanRenderer {
             self.post.linear_sampler,
             self.clouds.weather_2d.view,
             self.clouds.repeat_sampler,
-        )?;
+        );
 
         self.terrain.update_ao_view(
             &self.context.device,
@@ -793,14 +897,20 @@ impl VulkanRenderer {
 
         self.sync.wait_for_current_frame(&self.context.device)?;
         let frame_idx = self.sync.current_frame;
-        self.meshes.update_cloth(frame_idx, scene.cloth_sim.as_ref());
+        self.meshes
+            .update_cloth(frame_idx, scene.cloth_sim.as_ref());
         if scene.water_sim_enabled
             && let Some(bytes) = self.water.try_read_cascade_bytes(frame_idx)
         {
-            let precip = scene.rain_intensity.max(scene.snow_intensity).clamp(0.0, 1.0);
+            let precip = scene
+                .rain_intensity
+                .max(scene.snow_intensity)
+                .clamp(0.0, 1.0);
             scene.fft_water_grid.weather_boost =
                 (1.0 + 0.45 * precip) * scene.tuning.water_ripple_scale.clamp(0.2, 2.5);
-            scene.fft_water_grid.update_from_rgba16f_cascades(bytes, 1.0 / 60.0);
+            scene
+                .fft_water_grid
+                .update_from_rgba16f_cascades(bytes, 1.0 / 60.0);
         }
         if !self.pending_egui_free[frame_idx].is_empty()
             && let Some(egui_r) = self.egui_renderer.as_mut()
@@ -851,6 +961,8 @@ impl VulkanRenderer {
                     aof_ms: dt(6, 7),
                     clouds_ms: dt(8, 9) + dt(18, 19),
                     foliage_ms: dt(10, 11) + dt(16, 17),
+                    foliage_setup_ms: dt(10, 11),
+                    foliage_draw_ms: dt(16, 17),
                     water_ms: dt(20, 21),
                     post_ms: dt(22, 23),
                     total_gpu_ms: dt(0, 23),
@@ -866,6 +978,14 @@ impl VulkanRenderer {
                         aof_ms: blend(self.gpu_timings.aof_ms, sample.aof_ms),
                         clouds_ms: blend(self.gpu_timings.clouds_ms, sample.clouds_ms),
                         foliage_ms: blend(self.gpu_timings.foliage_ms, sample.foliage_ms),
+                        foliage_setup_ms: blend(
+                            self.gpu_timings.foliage_setup_ms,
+                            sample.foliage_setup_ms,
+                        ),
+                        foliage_draw_ms: blend(
+                            self.gpu_timings.foliage_draw_ms,
+                            sample.foliage_draw_ms,
+                        ),
                         water_ms: blend(self.gpu_timings.water_ms, sample.water_ms),
                         post_ms: blend(self.gpu_timings.post_ms, sample.post_ms),
                         total_gpu_ms: blend(self.gpu_timings.total_gpu_ms, sample.total_gpu_ms),
@@ -939,6 +1059,17 @@ impl VulkanRenderer {
                 )
                 .map_err(|e| EngineError::Vulkan(format!("begin_command_buffer failed: {e}")))?;
             device.cmd_reset_query_pool(cmd, query_pool, 0, 24);
+            // Frame-start barrier: single-copy render targets (hdr_color, depth, CSM, TAA/bloom/AO/froxel
+            // histories) are rewritten every frame while the previous frame may still be reading them.
+            // Submission only waits on the swapchain acquire semaphore, so without this the frame N writes
+            // can race frame N-1 reads (WAR). A global all-commands barrier covers every shared target.
+            let frame_start = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            let frame_start_dep = vk::DependencyInfo::default().memory_barriers(&frame_start);
+            device.cmd_pipeline_barrier2(cmd, &frame_start_dep);
         }
         let write_ts = |idx: u32| unsafe {
             device.cmd_write_timestamp2(
@@ -948,25 +1079,49 @@ impl VulkanRenderer {
                 idx,
             );
         };
+        // A recording error must end the command buffer before returning; otherwise the next
+        // frame's reset_command_buffer fails with "buffer still in recording state" and every
+        // later frame cascades.
+        macro_rules! record_try {
+            ($expr:expr) => {
+                match $expr {
+                    Ok(value) => value,
+                    Err(err) => {
+                        unsafe {
+                            let _ = device.end_command_buffer(cmd);
+                        }
+                        return Err(err);
+                    }
+                }
+            };
+        }
 
         // 1. Sky LUTs + optional Phase 3 GPU physics step.
         write_ts(0);
         self.sky.record_luts(device, cmd, frame_idx);
         self.physics.ensure_swe_ready(device, cmd);
+        // Wind (foliage sway, cloud drift, cloth) and branch fracture must step every frame;
+        // the SWE shallow-water step is gated by the scene flag inside.
+        let gust_boost = if scene.wind_storm_mode { 2.4 } else { 1.0 };
         if scene.water_sim_enabled {
             self.physics.upload_impulses(
+                frame_idx,
                 scene.swe_origin_xz,
                 128.0,
                 &scene.pending_water_impulses,
             );
-            let gust_boost = if scene.wind_storm_mode { 2.4 } else { 1.0 };
-            self.physics
-                .record_step(device, cmd, scene.elapsed_sec as f32, dt_sec, gust_boost);
-        } else if scene.enable_physics_sim {
-            let gust_boost = if scene.wind_storm_mode { 2.4 } else { 1.0 };
-            self.physics
-                .record_step(device, cmd, scene.elapsed_sec as f32, dt_sec, gust_boost);
         }
+        self.physics.record_step(
+            device,
+            cmd,
+            crate::gfx::vulkan::physics::StepParams {
+                frame_idx,
+                time_sec: scene.elapsed_sec as f32,
+                dt_sec,
+                gust_boost,
+                water_step: scene.water_sim_enabled,
+            },
+        );
         write_ts(1);
 
         let sc_image = self.swapchain.images[image_index as usize];
@@ -1030,6 +1185,8 @@ impl VulkanRenderer {
                     | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
                 vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
             );
+            // Studio preview samples the CSM but never renders it: clear + legalize the layout.
+            self.shadows.record_clear_cascades(device, cmd);
             self.meshes.record_swapchain_meshes(
                 device,
                 cmd,
@@ -1051,7 +1208,13 @@ impl VulkanRenderer {
                     vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
                     vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
                     vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    // Everything that may read this depth image later in the frame: the fog lab
+                    // samples it in fragment shaders, later passes also use it for depth tests
+                    // and computes.
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
                     vk::AccessFlags2::SHADER_SAMPLED_READ,
                 );
                 self.fog_lab
@@ -1094,8 +1257,6 @@ impl VulkanRenderer {
                 64,
                 [scene.camera.position.x, scene.camera.position.z],
                 has_terrain && scene.show_terrain && !scene.tree_lab_mode,
-                self.frame_counter,
-                crate::gfx::gpu_types::active_shadow_light_dir(scene.sun.direction()).to_array(),
             );
             self.meshes.record_shadows(
                 device,
@@ -1166,7 +1327,8 @@ impl VulkanRenderer {
                 let sbs = self.gltf_mesh.is_active();
                 let lineup = self.gltf_mesh.is_lineup();
                 if !lineup {
-                    self.foliage.record_tree_lab(device, cmd, scene.lab.item, sbs);
+                    self.foliage
+                        .record_tree_lab(device, cmd, scene.lab.item, sbs);
                 }
                 if sbs {
                     let cp = scene.camera.position;
@@ -1180,12 +1342,8 @@ impl VulkanRenderer {
                             updated_csm,
                         );
                     }
-                    self.gltf_mesh.record_shadows(
-                        device,
-                        cmd,
-                        frame_idx,
-                        &self.shadows.csm_map,
-                    );
+                    self.gltf_mesh
+                        .record_shadows(device, cmd, frame_idx, &self.shadows.csm_map);
                 }
             } else if has_terrain && has_foliage && scene.show_terrain && scene.show_foliage {
                 let ground_y = scene
@@ -1444,8 +1602,10 @@ impl VulkanRenderer {
             crate::scene::asset::EnvironmentMode::Empty { .. }
         ) && (scene.show_hud || scene.show_crosshair || scene.show_menu)
         {
-            self.hud
-                .record(device, cmd, frame_idx, sc_view, extent, hud_metrics)?;
+            record_try!(
+                self.hud
+                    .record(device, cmd, frame_idx, sc_view, extent, hud_metrics)
+            );
         }
 
         // 8b. Optional native egui Editor / Play overlay pass.
@@ -1492,7 +1652,7 @@ impl VulkanRenderer {
         let mut screenshot_buf =
             if screenshot_target.is_some() && self.swapchain.supports_transfer_src {
                 let byte_len = (extent.width as u64) * (extent.height as u64) * 4;
-                let buf = GpuBuffer::new_host_visible(
+                let buf = record_try!(GpuBuffer::new_host_visible(
                     device,
                     &mut self.context.allocator,
                     &mut self.budget,
@@ -1500,7 +1660,7 @@ impl VulkanRenderer {
                     byte_len,
                     vk::BufferUsageFlags::TRANSFER_DST,
                     VramCategory::Misc,
-                )?;
+                ));
                 cmd_image_barrier(
                     device,
                     cmd,
@@ -1782,6 +1942,21 @@ impl Drop for VulkanRenderer {
     }
 }
 
+/// Releases the swapchain and render targets built for a resize that cannot be committed because
+/// a later pass failed to prepare its own targets.
+fn discard_new_resize_targets(
+    device: &ash::Device,
+    allocator: &mut gpu_allocator::vulkan::Allocator,
+    budget: &mut VramBudgetTracker,
+    mut swapchain: SwapchainState,
+    mut hdr_color: GpuImage,
+    mut depth: GpuImage,
+) {
+    swapchain.destroy(device);
+    hdr_color.destroy(device, allocator, budget);
+    depth.destroy(device, allocator, budget);
+}
+
 fn create_render_targets(
     ctx: &mut VulkanContext,
     budget: &mut VramBudgetTracker,
@@ -1829,10 +2004,10 @@ fn parse_gltf_bench_config_from_env() -> GltfBenchConfig {
             lineup = true;
         } else if let Some(v) = arg.strip_prefix("--gltf-lod-force=") {
             force_lod = v.parse::<u32>().ok();
-        } else if let Some(v) = arg.strip_prefix("--gltf-count=") {
-            if let Ok(n) = v.parse::<usize>() {
-                count = n.max(1);
-            }
+        } else if let Some(v) = arg.strip_prefix("--gltf-count=")
+            && let Ok(n) = v.parse::<usize>()
+        {
+            count = n.max(1);
         }
     }
     GltfBenchConfig {

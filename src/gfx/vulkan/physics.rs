@@ -9,7 +9,7 @@ use crate::gfx::budget::{VramBudgetTracker, VramCategory};
 use crate::gfx::vulkan::buffer::GpuBuffer;
 use crate::gfx::vulkan::image::GpuImage;
 use crate::gfx::vulkan::pipeline::create_compute_pipeline;
-use crate::gfx::vulkan::sync::cmd_image_barrier;
+use crate::gfx::vulkan::sync::{FRAMES_IN_FLIGHT, cmd_image_barrier};
 
 const WIND_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/sim/wind_field.comp.spv"));
@@ -40,11 +40,26 @@ struct SimPush {
     _pad: f32,
 }
 
+/// Per-frame inputs for [`PhysicsSystem::record_step`].
+#[derive(Clone, Copy, Debug)]
+pub struct StepParams {
+    /// Frame slot, selects the descriptor-set pair (and impulse UBO) of this frame.
+    pub frame_idx: usize,
+    pub time_sec: f32,
+    pub dt_sec: f32,
+    pub gust_boost: f32,
+    /// Whether the SWE shallow-water half-steps run this frame.
+    pub water_step: bool,
+}
+
 pub struct PhysicsSystem {
     pub wind_field: GpuImage,
     pub swe_state: [GpuImage; 2],
     pub fracture_buf: GpuBuffer,
-    swe_impulse_buf: GpuBuffer,
+    swe_impulse_bufs: [GpuBuffer; FRAMES_IN_FLIGHT],
+    /// Last payload written per frame slot, so an unchanged frame does not rewrite the buffer
+    /// the previous frame may still be sampling.
+    last_impulse_ubo: [SweImpulseUbo; FRAMES_IN_FLIGHT],
     pub sampler: vk::Sampler,
 
     pool: vk::DescriptorPool,
@@ -56,7 +71,9 @@ pub struct PhysicsSystem {
     swe_layout: vk::DescriptorSetLayout,
     swe_pipe_layout: vk::PipelineLayout,
     swe_pipe: vk::Pipeline,
-    swe_sets: [vk::DescriptorSet; 2],
+    /// One descriptor-set pair per frame slot: the SWE pass reads the impulse UBO of the frame
+    /// slot that is recording, so two frames in flight never share one buffer.
+    swe_sets: [[vk::DescriptorSet; 2]; FRAMES_IN_FLIGHT],
 
     frac_layout: vk::DescriptorSetLayout,
     frac_pipe_layout: vk::PipelineLayout,
@@ -144,25 +161,31 @@ impl PhysicsSystem {
         }
         .map_err(|e| EngineError::Vulkan(format!("create sim sampler failed: {e}")))?;
 
-        let mut swe_impulse_buf = GpuBuffer::new_host_visible(
-            device,
-            allocator,
-            budget,
-            "sim_swe_impulses",
-            std::mem::size_of::<SweImpulseUbo>() as u64,
-            vk::BufferUsageFlags::UNIFORM_BUFFER,
-            VramCategory::Misc,
-        )?;
         let zero_imp = SweImpulseUbo {
             origin_size_count: [0.0, 0.0, 128.0, 0.0],
             impulses: [[0.0; 4]; MAX_SWE_IMPULSES],
         };
-        swe_impulse_buf.write_slice(&[zero_imp])?;
-
+        let mut impulse_bufs: Vec<GpuBuffer> = Vec::with_capacity(FRAMES_IN_FLIGHT);
+        for _ in 0..FRAMES_IN_FLIGHT {
+            let mut buf = GpuBuffer::new_host_visible(
+                device,
+                allocator,
+                budget,
+                "sim_swe_impulses",
+                std::mem::size_of::<SweImpulseUbo>() as u64,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+                VramCategory::Misc,
+            )?;
+            buf.write_slice(&[zero_imp])?;
+            impulse_bufs.push(buf);
+        }
+        let swe_impulse_bufs: [GpuBuffer; FRAMES_IN_FLIGHT] = impulse_bufs
+            .try_into()
+            .unwrap_or_else(|_| panic!("expected {FRAMES_IN_FLIGHT} impulse buffers"));
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
-                descriptor_count: 8,
+                descriptor_count: 12,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
@@ -206,10 +229,12 @@ impl PhysicsSystem {
         let frac_pipe = create_compute_pipeline(device, frac_pipe_layout, FRACTURE_SPV)?;
 
         let wind_set = alloc_set(device, pool, wind_layout)?;
-        let swe_sets = [
-            alloc_set(device, pool, swe_layout)?,
-            alloc_set(device, pool, swe_layout)?,
-        ];
+        let mut swe_sets = [[vk::DescriptorSet::null(); 2]; FRAMES_IN_FLIGHT];
+        for sets in swe_sets.iter_mut() {
+            for set in sets.iter_mut() {
+                *set = alloc_set(device, pool, swe_layout)?;
+            }
+        }
         let frac_set = alloc_set(device, pool, frac_layout)?;
 
         let wind_store = [img_store(wind_field.view)];
@@ -220,79 +245,78 @@ impl PhysicsSystem {
             .buffer(fracture_buf.buffer)
             .offset(0)
             .range(vk::WHOLE_SIZE)];
-        let imp_info = [vk::DescriptorBufferInfo::default()
-            .buffer(swe_impulse_buf.buffer)
-            .offset(0)
-            .range(vk::WHOLE_SIZE)];
+        // One UBO per frame slot, so frame N+1's impulse upload cannot race frame N's dispatch.
+        let imp_infos: [[vk::DescriptorBufferInfo; 1]; FRAMES_IN_FLIGHT] =
+            std::array::from_fn(|slot| {
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(swe_impulse_bufs[slot].buffer)
+                    .offset(0)
+                    .range(vk::WHOLE_SIZE)]
+            });
 
-        unsafe {
-            device.update_descriptor_sets(
-                &[
+        let mut writes: Vec<vk::WriteDescriptorSet> = vec![
+            vk::WriteDescriptorSet::default()
+                .dst_set(wind_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&wind_store),
+            vk::WriteDescriptorSet::default()
+                .dst_set(frac_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&wind_samp),
+            vk::WriteDescriptorSet::default()
+                .dst_set(frac_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&frac_info),
+        ];
+        for slot in 0..FRAMES_IN_FLIGHT {
+            // Half-step 0 writes swe_state[0] from swe_state[1], half-step 1 the reverse.
+            let pair = [
+                (swe_sets[slot][0], &swe0_store, &swe1_store),
+                (swe_sets[slot][1], &swe1_store, &swe0_store),
+            ];
+            for (set, dst_store, src_store) in pair {
+                writes.push(
                     vk::WriteDescriptorSet::default()
-                        .dst_set(wind_set)
+                        .dst_set(set)
                         .dst_binding(0)
                         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(&wind_store),
+                        .image_info(dst_store),
+                );
+                writes.push(
                     vk::WriteDescriptorSet::default()
-                        .dst_set(swe_sets[0])
-                        .dst_binding(0)
-                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(&swe0_store),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(swe_sets[0])
+                        .dst_set(set)
                         .dst_binding(1)
                         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(&swe1_store),
+                        .image_info(src_store),
+                );
+                writes.push(
                     vk::WriteDescriptorSet::default()
-                        .dst_set(swe_sets[0])
+                        .dst_set(set)
                         .dst_binding(2)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .image_info(&wind_samp),
+                );
+                writes.push(
                     vk::WriteDescriptorSet::default()
-                        .dst_set(swe_sets[0])
+                        .dst_set(set)
                         .dst_binding(3)
                         .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                        .buffer_info(&imp_info),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(swe_sets[1])
-                        .dst_binding(0)
-                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(&swe1_store),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(swe_sets[1])
-                        .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(&swe0_store),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(swe_sets[1])
-                        .dst_binding(2)
-                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(&wind_samp),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(swe_sets[1])
-                        .dst_binding(3)
-                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                        .buffer_info(&imp_info),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(frac_set)
-                        .dst_binding(0)
-                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(&wind_samp),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(frac_set)
-                        .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&frac_info),
-                ],
-                &[],
-            );
+                        .buffer_info(&imp_infos[slot]),
+                );
+            }
         }
+
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
 
         Ok(Self {
             wind_field,
             swe_state,
             fracture_buf,
-            swe_impulse_buf,
+            swe_impulse_bufs,
+            last_impulse_ubo: [zero_imp; FRAMES_IN_FLIGHT],
             sampler,
             pool,
             wind_layout,
@@ -380,14 +404,14 @@ impl PhysicsSystem {
         self.initialized = true;
     }
 
-    pub fn record_step(
-        &mut self,
-        device: &ash::Device,
-        cmd: vk::CommandBuffer,
-        time_sec: f32,
-        dt_sec: f32,
-        gust_boost: f32,
-    ) {
+    pub fn record_step(&mut self, device: &ash::Device, cmd: vk::CommandBuffer, step: StepParams) {
+        let StepParams {
+            frame_idx,
+            time_sec,
+            dt_sec,
+            gust_boost,
+            water_step,
+        } = step;
         let push = SimPush {
             time_sec,
             dt_sec,
@@ -444,83 +468,87 @@ impl PhysicsSystem {
             vk::AccessFlags2::SHADER_SAMPLED_READ,
         );
 
-        // Two half-steps so swe_state[0] always holds the latest ripple map after this call.
-        let half_dt = dt_sec.clamp(0.001, 0.033) * 0.5;
-        let push_half0 = SimPush {
-            time_sec,
-            dt_sec: half_dt,
-            gust_boost,
-            _pad: 1.0, // apply impulses on first half-step only
-        };
-        let push_half1 = SimPush {
-            time_sec: time_sec + half_dt,
-            dt_sec: half_dt,
-            gust_boost,
-            _pad: 0.0,
-        };
-        unsafe {
-            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.swe_pipe);
-            device.cmd_bind_descriptor_sets(
+        // SWE shallow-water step only when the scene actually simulates water; the wind field
+        // above and the fracture pass below are needed by foliage/clouds/cloth either way.
+        if water_step {
+            // Two half-steps so swe_state[0] always holds the latest ripple map after this call.
+            let half_dt = dt_sec.clamp(0.001, 0.033) * 0.5;
+            let push_half0 = SimPush {
+                time_sec,
+                dt_sec: half_dt,
+                gust_boost,
+                _pad: 1.0, // apply impulses on first half-step only
+            };
+            let push_half1 = SimPush {
+                time_sec: time_sec + half_dt,
+                dt_sec: half_dt,
+                gust_boost,
+                _pad: 0.0,
+            };
+            unsafe {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.swe_pipe);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.swe_pipe_layout,
+                    0,
+                    &[self.swe_sets[frame_idx][0]],
+                    &[],
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    self.swe_pipe_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&push_half0),
+                );
+                device.cmd_dispatch(cmd, SWE_RES.div_ceil(8), SWE_RES.div_ceil(8), 1);
+            }
+            cmd_image_barrier(
+                device,
                 cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.swe_pipe_layout,
-                0,
-                &[self.swe_sets[0]],
-                &[],
+                self.swe_state[1].image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ,
             );
-            device.cmd_push_constants(
+            unsafe {
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.swe_pipe_layout,
+                    0,
+                    &[self.swe_sets[frame_idx][1]],
+                    &[],
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    self.swe_pipe_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&push_half1),
+                );
+                device.cmd_dispatch(cmd, SWE_RES.div_ceil(8), SWE_RES.div_ceil(8), 1);
+            }
+            cmd_image_barrier(
+                device,
                 cmd,
-                self.swe_pipe_layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                bytemuck::bytes_of(&push_half0),
+                self.swe_state[0].image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER
+                    | vk::PipelineStageFlags2::VERTEX_SHADER
+                    | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_SAMPLED_READ,
             );
-            device.cmd_dispatch(cmd, SWE_RES.div_ceil(8), SWE_RES.div_ceil(8), 1);
         }
-        cmd_image_barrier(
-            device,
-            cmd,
-            self.swe_state[1].image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::GENERAL,
-            vk::ImageLayout::GENERAL,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_WRITE,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_READ,
-        );
-        unsafe {
-            device.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.swe_pipe_layout,
-                0,
-                &[self.swe_sets[1]],
-                &[],
-            );
-            device.cmd_push_constants(
-                cmd,
-                self.swe_pipe_layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                bytemuck::bytes_of(&push_half1),
-            );
-            device.cmd_dispatch(cmd, SWE_RES.div_ceil(8), SWE_RES.div_ceil(8), 1);
-        }
-        cmd_image_barrier(
-            device,
-            cmd,
-            self.swe_state[0].image,
-            vk::ImageAspectFlags::COLOR,
-            vk::ImageLayout::GENERAL,
-            vk::ImageLayout::GENERAL,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_WRITE,
-            vk::PipelineStageFlags2::COMPUTE_SHADER
-                | vk::PipelineStageFlags2::VERTEX_SHADER
-                | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_SAMPLED_READ,
-        );
         unsafe {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.frac_pipe);
             device.cmd_bind_descriptor_sets(
@@ -582,7 +610,9 @@ impl PhysicsSystem {
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_sampler(self.sampler, None);
         }
-        self.swe_impulse_buf.destroy(device, allocator, budget);
+        for buf in &mut self.swe_impulse_bufs {
+            buf.destroy(device, allocator, budget);
+        }
         self.fracture_buf.destroy(device, allocator, budget);
         for img in &mut self.swe_state {
             img.destroy(device, allocator, budget);
@@ -592,6 +622,7 @@ impl PhysicsSystem {
 
     pub fn upload_impulses(
         &mut self,
+        frame_idx: usize,
         origin_xz: [f32; 2],
         world_size_m: f32,
         impulses: &[crate::scene::buoyancy::WaterImpulse],
@@ -607,10 +638,20 @@ impl PhysicsSystem {
             ];
         }
         let ubo = SweImpulseUbo {
-            origin_size_count: [origin_xz[0], origin_xz[1], world_size_m.max(1.0), count as f32],
+            origin_size_count: [
+                origin_xz[0],
+                origin_xz[1],
+                world_size_m.max(1.0),
+                count as f32,
+            ],
             impulses: buf,
         };
-        let _ = self.swe_impulse_buf.write_slice(&[ubo]);
+        let slot = frame_idx % FRAMES_IN_FLIGHT;
+        if bytemuck::bytes_of(&ubo) == bytemuck::bytes_of(&self.last_impulse_ubo[slot]) {
+            return;
+        }
+        self.last_impulse_ubo[slot] = ubo;
+        let _ = self.swe_impulse_bufs[slot].write_slice(&[ubo]);
     }
 
     pub fn current_swe_view(&self) -> vk::ImageView {

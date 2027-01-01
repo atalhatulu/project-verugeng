@@ -26,7 +26,7 @@ pub fn draw_bottom_panel(
         {
             editor.chrome.drawer_open = true;
         }
-    } else if !any_down && hover_pos.map_or(true, |p| p.y < screen.bottom() - 148.0) {
+    } else if !any_down && hover_pos.is_none_or(|p| p.y < screen.bottom() - 148.0) {
         editor.chrome.drawer_open = false;
     }
 
@@ -49,7 +49,11 @@ pub fn draw_bottom_panel(
                 .corner_radius(egui::CornerRadius::same(RADIUS_PANEL))
                 .inner_margin(egui::Margin::symmetric(
                     SPACE_SM as i8,
-                    if editor.chrome.drawer_open { SPACE_XS as i8 } else { 2 },
+                    if editor.chrome.drawer_open {
+                        SPACE_XS as i8
+                    } else {
+                        2
+                    },
                 ))
                 .show(ui, |ui| {
                     if !editor.chrome.drawer_open {
@@ -66,16 +70,19 @@ pub fn draw_bottom_panel(
                                 egui::CornerRadius::same(2),
                                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 42),
                             );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                draw_status_indicator(ui, metrics.frame_ms);
-                                let status_text = format_status(bar_w, metrics);
-                                ui.label(
-                                    egui::RichText::new(status_text)
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(TEXT_SECONDARY),
-                                );
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    draw_status_indicator(ui, metrics.frame_ms);
+                                    let status_text = format_status(bar_w, metrics);
+                                    ui.label(
+                                        egui::RichText::new(status_text)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                },
+                            );
                         });
                         return;
                     }
@@ -97,25 +104,28 @@ pub fn draw_bottom_panel(
                                     editor.chrome.drawer_open = true;
                                 }
                             }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let tip = if editor.chrome.drawer_pinned {
-                                    "Unpin drawer (auto-hide)"
-                                } else {
-                                    "Pin drawer open"
-                                };
-                                if pin_button(ui, editor.chrome.drawer_pinned, tip) {
-                                    editor.chrome.drawer_pinned = !editor.chrome.drawer_pinned;
-                                }
-                                ui.add_space(SPACE_XS);
-                                draw_status_indicator(ui, metrics.frame_ms);
-                                let status_text = format_status(bar_w, metrics);
-                                ui.label(
-                                    egui::RichText::new(status_text)
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(TEXT_SECONDARY),
-                                );
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let tip = if editor.chrome.drawer_pinned {
+                                        "Unpin drawer (auto-hide)"
+                                    } else {
+                                        "Pin drawer open"
+                                    };
+                                    if pin_button(ui, editor.chrome.drawer_pinned, tip) {
+                                        editor.chrome.drawer_pinned = !editor.chrome.drawer_pinned;
+                                    }
+                                    ui.add_space(SPACE_XS);
+                                    draw_status_indicator(ui, metrics.frame_ms);
+                                    let status_text = format_status(bar_w, metrics);
+                                    ui.label(
+                                        egui::RichText::new(status_text)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                },
+                            );
                         },
                     );
 

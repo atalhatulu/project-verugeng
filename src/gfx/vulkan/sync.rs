@@ -106,6 +106,24 @@ impl SyncState {
             .map_err(|e| EngineError::Vulkan(format!("wait_semaphores failed: {e}")))
     }
 
+    /// Blocks until every submission up to `value` has completed on the timeline semaphore.
+    ///
+    /// This covers submitted work only, not presentation: a pending present stays a queue operation
+    /// that owns the swapchain image and the render-finished semaphore, so this is NOT a substitute
+    /// for `device_wait_idle` before destroying swapchain resources.
+    pub fn wait_for_timeline(&self, device: &ash::Device, value: u64) -> Result<(), EngineError> {
+        if value == 0 {
+            return Ok(());
+        }
+        let sems = [self.timeline_semaphore];
+        let values = [value];
+        let wait_info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&sems)
+            .values(&values);
+        unsafe { device.wait_semaphores(&wait_info, u64::MAX) }
+            .map_err(|e| EngineError::Vulkan(format!("wait_semaphores failed: {e}")))
+    }
+
     pub fn completed_timeline_value(&self, device: &ash::Device) -> Result<u64, EngineError> {
         unsafe { device.get_semaphore_counter_value(self.timeline_semaphore) }
             .map_err(|e| EngineError::Vulkan(format!("get_semaphore_counter_value failed: {e}")))

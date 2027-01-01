@@ -37,8 +37,6 @@ pub struct ShadowSystem {
     pipeline: vk::Pipeline,
     sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     initialized: bool,
-    last_sun_dir: [f32; 3],
-    last_cam_xz: [f32; 2],
 }
 
 impl ShadowSystem {
@@ -200,8 +198,6 @@ impl ShadowSystem {
             pipeline,
             sets,
             initialized: false,
-            last_sun_dir: [0.0; 3],
-            last_cam_xz: [0.0; 2],
         })
     }
 
@@ -221,25 +217,14 @@ impl ShadowSystem {
         ring_grid_half: i32,
         camera_xz: [f32; 2],
         draw_enabled: bool,
-        frame_counter: u64,
-        sun_dir: [f32; 3],
     ) -> [bool; CSM_CASCADE_COUNT] {
-        let dot_sun = self.last_sun_dir[0] * sun_dir[0]
-            + self.last_sun_dir[1] * sun_dir[1]
-            + self.last_sun_dir[2] * sun_dir[2];
-        let dx = camera_xz[0] - self.last_cam_xz[0];
-        let dz = camera_xz[1] - self.last_cam_xz[1];
-        let cam_moved = (dx * dx + dz * dz) > (20.0 * 20.0);
-        let force_all =
-            !self.initialized || !draw_enabled || dot_sun < 0.002_f32.cos() || cam_moved;
-        let _ = frame_counter;
+        // Every cascade is redrawn each frame. Skipping a cascade would need the pass to know that
+        // no shadow caster moved, and that is not true: foliage wind, cloth and glTF casters animate
+        // every frame, so a cached cascade would go visibly stale. The whole pass measures ~0.4 ms
+        // at 1280x720, so there is nothing to buy with a dirty mask.
+        let update = [true; CSM_CASCADE_COUNT];
         let was_initialized = self.initialized;
-        let update = [true, true, true];
-        if force_all {
-            self.initialized = true;
-            self.last_sun_dir = sun_dir;
-            self.last_cam_xz = camera_xz;
-        }
+        self.initialized = true;
 
         let extent = vk::Extent2D {
             width: CSM_MAP_SIZE,
@@ -396,6 +381,74 @@ impl ShadowSystem {
         }
 
         update
+    }
+
+    /// Leaves every cascade in SHADER_READ_ONLY_OPTIMAL cleared to 1.0 (no occluders).
+    /// The studio path draws meshes straight to the swapchain without `record_csm`, yet the
+    /// mesh pipeline still samples the CSM; without this clear the image is sampled while
+    /// UNDEFINED (validation error, garbage shadow lookups).
+    pub fn record_clear_cascades(&self, device: &ash::Device, cmd: vk::CommandBuffer) {
+        let extent = vk::Extent2D {
+            width: CSM_MAP_SIZE,
+            height: CSM_MAP_SIZE,
+        };
+        for cascade in 0..CSM_CASCADE_COUNT {
+            cmd_image_barrier_range(
+                device,
+                cmd,
+                self.csm_map.image,
+                vk::ImageAspectFlags::DEPTH,
+                0,
+                1,
+                cascade as u32,
+                1,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            );
+            let depth_att = vk::RenderingAttachmentInfo::default()
+                .image_view(self.csm_map.layer_views[cascade])
+                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: 1.0,
+                        stencil: 0,
+                    },
+                });
+            let rendering = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                })
+                .layer_count(1)
+                .depth_attachment(&depth_att);
+            unsafe {
+                device.cmd_begin_rendering(cmd, &rendering);
+                device.cmd_end_rendering(cmd);
+            }
+            cmd_image_barrier_range(
+                device,
+                cmd,
+                self.csm_map.image,
+                vk::ImageAspectFlags::DEPTH,
+                0,
+                1,
+                cascade as u32,
+                1,
+                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            );
+        }
     }
 
     pub fn destroy(

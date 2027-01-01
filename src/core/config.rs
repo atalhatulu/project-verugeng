@@ -32,11 +32,30 @@ pub struct RenderQualityConfig {
 impl Default for RenderQualityConfig {
     fn default() -> Self {
         Self {
-            enable_validation: cfg!(debug_assertions),
+            enable_validation: validation_default_from_env(),
             hdr_enabled: true,
             reversed_z: true,
             target_fps: 60,
         }
+    }
+}
+
+/// Parses the `VERUGENG_VALIDATION` flag value: `0`/`off`/`false`/`no` disable the
+/// validation layer, anything else forces it on.
+pub fn parse_validation_flag(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
+/// Validation layers default to `cfg!(debug_assertions)`; `VERUGENG_VALIDATION`
+/// overrides it in either direction (useful to isolate debug-build GPU timeouts
+/// from layer overhead without switching the build profile).
+fn validation_default_from_env() -> bool {
+    match std::env::var("VERUGENG_VALIDATION") {
+        Ok(value) => parse_validation_flag(&value),
+        Err(_) => cfg!(debug_assertions),
     }
 }
 
@@ -128,5 +147,15 @@ mod tests {
         let mut cfg = EngineConfig::default();
         cfg.vram.usable_budget_mib = cfg.vram.total_vram_mib + 1;
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validation_flag_env_values_are_parsed() {
+        for off in ["0", "off", "FALSE", " No ", "false\n"] {
+            assert!(!parse_validation_flag(off), "{off:?} should disable");
+        }
+        for on in ["1", "on", "true", "yes", ""] {
+            assert!(parse_validation_flag(on), "{on:?} should enable");
+        }
     }
 }

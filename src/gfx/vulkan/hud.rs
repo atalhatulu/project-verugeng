@@ -45,6 +45,10 @@ pub struct GpuPassTimings {
     pub clouds_ms: f32,
     pub water_ms: f32,
     pub foliage_ms: f32,
+    /// Scatter compute + foliage CSM shadow pass (first half of `foliage_ms`).
+    pub foliage_setup_ms: f32,
+    /// Main foliage colour pass (second half of `foliage_ms`).
+    pub foliage_draw_ms: f32,
     pub post_ms: f32,
     pub total_gpu_ms: f32,
 }
@@ -113,6 +117,9 @@ pub struct HudSystem {
     invert_pipeline: vk::Pipeline,
     desc_set: vk::DescriptorSet,
     vertex_buffers: [GpuBuffer; FRAMES_IN_FLIGHT],
+    /// Reused across frames so the HUD does not allocate ~100 KB of vertices per frame.
+    verts_scratch: Vec<HudVertex>,
+    invert_scratch: Vec<HudVertex>,
 }
 
 impl HudSystem {
@@ -268,6 +275,8 @@ impl HudSystem {
             invert_pipeline,
             desc_set,
             vertex_buffers,
+            verts_scratch: Vec::with_capacity(MAX_HUD_VERTS),
+            invert_scratch: Vec::with_capacity(64),
         })
     }
 
@@ -280,7 +289,11 @@ impl HudSystem {
         extent: vk::Extent2D,
         metrics: HudMetrics<'_>,
     ) -> Result<(), EngineError> {
-        let mut verts = Vec::with_capacity(MAX_HUD_VERTS);
+        let mut verts = std::mem::take(&mut self.verts_scratch);
+        verts.clear();
+        if verts.capacity() < MAX_HUD_VERTS {
+            verts.reserve(MAX_HUD_VERTS - verts.capacity());
+        }
         let state_tag = if metrics.is_crouching {
             "CROUCH"
         } else {
@@ -391,7 +404,8 @@ impl HudSystem {
             }
         }
 
-        let mut invert_verts: Vec<HudVertex> = Vec::with_capacity(64);
+        let mut invert_verts = std::mem::take(&mut self.invert_scratch);
+        invert_verts.clear();
         if metrics.show_crosshair {
             let cx = extent.width as f32 * 0.5;
             let cy = extent.height as f32 * 0.5;
@@ -665,6 +679,8 @@ impl HudSystem {
             }
             device.cmd_end_rendering(cmd);
         }
+        self.verts_scratch = verts;
+        self.invert_scratch = invert_verts;
         Ok(())
     }
 

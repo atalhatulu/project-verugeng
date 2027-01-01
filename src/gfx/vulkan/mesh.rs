@@ -113,6 +113,10 @@ pub struct PrimitiveMeshSystem {
     cloth_last_torn: [usize; FRAMES_IN_FLIGHT],
     cloth_last_dims: [(usize, usize); FRAMES_IN_FLIGHT],
     cloth_max_index_count: u32,
+    /// Per-frame scratch for the cloth mesh rebuild, so warm frames allocate nothing.
+    cloth_vert_scratch: Vec<([f32; 3], [f32; 3])>,
+    cloth_normals_scratch: Vec<glam::Vec3>,
+    cloth_mesh_scratch: Vec<MeshVertex>,
     pool: vk::DescriptorPool,
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
@@ -393,6 +397,9 @@ impl PrimitiveMeshSystem {
             cloth_last_torn: [usize::MAX; FRAMES_IN_FLIGHT],
             cloth_last_dims: [(0, 0); FRAMES_IN_FLIGHT],
             cloth_max_index_count,
+            cloth_vert_scratch: Vec::new(),
+            cloth_normals_scratch: Vec::new(),
+            cloth_mesh_scratch: Vec::new(),
             pool,
             set_layout,
             pipeline_layout,
@@ -417,12 +424,17 @@ impl PrimitiveMeshSystem {
             self.cloth_index_count = 0;
             return;
         }
-        let raw = sim.write_double_sided_vertices();
-        let verts: Vec<MeshVertex> = raw
-            .into_iter()
-            .map(|(pos, normal)| MeshVertex { pos, normal })
-            .collect();
-        if self.cloth_vb[frame_idx].write_slice(&verts).is_ok() {
+        let mut raw = std::mem::take(&mut self.cloth_vert_scratch);
+        let mut normals = std::mem::take(&mut self.cloth_normals_scratch);
+        sim.write_double_sided_vertices_into(&mut raw, &mut normals);
+        let mut verts = std::mem::take(&mut self.cloth_mesh_scratch);
+        verts.clear();
+        verts.extend(raw.iter().map(|&(pos, normal)| MeshVertex { pos, normal }));
+        let wrote_vertices = self.cloth_vb[frame_idx].write_slice(&verts).is_ok();
+        self.cloth_vert_scratch = raw;
+        self.cloth_normals_scratch = normals;
+        self.cloth_mesh_scratch = verts;
+        if wrote_vertices {
             if self.cloth_last_torn[frame_idx] != sim.torn_count
                 || self.cloth_last_dims[frame_idx] != (sim.width, sim.height)
             {
@@ -435,8 +447,8 @@ impl PrimitiveMeshSystem {
                 self.cloth_last_torn[frame_idx] = sim.torn_count;
                 self.cloth_last_dims[frame_idx] = (sim.width, sim.height);
             }
-            self.cloth_index_count = self.cloth_frame_index_count[frame_idx]
-                .min(self.cloth_max_index_count);
+            self.cloth_index_count =
+                self.cloth_frame_index_count[frame_idx].min(self.cloth_max_index_count);
         }
     }
 
@@ -818,12 +830,7 @@ impl PrimitiveMeshSystem {
                     0,
                     bytemuck::bytes_of(&push),
                 );
-                device.cmd_bind_vertex_buffers(
-                    cmd,
-                    0,
-                    &[self.cloth_vb[frame_idx].buffer],
-                    &[0],
-                );
+                device.cmd_bind_vertex_buffers(cmd, 0, &[self.cloth_vb[frame_idx].buffer], &[0]);
                 device.cmd_bind_index_buffer(
                     cmd,
                     self.cloth_ib[frame_idx].buffer,

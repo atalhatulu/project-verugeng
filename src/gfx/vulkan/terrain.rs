@@ -1103,8 +1103,15 @@ impl TerrainSystem {
                 &[],
             );
         }
+        let init_fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+            .map_err(|e| EngineError::Vulkan(format!("create init fence failed: {e}")))?;
+
         const DROPLET_BATCHES: u32 = 100;
         const DROPLETS_PER_BATCH: u32 = 4_000;
+        // One submit with all 100 batches can run long enough on a low water level (every
+        // droplet completes its full path instead of exiting below the water line) to trip the
+        // driver watchdog and lose the device. Chunked submits keep each one far below it.
+        const BATCHES_PER_SUBMIT: u32 = 5;
         let base_seed = (world_seed as u32) ^ ((world_seed >> 32) as u32).wrapping_mul(0x9E37_79B9);
         let dir_apply_delta: u32 = 2;
         for batch in 0..DROPLET_BATCHES {
@@ -1163,6 +1170,42 @@ impl TerrainSystem {
                 vk::AccessFlags2::SHADER_STORAGE_WRITE,
                 vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
             );
+            if (batch + 1) % BATCHES_PER_SUBMIT == 0 || batch + 1 == DROPLET_BATCHES {
+                unsafe {
+                    device.end_command_buffer(cmd).map_err(|e| {
+                        EngineError::Vulkan(format!("end erosion chunk failed: {e}"))
+                    })?;
+                    let cmd_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+                    let submit = [vk::SubmitInfo2::default().command_buffer_infos(&cmd_infos)];
+                    device
+                        .queue_submit2(queue, &submit, init_fence)
+                        .map_err(|e| {
+                            EngineError::Vulkan(format!("erosion chunk submit failed: {e}"))
+                        })?;
+                    device
+                        .wait_for_fences(&[init_fence], true, u64::MAX)
+                        .map_err(|e| {
+                            EngineError::Vulkan(format!("erosion chunk fence failed: {e}"))
+                        })?;
+                    device.reset_fences(&[init_fence]).map_err(|e| {
+                        EngineError::Vulkan(format!("erosion chunk reset fence failed: {e}"))
+                    })?;
+                    device
+                        .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                        .map_err(|e| {
+                            EngineError::Vulkan(format!("erosion chunk reset cmd failed: {e}"))
+                        })?;
+                    device
+                        .begin_command_buffer(
+                            cmd,
+                            &vk::CommandBufferBeginInfo::default()
+                                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                        )
+                        .map_err(|e| {
+                            EngineError::Vulkan(format!("erosion chunk begin cmd failed: {e}"))
+                        })?;
+                }
+            }
         }
 
         let dir_to_img: u32 = 1;
@@ -1331,18 +1374,15 @@ impl TerrainSystem {
             device
                 .end_command_buffer(cmd)
                 .map_err(|e| EngineError::Vulkan(format!("end init cmd failed: {e}")))?;
-            let fence = device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|e| EngineError::Vulkan(format!("create init fence failed: {e}")))?;
             let cmd_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
             let submit = [vk::SubmitInfo2::default().command_buffer_infos(&cmd_infos)];
             device
-                .queue_submit2(queue, &submit, fence)
+                .queue_submit2(queue, &submit, init_fence)
                 .map_err(|e| EngineError::Vulkan(format!("init queue_submit2 failed: {e}")))?;
             device
-                .wait_for_fences(&[fence], true, u64::MAX)
+                .wait_for_fences(&[init_fence], true, u64::MAX)
                 .map_err(|e| EngineError::Vulkan(format!("wait init fence failed: {e}")))?;
-            device.destroy_fence(fence, None);
+            device.destroy_fence(init_fence, None);
             device.free_command_buffers(command_pool, &[cmd]);
         }
 

@@ -4,9 +4,9 @@ use crate::scene::asset::EnvironmentMode;
 use crate::scene::world::SceneState;
 
 use super::theme::{
-    ACCENT, AXIS_X, AXIS_Y, AXIS_Z, BG_HOVER, BG_PANEL, HAIRLINE, HEIGHT_BAR_BTN,
-    RADIUS_BUTTON, RADIUS_CONTROL, SPACE_SM, SPACE_XS, TEXT_MUTED, TEXT_ON_ACCENT, TEXT_PRIMARY,
-    TEXT_SECONDARY, bg_overlay,
+    ACCENT, AXIS_X, AXIS_Y, AXIS_Z, BG_HOVER, BG_PANEL, HAIRLINE, HEIGHT_BAR_BTN, RADIUS_BUTTON,
+    RADIUS_CONTROL, SPACE_SM, SPACE_XS, TEXT_MUTED, TEXT_ON_ACCENT, TEXT_PRIMARY, TEXT_SECONDARY,
+    bg_overlay,
 };
 use super::{EditorActions, RuntimeOverlayState};
 
@@ -206,7 +206,11 @@ fn point_to_segment_dist(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
 
 fn brighten_color(c: egui::Color32, amount: f32) -> egui::Color32 {
     let t = amount.clamp(0.0, 1.0);
-    let mix = |ch: u8| -> u8 { ((ch as f32) + (255.0 - ch as f32) * t).round().clamp(0.0, 255.0) as u8 };
+    let mix = |ch: u8| -> u8 {
+        ((ch as f32) + (255.0 - ch as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
     egui::Color32::from_rgba_unmultiplied(mix(c.r()), mix(c.g()), mix(c.b()), c.a())
 }
 
@@ -228,7 +232,9 @@ fn draw_translation_gizmo(
     selected: Option<crate::scene::runtime::EntityHandle>,
 ) {
     runtime.gizmo_hovered = false;
-    let Some(handle) = selected.filter(|&h| scene.runtime.is_alive(h) && !scene.runtime.is_locked(h)) else {
+    let Some(handle) =
+        selected.filter(|&h| scene.runtime.is_alive(h) && !scene.runtime.is_locked(h))
+    else {
         runtime.gizmo_dragging_axis = None;
         return;
     };
@@ -278,7 +284,15 @@ fn draw_translation_gizmo(
     let show_scale = matches!(mode, super::GizmoMode::All | super::GizmoMode::Scale);
 
     let p1s: [Option<egui::Pos2>; 3] = std::array::from_fn(|i| {
-        project_world(origin + axes[i].1 * axis_len, cam_pos, fwd, right, up, focal, center)
+        project_world(
+            origin + axes[i].1 * axis_len,
+            cam_pos,
+            fwd,
+            right,
+            up,
+            focal,
+            center,
+        )
     });
     let scale_factor = if matches!(mode, super::GizmoMode::All) {
         0.56
@@ -427,7 +441,8 @@ fn draw_translation_gizmo(
                             perp
                         };
                         runtime.gizmo_drag_accum += pointer_delta.dot(tangent);
-                        let mut angle = start.rotation_deg[drag_axis] + runtime.gizmo_drag_accum * 0.5;
+                        let mut angle =
+                            start.rotation_deg[drag_axis] + runtime.gizmo_drag_accum * 0.5;
                         if snap {
                             angle = (angle / 15.0).round() * 15.0;
                         }
@@ -460,7 +475,8 @@ fn draw_translation_gizmo(
             .interactable(true)
             .fade_in(false)
             .show(ctx, |ui| {
-                let _ = ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::click_and_drag());
+                let _ =
+                    ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::click_and_drag());
             });
     }
 
@@ -477,7 +493,11 @@ fn draw_translation_gizmo(
             let is_active = runtime.gizmo_dragging_axis == Some(axis_idx)
                 && runtime.gizmo_active_op == super::GizmoMode::Rotate;
             let is_hot = is_active || hovered == Some((super::GizmoMode::Rotate, axis_idx));
-            let base_alpha = if matches!(mode, super::GizmoMode::All) { 190 } else { 235 };
+            let base_alpha = if matches!(mode, super::GizmoMode::All) {
+                190
+            } else {
+                235
+            };
             let ring_col = if is_active {
                 ACCENT
             } else if is_hot {
@@ -601,8 +621,12 @@ fn draw_scene_camera_gizmos(ctx: &egui::Context, scene: &SceneState, vp_rect: eg
             continue;
         }
         let cp = node.pitch_rad.cos();
-        let cfwd = glam::Vec3::new(cp * node.yaw_rad.sin(), node.pitch_rad.sin(), -cp * node.yaw_rad.cos())
-            .normalize_or(glam::Vec3::NEG_Z);
+        let cfwd = glam::Vec3::new(
+            cp * node.yaw_rad.sin(),
+            node.pitch_rad.sin(),
+            -cp * node.yaw_rad.cos(),
+        )
+        .normalize_or(glam::Vec3::NEG_Z);
         let cright = cfwd.cross(glam::Vec3::Y).normalize_or(glam::Vec3::X);
         let cup = cright.cross(cfwd).normalize_or(glam::Vec3::Y);
 
@@ -658,9 +682,25 @@ fn draw_scene_camera_gizmos(ctx: &egui::Context, scene: &SceneState, vp_rect: eg
             let icon_fill = egui::Color32::from_rgb(244, 237, 210);
             let icon_outline = egui::Stroke::new(1.3, egui::Color32::from_rgb(28, 28, 32));
             let body_r = egui::Rect::from_center_size(ic, egui::vec2(14.0, 9.5));
-            p.rect(body_r, egui::CornerRadius::same(2), icon_fill, icon_outline, egui::StrokeKind::Outside);
-            p.circle(egui::pos2(ic.x - 4.0, ic.y - 7.0), 3.6, icon_fill, icon_outline);
-            p.circle(egui::pos2(ic.x + 3.5, ic.y - 7.0), 3.6, icon_fill, icon_outline);
+            p.rect(
+                body_r,
+                egui::CornerRadius::same(2),
+                icon_fill,
+                icon_outline,
+                egui::StrokeKind::Outside,
+            );
+            p.circle(
+                egui::pos2(ic.x - 4.0, ic.y - 7.0),
+                3.6,
+                icon_fill,
+                icon_outline,
+            );
+            p.circle(
+                egui::pos2(ic.x + 3.5, ic.y - 7.0),
+                3.6,
+                icon_fill,
+                icon_outline,
+            );
             let lens = vec![
                 egui::pos2(ic.x + 7.5, ic.y - 2.0),
                 egui::pos2(ic.x + 12.0, ic.y - 4.2),
@@ -723,19 +763,33 @@ pub fn draw_runtime_viewport_overlay(
             let stroke = if active {
                 egui::Stroke::new(1.0, ACCENT)
             } else {
-                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 34))
+                egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+                )
             };
-            ui.painter()
-                .rect(rect, egui::CornerRadius::same(12), bg, stroke, egui::StrokeKind::Inside);
+            ui.painter().rect(
+                rect,
+                egui::CornerRadius::same(12),
+                bg,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
             let icon_c = egui::pos2(rect.left() + 18.0, rect.center().y);
             let icon_col = if active { ACCENT } else { TEXT_PRIMARY };
             if active {
                 ui.painter().line_segment(
-                    [egui::pos2(icon_c.x - 3.0, icon_c.y - 4.5), egui::pos2(icon_c.x - 3.0, icon_c.y + 4.5)],
+                    [
+                        egui::pos2(icon_c.x - 3.0, icon_c.y - 4.5),
+                        egui::pos2(icon_c.x - 3.0, icon_c.y + 4.5),
+                    ],
                     egui::Stroke::new(2.0, icon_col),
                 );
                 ui.painter().line_segment(
-                    [egui::pos2(icon_c.x + 3.0, icon_c.y - 4.5), egui::pos2(icon_c.x + 3.0, icon_c.y + 4.5)],
+                    [
+                        egui::pos2(icon_c.x + 3.0, icon_c.y - 4.5),
+                        egui::pos2(icon_c.x + 3.0, icon_c.y + 4.5),
+                    ],
                     egui::Stroke::new(2.0, icon_col),
                 );
             } else {
@@ -903,12 +957,20 @@ pub fn draw_runtime_viewport_overlay(
                             }
                         }
                         ui.separator();
-                        let snap_lbl = if runtime.gizmo_snap { "Snap ON" } else { "Snap OFF" };
+                        let snap_lbl = if runtime.gizmo_snap {
+                            "Snap ON"
+                        } else {
+                            "Snap OFF"
+                        };
                         if ui
                             .selectable_label(
                                 runtime.gizmo_snap,
                                 egui::RichText::new(snap_lbl).size(11.0).color(
-                                    if runtime.gizmo_snap { ACCENT } else { TEXT_MUTED },
+                                    if runtime.gizmo_snap {
+                                        ACCENT
+                                    } else {
+                                        TEXT_MUTED
+                                    },
                                 ),
                             )
                             .on_hover_text("Snap: 0.5 m move, 15 deg rotate, 0.1 scale")
@@ -938,9 +1000,15 @@ pub fn draw_runtime_viewport_overlay(
                 egui::Color32::from_rgba_unmultiplied(16, 18, 24, 38)
             };
             let disc_rim = if is_hot_disc {
-                egui::Stroke::new(1.2, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 82))
+                egui::Stroke::new(
+                    1.2,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 82),
+                )
             } else {
-                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18))
+                egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                )
             };
             p.circle(center, 37.0, disc_bg, disc_rim);
 
@@ -956,8 +1024,22 @@ pub fn draw_runtime_viewport_overlay(
             let radius = 26.0;
 
             let mut axes: [(glam::Vec3, egui::Color32, &str, bool, f32, f32); 6] = [
-                (glam::Vec3::X, AXIS_X, "X", true, -std::f32::consts::FRAC_PI_2, 0.0),
-                (-glam::Vec3::X, AXIS_X, "-X", false, std::f32::consts::FRAC_PI_2, 0.0),
+                (
+                    glam::Vec3::X,
+                    AXIS_X,
+                    "X",
+                    true,
+                    -std::f32::consts::FRAC_PI_2,
+                    0.0,
+                ),
+                (
+                    -glam::Vec3::X,
+                    AXIS_X,
+                    "-X",
+                    false,
+                    std::f32::consts::FRAC_PI_2,
+                    0.0,
+                ),
                 (glam::Vec3::Y, AXIS_Y, "Y", true, 0.0, -1.45),
                 (-glam::Vec3::Y, AXIS_Y, "-Y", false, 0.0, 1.45),
                 (glam::Vec3::Z, AXIS_Z, "Z", true, std::f32::consts::PI, 0.0),
@@ -978,7 +1060,8 @@ pub fn draw_runtime_viewport_overlay(
             let hovered_lbl: Option<&str> = hover_pos.and_then(|hp| {
                 axes.iter()
                     .filter_map(|(dir, _, lbl, _, _, _)| {
-                        let tip = center + egui::vec2(dir.dot(right) * radius, -dir.dot(up) * radius);
+                        let tip =
+                            center + egui::vec2(dir.dot(right) * radius, -dir.dot(up) * radius);
                         let d = hp.distance(tip);
                         (d <= 11.0).then_some((d, *lbl))
                     })
@@ -989,14 +1072,22 @@ pub fn draw_runtime_viewport_overlay(
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
 
-            p.circle_filled(center, 2.8, egui::Color32::from_rgba_unmultiplied(235, 238, 245, 210));
+            p.circle_filled(
+                center,
+                2.8,
+                egui::Color32::from_rgba_unmultiplied(235, 238, 245, 210),
+            );
             for (dir, col, lbl, positive, snap_yaw, snap_pitch) in axes {
                 let sx = dir.dot(right) * radius;
                 let sy = -dir.dot(up) * radius;
                 let tip = center + egui::vec2(sx, sy);
                 let is_hot = hovered_lbl == Some(lbl);
                 if positive {
-                    let draw_col = if is_hot { brighten_color(col, 0.35) } else { col };
+                    let draw_col = if is_hot {
+                        brighten_color(col, 0.35)
+                    } else {
+                        col
+                    };
                     let line_w = if is_hot { 2.8 } else { 2.0 };
                     let dot_r = if is_hot { 9.8 } else { 8.0 };
                     p.line_segment([center, tip], egui::Stroke::new(line_w, draw_col));
@@ -1004,7 +1095,10 @@ pub fn draw_runtime_viewport_overlay(
                         tip,
                         dot_r,
                         draw_col,
-                        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(10, 12, 16, 180)),
+                        egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied(10, 12, 16, 180),
+                        ),
                     );
                     p.text(
                         tip,
@@ -1015,14 +1109,23 @@ pub fn draw_runtime_viewport_overlay(
                     );
                 } else {
                     let dot_r = if is_hot { 6.6 } else { 4.8 };
-                    let stroke_col = if is_hot { brighten_color(col, 0.35) } else { col };
+                    let stroke_col = if is_hot {
+                        brighten_color(col, 0.35)
+                    } else {
+                        col
+                    };
                     let fill = egui::Color32::from_rgba_unmultiplied(
                         stroke_col.r(),
                         stroke_col.g(),
                         stroke_col.b(),
                         if is_hot { 150 } else { 48 },
                     );
-                    p.circle(tip, dot_r, fill, egui::Stroke::new(if is_hot { 1.6 } else { 1.1 }, stroke_col));
+                    p.circle(
+                        tip,
+                        dot_r,
+                        fill,
+                        egui::Stroke::new(if is_hot { 1.6 } else { 1.1 }, stroke_col),
+                    );
                 }
 
                 if let Some(cp) = click_pos

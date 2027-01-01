@@ -151,7 +151,9 @@ impl FogSim {
                     }
                     let src = p - vel * dt;
 
-                    let mut d = Self::sample_trilinear(&self.prev_density, self.origin, self.size, src) * diss;
+                    let mut d =
+                        Self::sample_trilinear(&self.prev_density, self.origin, self.size, src)
+                            * diss;
 
                     // Soft Gaussian ellipsoidal plume emitter on the -X side with 2-octave wisps.
                     let emitter_center = self.origin + Vec3::new(2.0, 1.5, 8.0);
@@ -167,7 +169,11 @@ impl FogSim {
                     }
 
                     d *= obs_mask;
-                    self.density[Self::idx(x, y, z)] = if d.is_finite() { d.clamp(0.0, 1.0) } else { 0.0 };
+                    self.density[Self::idx(x, y, z)] = if d.is_finite() {
+                        d.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
                 }
             }
         }
@@ -178,7 +184,11 @@ impl FogSim {
     pub fn write_r8_bytes(&self, out: &mut [u8]) {
         let n = out.len().min(self.density.len());
         for (dst, &d) in out[..n].iter_mut().zip(self.density[..n].iter()) {
-            let v = if d.is_finite() { d.clamp(0.0, 1.0) } else { 0.0 };
+            let v = if d.is_finite() {
+                d.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             *dst = (v * 255.0).round() as u8;
         }
     }
@@ -215,7 +225,10 @@ mod tests {
         assert!(mean > 0.01 && max_d <= 1.0);
         // Density should have advected past the center plane x = 0.
         let downwind = fog.density[FogSim::idx(20, 4, 16)];
-        assert!(downwind > 0.005, "expected fog to advect downwind, got {downwind}");
+        assert!(
+            downwind > 0.005,
+            "expected fog to advect downwind, got {downwind}"
+        );
     }
 
     #[test]

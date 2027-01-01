@@ -217,17 +217,18 @@ impl Default for TuningParams {
 impl TuningParams {
     pub fn clamp_all(&mut self) {
         let s = |v: f32, def: f32, lo: f32, hi: f32| {
-            if v.is_finite() {
-                v.clamp(lo, hi)
-            } else {
-                def
-            }
+            if v.is_finite() { v.clamp(lo, hi) } else { def }
         };
         let d = Self::default();
         self.fog_density_scale = s(self.fog_density_scale, d.fog_density_scale, 0.0, 3.0);
         self.fog_height_bias = s(self.fog_height_bias, d.fog_height_bias, -60.0, 80.0);
         self.fog_blur_scale = s(self.fog_blur_scale, d.fog_blur_scale, 0.0, 2.0);
-        self.cloud_coverage_offset = s(self.cloud_coverage_offset, d.cloud_coverage_offset, -0.4, 0.5);
+        self.cloud_coverage_offset = s(
+            self.cloud_coverage_offset,
+            d.cloud_coverage_offset,
+            -0.4,
+            0.5,
+        );
         self.cloud_speed_scale = s(self.cloud_speed_scale, d.cloud_speed_scale, 0.0, 4.0);
         self.water_ripple_scale = s(self.water_ripple_scale, d.water_ripple_scale, 0.2, 2.5);
         self.water_refl_scale = s(self.water_refl_scale, d.water_refl_scale, 0.2, 1.8);
@@ -550,7 +551,6 @@ pub struct SceneState {
     pub tree_lab_mode: bool,
     pub lab: LabInspectorState,
     pub dof_enabled: bool,
-    pub enable_physics_sim: bool,
     pub show_hud: bool,
     pub show_menu: bool,
     pub show_tuning_menu: bool,
@@ -633,7 +633,6 @@ impl SceneState {
             tree_lab_mode: false,
             lab: LabInspectorState::default(),
             dof_enabled: false,
-            enable_physics_sim: false,
             show_hud: true,
             show_menu: false,
             show_tuning_menu: false,
@@ -894,7 +893,9 @@ impl SceneState {
         }
         let spawn_pos = glam::Vec3::new(world_pos.x, self.terrain.water_level_m + 1.6, world_pos.z);
         let (name, body) = match kind {
-            SpawnBrushKind::WoodLog => ("spawned_log", FloatingBody::wood_log(spawn_pos, 4.0, 0.35)),
+            SpawnBrushKind::WoodLog => {
+                ("spawned_log", FloatingBody::wood_log(spawn_pos, 4.0, 0.35))
+            }
             SpawnBrushKind::HollowCrate => (
                 "spawned_crate",
                 FloatingBody::hollow_crate(spawn_pos, glam::Vec3::splat(0.6)),
@@ -1031,6 +1032,15 @@ impl SceneState {
 
     /// Applies terrain config, world seed, and all scene entities from a parsed `SceneAsset`.
     pub fn apply_terrain_scene_asset(&mut self, asset: &crate::scene::asset::SceneAsset) {
+        // Build the runtime first: if the asset is rejected (duplicate id, parent cycle, ...)
+        // the previous scene must stay intact instead of ending up half-applied.
+        let rt = match crate::scene::runtime::RuntimeScene::from_asset(asset) {
+            Ok(rt) => rt,
+            Err(err) => {
+                log::error!("scene asset rejected, keeping the previous scene: {err}");
+                return;
+            }
+        };
         if let Some(t) = asset.terrain.as_ref() {
             self.terrain.seed = t.seed;
             self.terrain.clipmap_rings = t.clipmap_rings;
@@ -1040,11 +1050,9 @@ impl SceneState {
             self.terrain.water_level_m = t.water_level_m;
             self.terrain.static_erosion_iterations = t.static_erosion_iterations;
         }
-        if let Ok(rt) = crate::scene::runtime::RuntimeScene::from_asset(asset) {
-            self.runtime = rt;
-            self.hovered_light = None;
-            self.held_light = None;
-        }
+        self.runtime = rt;
+        self.hovered_light = None;
+        self.held_light = None;
     }
 
     pub fn set_terrain_heights(&mut self, heights: TerrainHeightField) {
@@ -1103,7 +1111,10 @@ impl SceneState {
             self.camera.mode = crate::scene::camera::MovementMode::Flying;
             None
         } else {
-            Some("Warning: No Main Camera or PlayerStart in scene; starting from editor camera.".to_string())
+            Some(
+                "Warning: No Main Camera or PlayerStart in scene; starting from editor camera."
+                    .to_string(),
+            )
         };
         (snapshot, warning)
     }
@@ -1185,7 +1196,8 @@ impl SceneState {
                 );
                 let mut splash_bursts = 0usize;
                 for imp in &mut imps {
-                    imp.delta_h = (imp.delta_h * self.workbench.swe_impulse_gain).clamp(-0.18, 0.18);
+                    imp.delta_h =
+                        (imp.delta_h * self.workbench.swe_impulse_gain).clamp(-0.18, 0.18);
                     if imp.delta_h.abs() >= 0.06 && splash_bursts < 2 {
                         self.splash_pool.spawn_burst(
                             glam::Vec3::new(imp.world_xz[0], wl, imp.world_xz[1]),
@@ -1205,16 +1217,15 @@ impl SceneState {
                 if em.tick_counter.is_multiple_of(3) {
                     let dh = (-0.11 * (0.85 + 0.15 * (t * 7.0).sin()) * gain).clamp(-0.18, 0.18);
                     for sign in [-1.0_f32, 1.0_f32] {
-                        self.pending_water_impulses.push(
-                            crate::scene::buoyancy::WaterImpulse {
+                        self.pending_water_impulses
+                            .push(crate::scene::buoyancy::WaterImpulse {
                                 world_xz: [
                                     em.plunge_xz[0] + sign * em.width_m * 0.28,
                                     em.plunge_xz[1],
                                 ],
                                 radius_m: 1.35,
                                 delta_h: dh,
-                            },
-                        );
+                            });
                     }
                     self.total_water_impulses += 2;
                 }
@@ -1228,7 +1239,8 @@ impl SceneState {
                             ),
                             2.8,
                             2,
-                            em.tick_counter.wrapping_add(if sign < 0.0 { 17 } else { 53 }),
+                            em.tick_counter
+                                .wrapping_add(if sign < 0.0 { 17 } else { 53 }),
                         );
                     }
                 }
@@ -1246,21 +1258,24 @@ impl SceneState {
                             glam::Vec3::Z
                         };
                         let atten = 1.0 / (1.0 + dist * 0.45);
-                        let weight = if body.density_kg_m3 >= crate::scene::buoyancy::WATER_DENSITY_KG_M3 {
-                            0.25
-                        } else {
-                            1.0
-                        };
+                        let weight =
+                            if body.density_kg_m3 >= crate::scene::buoyancy::WATER_DENSITY_KG_M3 {
+                                0.25
+                            } else {
+                                1.0
+                            };
                         body.linear_velocity += dir * (em.flow_speed * atten * weight * dt_f);
                     }
                 }
             }
             if self.floating_bodies.len() >= 2 {
-                let mut bodies: Vec<crate::scene::buoyancy::FloatingBody> =
-                    self.floating_bodies.iter().map(|(_, _, b)| b.clone()).collect();
-                crate::scene::buoyancy::resolve_body_collisions(&mut bodies);
-                for ((_, _, dst), src) in self.floating_bodies.iter_mut().zip(bodies) {
-                    *dst = src;
+                let n_bodies = self.floating_bodies.len();
+                for i in 0..n_bodies {
+                    let (head, tail) = self.floating_bodies.split_at_mut(i + 1);
+                    let a = &mut head[i].2;
+                    for other in tail.iter_mut() {
+                        crate::scene::buoyancy::resolve_body_pair(a, &mut other.2);
+                    }
                 }
             }
             if self.pending_water_impulses.len() > 16 {
@@ -1275,7 +1290,7 @@ impl SceneState {
             self.splash_pool.step(dt_f, wl);
             for (handle, _label, body) in &self.floating_bodies {
                 let (yaw, pitch, roll) = body.orientation.to_euler(glam::EulerRot::YXZ);
-                self.runtime.set_local_transform(
+                self.runtime.set_local_transform_deferred(
                     *handle,
                     crate::scene::asset::TransformData {
                         position: body.position.to_array(),
@@ -1283,6 +1298,9 @@ impl SceneState {
                         scale: (body.half_extents * 2.0).to_array(),
                     },
                 );
+            }
+            if !self.floating_bodies.is_empty() {
+                let _ = self.runtime.compute_world_transforms();
             }
         }
         if let Some(cloth) = self.cloth_sim.as_mut() {
@@ -1310,7 +1328,7 @@ impl SceneState {
                 .zip(cloth.projectiles.iter())
             {
                 let d = proj.radius * 2.0;
-                self.runtime.set_local_transform(
+                self.runtime.set_local_transform_deferred(
                     *h,
                     crate::scene::asset::TransformData {
                         position: proj.pos.to_array(),
@@ -1318,6 +1336,9 @@ impl SceneState {
                         scale: [d, d, d],
                     },
                 );
+            }
+            if !self.cloth_projectile_handles.is_empty() {
+                let _ = self.runtime.compute_world_transforms();
             }
         }
         if let Some(fog) = self.fog_sim.as_mut() {
@@ -1364,7 +1385,12 @@ impl SceneState {
                     continue;
                 }
                 let mut pos = glam::Vec3::from(self.runtime.local_transforms[i].position);
-                let mut vel = self.runtime.body_velocities.get(i).copied().unwrap_or(glam::Vec3::ZERO);
+                let mut vel = self
+                    .runtime
+                    .body_velocities
+                    .get(i)
+                    .copied()
+                    .unwrap_or(glam::Vec3::ZERO);
                 if !pos.is_finite() || !vel.is_finite() {
                     vel = glam::Vec3::ZERO;
                     continue;
@@ -1423,16 +1449,18 @@ impl SceneState {
                                 {
                                     self.swe_origin_xz = [pos.x, pos.z];
                                 }
-                                let imp_r = (scale[0].abs().max(scale[2].abs()) * 0.75).clamp(0.45, 3.5);
+                                let imp_r =
+                                    (scale[0].abs().max(scale[2].abs()) * 0.75).clamp(0.45, 3.5);
                                 let dh = (-(entry_speed * 0.055 + horiz_speed * 0.025)
                                     * self.workbench.swe_impulse_gain)
                                     .clamp(-0.18, -0.015);
-                                self.pending_water_impulses
-                                    .push(crate::scene::buoyancy::WaterImpulse {
+                                self.pending_water_impulses.push(
+                                    crate::scene::buoyancy::WaterImpulse {
                                         world_xz: [pos.x, pos.z],
                                         radius_m: imp_r,
                                         delta_h: dh,
-                                    });
+                                    },
+                                );
                                 self.total_water_impulses =
                                     self.total_water_impulses.saturating_add(1);
                             }
@@ -1447,8 +1475,14 @@ impl SceneState {
 
                             // Gentle wave-slope rocking from surface normal
                             if ws.normal.is_finite() {
-                                let target_pitch = (ws.normal.z).atan2(ws.normal.y.max(0.1)).to_degrees().clamp(-28.0, 28.0);
-                                let target_roll = (-ws.normal.x).atan2(ws.normal.y.max(0.1)).to_degrees().clamp(-28.0, 28.0);
+                                let target_pitch = (ws.normal.z)
+                                    .atan2(ws.normal.y.max(0.1))
+                                    .to_degrees()
+                                    .clamp(-28.0, 28.0);
+                                let target_roll = (-ws.normal.x)
+                                    .atan2(ws.normal.y.max(0.1))
+                                    .to_degrees()
+                                    .clamp(-28.0, 28.0);
                                 let k = (3.5 * sub * dt_f).clamp(0.0, 1.0);
                                 let rot = &mut self.runtime.local_transforms[i].rotation_deg;
                                 rot[0] += (target_pitch - rot[0]) * k;
@@ -1480,7 +1514,10 @@ impl SceneState {
             if moved {
                 let _ = self.runtime.compute_world_transforms();
             }
-            if has_water && self.floating_bodies.is_empty() && self.splash_pool.active_splash_count() > 0 {
+            if has_water
+                && self.floating_bodies.is_empty()
+                && self.splash_pool.active_splash_count() > 0
+            {
                 self.splash_pool.step(dt_f, self.terrain.water_level_m);
             }
         }
@@ -1735,7 +1772,10 @@ mod tests {
     #[test]
     fn deleted_floating_body_is_pruned_and_player_start_disables_camera_script() {
         let mut scene = SceneState::new(7);
-        crate::scene::presets::setup_preset(&mut scene, crate::scene::presets::ScenePreset::WaterLab);
+        crate::scene::presets::setup_preset(
+            &mut scene,
+            crate::scene::presets::ScenePreset::WaterLab,
+        );
         assert_eq!(scene.floating_bodies.len(), 3);
         let victim = scene.floating_bodies[0].0;
         assert!(scene.runtime.delete_entity(victim));
@@ -1744,8 +1784,11 @@ mod tests {
 
         // PlayerStart takes single authority over CameraScript on enter_play_mode.
         let mut s2 = SceneState::new(7);
-        let ps = s2.runtime.create_entity("Spawn", None, crate::scene::asset::TransformData::default());
-        s2.runtime.set_feature(ps, Some(crate::scene::runtime::SceneFeature::PlayerStart));
+        let ps =
+            s2.runtime
+                .create_entity("Spawn", None, crate::scene::asset::TransformData::default());
+        s2.runtime
+            .set_feature(ps, Some(crate::scene::runtime::SceneFeature::PlayerStart));
         s2.camera_rig.script_playing = true;
         let (snap, _warn) = s2.enter_play_mode();
         assert!(!s2.camera_rig.script_playing);
@@ -1782,7 +1825,11 @@ mod tests {
         let pos = scene.runtime.local_transforms[h.index as usize].position;
         let vel = scene.runtime.body_velocities[h.index as usize];
         assert!(pos.iter().all(|v| v.is_finite()) && vel.is_finite());
-        assert!(pos[1] < 1.0, "expected box to land near ground, got y={}", pos[1]);
+        assert!(
+            pos[1] < 1.0,
+            "expected box to land near ground, got y={}",
+            pos[1]
+        );
         assert!(vel.y.abs() < 0.1);
     }
 

@@ -80,6 +80,9 @@ pub fn run_windowed(
     }
     if no_hud {
         scene.show_hud = false;
+        // `--no-hud` means "no overlay at all"; the crosshair keeps its own
+        // `--no-crosshair` switch for HUD-on screenshots.
+        scene.show_crosshair = false;
     }
     if no_lights {
         scene.point_lights_enabled = false;
@@ -107,9 +110,8 @@ pub fn run_windowed(
     if open_editor && open_menu {
         editor.chrome.force_open_scene_menu = true;
     }
-    let gltf_bench = std::env::args().any(|a| {
-        a.starts_with("--gltf-test=") || a == "--gltf-lod" || a == "--gltf-lineup"
-    });
+    let gltf_bench = std::env::args()
+        .any(|a| a.starts_with("--gltf-test=") || a == "--gltf-lod" || a == "--gltf-lineup");
     let args_vec: Vec<String> = std::env::args().collect();
     let preset_cli = crate::scene::presets::ScenePreset::parse_cli_args(&args_vec);
     let water_sim_cli = {
@@ -256,6 +258,7 @@ pub fn run_windowed(
         walk_mode,
         screenshot_taken: false,
         pending_clipboard_shot: false,
+        exit_without_saving: false,
         window: None,
         renderer: None,
         scene,
@@ -271,6 +274,8 @@ pub fn run_windowed(
         smoothed_fps: 60.0,
         smoothed_frame_ms: 16.67,
         total_frames: 0,
+        resize_smoke: std::env::var("VERUGENG_RESIZE_SMOKE").is_ok_and(|v| v == "1"),
+        resize_smoke_base: None,
         validation_errors: 0,
         validation_warnings: 0,
         error: None,
@@ -316,6 +321,8 @@ struct VerugengApp {
     walk_mode: bool,
     screenshot_taken: bool,
     pending_clipboard_shot: bool,
+    /// Set after the first close request with unsaved tabs; a second request discards them.
+    exit_without_saving: bool,
     window: Option<Window>,
     renderer: Option<VulkanRenderer>,
     scene: SceneState,
@@ -331,6 +338,10 @@ struct VerugengApp {
     smoothed_fps: f32,
     smoothed_frame_ms: f32,
     total_frames: u32,
+    /// `VERUGENG_RESIZE_SMOKE=1`: the smoke harness resizes once and restores, so the
+    /// swapchain and render-target rebuild path is exercised by a headless run.
+    resize_smoke: bool,
+    resize_smoke_base: Option<(u32, u32)>,
     validation_errors: u64,
     validation_warnings: u64,
     error: Option<EngineError>,
@@ -360,6 +371,17 @@ impl VerugengApp {
     }
 
     fn capture_validation_and_exit(&mut self, event_loop: &ActiveEventLoop) {
+        // Data-loss guard: never drop unsaved editor tabs on the first close request.
+        if self.smoke_frames.is_none()
+            && self.editor.chrome.has_unsaved_tabs()
+            && !self.exit_without_saving
+        {
+            self.exit_without_saving = true;
+            let msg = "Unsaved changes in editor tabs — close again to discard.".to_string();
+            log::warn!("{msg}");
+            self.editor.push_log(msg);
+            return;
+        }
         self.set_cursor_lock(false);
         self.egui_winit = None;
         if let Some(renderer) = self.renderer.take() {
@@ -369,7 +391,7 @@ impl VerugengApp {
             let (used_mib, budget_mib) = renderer.vram_summary_mib();
             let t = renderer.gpu_timings();
             log::info!(
-                "GPU pass timings (ms): sky={:.2} shadow={:.2} terrain={:.2} aof={:.2} clouds={:.2} water={:.2} foliage={:.2} post={:.2} total={:.2}",
+                "GPU pass timings (ms): sky={:.2} shadow={:.2} terrain={:.2} aof={:.2} clouds={:.2} water={:.2} foliage={:.2} (setup={:.2} draw={:.2}) post={:.2} total={:.2}",
                 t.sky_ms,
                 t.shadow_ms,
                 t.terrain_ms,
@@ -377,6 +399,8 @@ impl VerugengApp {
                 t.clouds_ms,
                 t.water_ms,
                 t.foliage_ms,
+                t.foliage_setup_ms,
+                t.foliage_draw_ms,
                 t.post_ms,
                 t.total_gpu_ms
             );
@@ -635,7 +659,8 @@ impl ApplicationHandler for VerugengApp {
                         button,
                         ..
                     } => {
-                        self.input.on_mouse_button(*button, winit::event::ElementState::Released);
+                        self.input
+                            .on_mouse_button(*button, winit::event::ElementState::Released);
                         if *button == winit::event::MouseButton::Left {
                             self.cloth_lmb_down = false;
                         }
@@ -655,8 +680,7 @@ impl ApplicationHandler for VerugengApp {
                 self.set_cursor_lock(false);
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                let typing = self.editor.editor_mode
-                    && self.egui_ctx.egui_wants_keyboard_input();
+                let typing = self.editor.editor_mode && self.egui_ctx.egui_wants_keyboard_input();
                 let runtime_hotkeys = !self.editor.editor_mode && !typing;
                 if typing && event.state == winit::event::ElementState::Pressed {
                     // Let egui consume text input without triggering gameplay hotkeys.
@@ -721,16 +745,14 @@ impl ApplicationHandler for VerugengApp {
                                 self.editor.push_log(msg);
                             }
                             self.editor.editor_mode = false;
-                            self.editor.runtime.play_state =
-                                crate::app::editor::PlayState::Playing;
+                            self.editor.runtime.play_state = crate::app::editor::PlayState::Playing;
                             self.set_cursor_lock(true);
                         } else {
                             if let Some(snapshot) = self.play_snapshot.take() {
                                 self.scene.exit_play_mode(snapshot);
                             }
                             self.editor.editor_mode = true;
-                            self.editor.runtime.play_state =
-                                crate::app::editor::PlayState::Editing;
+                            self.editor.runtime.play_state = crate::app::editor::PlayState::Editing;
                             self.editor.runtime.live_sim = false;
                             self.editor.runtime.gizmo_dragging_axis = None;
                             self.editor.runtime.watchdog_paused = false;
@@ -921,8 +943,27 @@ impl ApplicationHandler for VerugengApp {
                     && let Some(sz) = self.window.as_ref().map(|w| w.inner_size())
                 {
                     let (cx, cy) = self.input.cursor_pos;
-                    self.editor.chrome.selected_entity =
-                        pick_mesh_at_cursor(&self.scene, (cx, cy), sz.width as f32, sz.height as f32);
+                    self.editor.chrome.selected_entity = pick_mesh_at_cursor(
+                        &self.scene,
+                        (cx, cy),
+                        sz.width as f32,
+                        sz.height as f32,
+                    );
+                    // Workbench spawn brushes: place the active brush where the cursor ray
+                    // meets the water plane.
+                    if let Some(kind) = self.editor.workbench.active_brush {
+                        let (ro, rd) = screen_ray(
+                            &self.scene.camera,
+                            (cx, cy),
+                            sz.width as f32,
+                            sz.height as f32,
+                        );
+                        if let Some(hit) = ray_plane_y(ro, rd, self.scene.terrain.water_level_m)
+                            && let Some(handle) = self.scene.spawn_brush_at(kind, hit)
+                        {
+                            self.editor.chrome.selected_entity = Some(handle);
+                        }
+                    }
                 }
                 if self.scene.cloth_sim.is_some()
                     && button == winit::event::MouseButton::Left
@@ -930,8 +971,12 @@ impl ApplicationHandler for VerugengApp {
                     && let Some(sz) = self.window.as_ref().map(|w| w.inner_size())
                 {
                     let (cx, cy) = self.input.cursor_pos;
-                    let (ro, rd) =
-                        screen_ray(&self.scene.camera, (cx, cy), sz.width as f32, sz.height as f32);
+                    let (ro, rd) = screen_ray(
+                        &self.scene.camera,
+                        (cx, cy),
+                        sz.width as f32,
+                        sz.height as f32,
+                    );
                     if let Some(cloth) = self.scene.cloth_sim.as_mut() {
                         if state == winit::event::ElementState::Pressed {
                             self.cloth_lmb_down = true;
@@ -1301,6 +1346,29 @@ impl ApplicationHandler for VerugengApp {
                     self.total_frames += 1;
                     self.fps_frames += 1;
 
+                    if self.resize_smoke
+                        && let Some(target) = self.smoke_frames
+                        && target >= 8
+                    {
+                        let current = renderer.extent();
+                        let resized = if self.total_frames == target - 3 {
+                            self.resize_smoke_base = Some((current.width, current.height));
+                            Some(((current.width / 2).max(64), (current.height / 2).max(64)))
+                        } else if self.total_frames == target - 1 {
+                            self.resize_smoke_base
+                        } else {
+                            None
+                        };
+                        if let Some((w, h)) = resized {
+                            log::info!("resize smoke: {w}x{h} at frame {}", self.total_frames);
+                            if let Err(err) = renderer.resize(w, h) {
+                                self.error = Some(err);
+                                self.capture_validation_and_exit(event_loop);
+                                return;
+                            }
+                        }
+                    }
+
                     let elapsed = self.fps_timer.elapsed().as_secs_f64();
                     if elapsed >= 1.0 {
                         if let Some(window) = self.window.as_ref() {
@@ -1420,6 +1488,20 @@ fn screen_ray(
     (cam.position, dir)
 }
 
+/// Intersects a ray with the horizontal plane `y = plane_y`, returning the hit point in front
+/// of the origin (used by the workbench spawn brushes).
+fn ray_plane_y(origin: glam::Vec3, dir: glam::Vec3, plane_y: f32) -> Option<glam::Vec3> {
+    let denom = dir.y;
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let t = (plane_y - origin.y) / denom;
+    if t <= 0.0 {
+        return None;
+    }
+    Some(origin + dir * t)
+}
+
 fn pick_mesh_at_cursor(
     scene: &SceneState,
     cursor: (f32, f32),
@@ -1437,8 +1519,8 @@ fn pick_mesh_at_cursor(
     let fwd = cam.forward();
     let right = cam.right();
     let up = right.cross(fwd).normalize_or(glam::Vec3::Y);
-    let ray_dir = (fwd + right * (ndc_x * tan_half_fov * aspect) + up * (ndc_y * tan_half_fov))
-        .normalize();
+    let ray_dir =
+        (fwd + right * (ndc_x * tan_half_fov * aspect) + up * (ndc_y * tan_half_fov)).normalize();
     let ray_orig = cam.position;
 
     let mut best: Option<(f32, crate::scene::runtime::EntityHandle)> = None;
@@ -1529,7 +1611,8 @@ fn pick_mesh_at_cursor(
             index: i as u32,
             generation: scene.runtime.generations[i],
         };
-        if scene.runtime.is_locked(handle) || !scene.runtime.visible.get(i).copied().unwrap_or(true) {
+        if scene.runtime.is_locked(handle) || !scene.runtime.visible.get(i).copied().unwrap_or(true)
+        {
             continue;
         }
         let pos = scene.runtime.world_transforms[i].w_axis.truncate();
@@ -2332,4 +2415,25 @@ fn apply_menu_action(action: MenuAction, scene: &mut SceneState, dir: f32) -> bo
         MenuAction::ReloadShaders => return true,
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ray_plane_y;
+    use glam::Vec3;
+
+    #[test]
+    fn ray_plane_y_hits_in_front_and_misses_behind() {
+        let hit = ray_plane_y(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 2.0).expect("hits plane");
+        assert!((hit.y - 2.0).abs() < 1e-6);
+        assert!((hit.x).abs() < 1e-6 && (hit.z).abs() < 1e-6);
+
+        // Ray pointing away from the plane must not produce a hit behind the camera.
+        assert!(ray_plane_y(Vec3::new(0.0, 10.0, 0.0), Vec3::Y, 2.0).is_none());
+        // Parallel ray.
+        assert!(ray_plane_y(Vec3::new(0.0, 10.0, 0.0), Vec3::X, 2.0).is_none());
+        // Diagonal ray lands where expected.
+        let diag = ray_plane_y(Vec3::ZERO, Vec3::new(1.0, -1.0, 0.0), -4.0).expect("diagonal");
+        assert!((diag.x - 4.0).abs() < 1e-6 && (diag.y + 4.0).abs() < 1e-6);
+    }
 }

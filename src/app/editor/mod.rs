@@ -206,6 +206,11 @@ pub fn environment_from_scene(scene: &SceneState) -> EnvironmentSection {
         show_terrain: scene.show_terrain,
         show_foliage: scene.show_foliage,
         point_lights_enabled: scene.point_lights_enabled,
+        fog_blur_scale: scene.tuning.fog_blur_scale,
+        water_ripple_scale: scene.tuning.water_ripple_scale,
+        water_refl_scale: scene.tuning.water_refl_scale,
+        water_sim_enabled: scene.water_sim_enabled,
+        show_camera_gizmos: scene.show_camera_gizmos,
     }
 }
 
@@ -229,6 +234,12 @@ pub fn apply_environment_to_scene(scene: &mut SceneState, env: &EnvironmentSecti
     scene.show_terrain = env.show_terrain;
     scene.show_foliage = env.show_foliage;
     scene.point_lights_enabled = env.point_lights_enabled;
+    scene.tuning.fog_blur_scale = env.fog_blur_scale;
+    scene.tuning.water_ripple_scale = env.water_ripple_scale;
+    scene.tuning.water_refl_scale = env.water_refl_scale;
+    scene.water_sim_enabled = env.water_sim_enabled;
+    scene.show_camera_gizmos = env.show_camera_gizmos;
+    scene.tuning.clamp_all();
 }
 
 pub fn terrain_section_from_scene(scene: &SceneState) -> Option<TerrainSection> {
@@ -258,9 +269,10 @@ pub fn build_scene_asset(scene: &SceneState, name: &str, include_camera: bool) -
         ],
         scale: [1.0, 1.0, 1.0],
     });
-    let mut asset = scene
-        .runtime
-        .to_scene_asset(name.to_string(), terrain_section_from_scene(scene), cam_tr);
+    let mut asset =
+        scene
+            .runtime
+            .to_scene_asset(name.to_string(), terrain_section_from_scene(scene), cam_tr);
     asset.environment = Some(environment_from_scene(scene));
     // Editor currently owns only runtime tables; sub-scenes/connections are flattened on save.
     asset
@@ -385,16 +397,20 @@ impl EngineChromeState {
                 tab.undo_stack.remove(0);
             }
             self.last_undo_record_at = Some(now);
-        } else if self
-            .last_undo_record_at
-            .is_some_and(|t| now.duration_since(t) > UNDO_RECORD_DELAY && !tab.undo_stack.is_empty())
-        {
+        } else if self.last_undo_record_at.is_some_and(|t| {
+            now.duration_since(t) > UNDO_RECORD_DELAY && !tab.undo_stack.is_empty()
+        }) {
             // Keep coalescing continuous drags/slider edits into one history step.
         }
         tab.redo_stack.clear();
         tab.last_doc = Some(current.clone());
         tab.dirty = tab.saved_doc.as_deref() != Some(&*current);
         self.last_edit_at = Some(now);
+    }
+
+    /// True when any editor tab has edits that were never written to disk.
+    pub fn has_unsaved_tabs(&self) -> bool {
+        self.tabs.iter().any(|t| t.dirty)
     }
 
     fn store_active_draft(&mut self, scene: &SceneState) {
@@ -416,6 +432,14 @@ impl EngineChromeState {
             apply_asset_to_scene(scene, &asset);
             if let Some(preset) = crate::scene::presets::ScenePreset::from_name(&name) {
                 scene.active_preset = Some(preset);
+                // Lab preset tabs are template-owned: `setup_preset` rebuilds lab runtime state
+                // (floating bodies, cloth/fog sim, camera rig) that the .scene.ron does not carry.
+                // Entity edits made inside a preset tab are therefore rebuilt from the template.
+                if !asset.entities.is_empty() {
+                    log::warn!(
+                        "preset tab '{name}' rebuilt from template; its saved entities are replaced"
+                    );
+                }
                 crate::scene::presets::setup_preset(scene, preset);
             }
             if let Some(tab) = self.tabs.get_mut(index) {
@@ -587,11 +611,7 @@ impl EngineChromeState {
         std::fs::write(target_path, ron).map_err(|e| e.to_string())
     }
 
-    pub fn save_active_scene(
-        &mut self,
-        scene: &SceneState,
-        path_override: Option<String>,
-    ) -> bool {
+    pub fn save_active_scene(&mut self, scene: &SceneState, path_override: Option<String>) -> bool {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return false;
         };
@@ -628,7 +648,12 @@ impl EngineChromeState {
         }
     }
 
-    pub fn save_tab(&mut self, index: usize, scene: &SceneState, path_override: Option<String>) -> bool {
+    pub fn save_tab(
+        &mut self,
+        index: usize,
+        scene: &SceneState,
+        path_override: Option<String>,
+    ) -> bool {
         if index == self.active_tab {
             return self.save_active_scene(scene, path_override);
         }
@@ -893,11 +918,7 @@ fn focus_camera_on_entity(scene: &mut SceneState, handle: EntityHandle) {
     scene.camera.position = pos - fwd * dist;
 }
 
-pub fn handle_shortcuts(
-    ctx: &egui::Context,
-    editor: &mut EditorState,
-    scene: &mut SceneState,
-) {
+pub fn handle_shortcuts(ctx: &egui::Context, editor: &mut EditorState, scene: &mut SceneState) {
     if !editor.editor_mode
         || ctx.egui_wants_keyboard_input()
         || editor.chrome.add_node_menu_open
@@ -945,8 +966,7 @@ pub fn handle_shortcuts(
                 .active_tab()
                 .map(|t| t.name.clone())
                 .unwrap_or_else(|| "untitled".to_string());
-            editor.chrome.save_as_path =
-                Some(format!("assets/scenes/{name}_copy.scene.ron"));
+            editor.chrome.save_as_path = Some(format!("assets/scenes/{name}_copy.scene.ron"));
         } else {
             editor.chrome.save_active_scene(scene, None);
         }
@@ -978,10 +998,11 @@ pub fn handle_shortcuts(
             editor.chrome.selected_entity = None;
             editor.push_log("Deleted node.");
         }
-    } else if focus && !cmd {
-        if let Some(handle) = editor.chrome.selected_entity {
-            focus_camera_on_entity(scene, handle);
-        }
+    } else if focus
+        && !cmd
+        && let Some(handle) = editor.chrome.selected_entity
+    {
+        focus_camera_on_entity(scene, handle);
     }
 }
 
@@ -995,9 +1016,7 @@ fn draw_editor_dialogs(ctx: &egui::Context, editor: &mut EditorState, scene: &mu
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label("Scene path (relative to project root):");
-                ui.add(
-                    egui::TextEdit::singleline(&mut path).desired_width(380.0),
-                );
+                ui.add(egui::TextEdit::singleline(&mut path).desired_width(380.0));
                 ui.add_space(theme::SPACE_XS);
                 ui.horizontal(|ui| {
                     if widgets::action_button(ui, "Save", false, 72.0).clicked() {
@@ -1107,9 +1126,7 @@ pub fn draw_editor_ui(
                                         .color(theme::TEXT_PRIMARY),
                                 );
                                 if paused {
-                                    if widgets::action_button(ui, "Resume", false, 58.0)
-                                        .clicked()
-                                    {
+                                    if widgets::action_button(ui, "Resume", false, 58.0).clicked() {
                                         editor.runtime.play_state = PlayState::Playing;
                                         actions.resume_play = true;
                                     }
@@ -1139,9 +1156,11 @@ pub fn draw_editor_ui(
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("Low FPS Watchdog (<4 FPS) — Simulation Paused")
-                                        .size(11.5)
-                                        .color(egui::Color32::from_rgb(255, 225, 220)),
+                                    egui::RichText::new(
+                                        "Low FPS Watchdog (<4 FPS) — Simulation Paused",
+                                    )
+                                    .size(11.5)
+                                    .color(egui::Color32::from_rgb(255, 225, 220)),
                                 );
                                 if ui.small_button("Resume").clicked() {
                                     editor.runtime.watchdog_paused = false;
@@ -1200,6 +1219,36 @@ mod tests {
             .join(format!("verugeng_editor_test_{label}_{nanos}.scene.ron"))
             .to_string_lossy()
             .to_string()
+    }
+
+    /// Measures the per-frame document snapshot the editor takes for undo/dirty detection.
+    /// The bound is deliberately loose: the point is to catch accidental super-linear growth
+    /// (the measured cost at 500 entities is ~0.2 ms in a debug build), not to police micro-cost.
+    #[test]
+    fn capture_doc_asset_cost_for_a_large_scene() {
+        let mut scene = SceneState::new(7);
+        for i in 0..500 {
+            scene.runtime.create_entity(
+                format!("entity_{i}"),
+                None,
+                TransformData {
+                    position: [i as f32, 0.0, 0.0],
+                    rotation_deg: [0.0; 3],
+                    scale: [1.0; 3],
+                },
+            );
+        }
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            let doc = capture_doc_asset(&scene, "bench");
+            std::hint::black_box(doc);
+        }
+        let per_capture = started.elapsed() / 10;
+        eprintln!("capture_doc_asset(500 entities) = {per_capture:?}");
+        assert!(
+            per_capture < std::time::Duration::from_millis(20),
+            "document snapshot became far too slow: {per_capture:?}"
+        );
     }
 
     #[test]
@@ -1263,10 +1312,11 @@ mod tests {
         ));
         let roots = dst_scene.runtime.children_of(None);
         assert_eq!(roots.len(), 1);
-        assert_eq!(dst_scene.runtime.names[roots[0].index as usize], "Test Cube");
-        assert!(
-            (dst_scene.camera.position - glam::Vec3::new(4.0, 5.0, 6.0)).length() < 1e-3
+        assert_eq!(
+            dst_scene.runtime.names[roots[0].index as usize],
+            "Test Cube"
         );
+        assert!((dst_scene.camera.position - glam::Vec3::new(4.0, 5.0, 6.0)).length() < 1e-3);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1275,12 +1325,12 @@ mod tests {
         let mut chrome = EngineChromeState::default();
         let mut scene = SceneState::new(7);
         chrome.sync_document(&scene);
-        let cube = scene.runtime.create_entity(
-            "Unsaved Cube",
-            None,
-            TransformData::default(),
-        );
-        scene.runtime.set_mesh(cube, Some(crate::scene::asset::PrimitiveKind::Cube));
+        let cube = scene
+            .runtime
+            .create_entity("Unsaved Cube", None, TransformData::default());
+        scene
+            .runtime
+            .set_mesh(cube, Some(crate::scene::asset::PrimitiveKind::Cube));
         chrome.sync_document(&scene);
         assert!(chrome.tabs[0].dirty);
 
@@ -1314,7 +1364,9 @@ mod tests {
         let cube = scene
             .runtime
             .create_entity("Cube", None, TransformData::default());
-        scene.runtime.set_mesh(cube, Some(crate::scene::asset::PrimitiveKind::Cube));
+        scene
+            .runtime
+            .set_mesh(cube, Some(crate::scene::asset::PrimitiveKind::Cube));
         chrome.last_edit_at = None;
         chrome.sync_document(&scene);
         assert!(chrome.tabs[0].dirty);
@@ -1345,8 +1397,17 @@ mod tests {
         chrome.sync_document(&scene);
 
         assert!(chrome.save_active_scene(&scene, Some(path.clone())));
-        assert!(chrome.active_tab().unwrap().name.starts_with("verugeng_editor_test_save_as_tuning_"));
-        assert_eq!(chrome.active_tab().unwrap().path.as_deref(), Some(path.as_str()));
+        assert!(
+            chrome
+                .active_tab()
+                .unwrap()
+                .name
+                .starts_with("verugeng_editor_test_save_as_tuning_")
+        );
+        assert_eq!(
+            chrome.active_tab().unwrap().path.as_deref(),
+            Some(path.as_str())
+        );
         assert!(!chrome.active_tab().unwrap().dirty);
 
         let mut loaded_scene = SceneState::new(7);
@@ -1358,7 +1419,10 @@ mod tests {
         assert!(loaded_scene.dof_enabled);
         assert!(!loaded_scene.show_foliage);
         assert_eq!(loaded_scene.season, crate::scene::world::Season::Winter);
-        assert_eq!(loaded_scene.weather, crate::scene::world::WeatherPreset::Snow);
+        assert_eq!(
+            loaded_scene.weather,
+            crate::scene::world::WeatherPreset::Snow
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1367,7 +1431,9 @@ mod tests {
         let mut chrome = EngineChromeState::default();
         let mut scene = SceneState::new(7);
         chrome.sync_document(&scene);
-        scene.runtime.create_entity("Keep", None, TransformData::default());
+        scene
+            .runtime
+            .create_entity("Keep", None, TransformData::default());
         chrome.sync_document(&scene);
         chrome.add_empty_tab(EmptyBackground::Dark, &mut scene);
         let empty_idx = chrome.active_tab;
@@ -1386,11 +1452,7 @@ mod tests {
         scene
             .runtime
             .set_feature(t_ent, Some(crate::scene::runtime::SceneFeature::Terrain));
-        let hf = crate::scene::terrain::TerrainHeightField::from_samples(
-            4,
-            100.0,
-            vec![42.0; 16],
-        );
+        let hf = crate::scene::terrain::TerrainHeightField::from_samples(4, 100.0, vec![42.0; 16]);
         scene.set_terrain_heights(hf);
         let mut chrome = EngineChromeState::default();
         chrome.sync_document(&scene);
@@ -1450,6 +1512,11 @@ mod tests {
                 show_terrain: true,
                 show_foliage: true,
                 point_lights_enabled: true,
+                fog_blur_scale: 1.0,
+                water_ripple_scale: 1.0,
+                water_refl_scale: 1.0,
+                water_sim_enabled: false,
+                show_camera_gizmos: true,
             }),
             terrain: None,
             camera: Some(TransformData {
@@ -1491,11 +1558,7 @@ mod tests {
 
         // Double round-trip of ground-relative PointLight must keep Y constant.
         let mut s2 = SceneState::new(7);
-        let hf = crate::scene::terrain::TerrainHeightField::from_samples(
-            2,
-            100.0,
-            vec![50.0; 4],
-        );
+        let hf = crate::scene::terrain::TerrainHeightField::from_samples(2, 100.0, vec![50.0; 4]);
         let light_asset = SceneAsset {
             version: 1,
             name: "light_rt".into(),
@@ -1530,7 +1593,10 @@ mod tests {
         s2.set_terrain_heights(hf.clone());
         let h = s2
             .runtime
-            .handle_by_id(&crate::scene::runtime::PersistentId::new(Vec::new(), "lantern"))
+            .handle_by_id(&crate::scene::runtime::PersistentId::new(
+                Vec::new(),
+                "lantern",
+            ))
             .unwrap();
         let y1 = s2.runtime.local_transforms[h.index as usize].position[1];
         assert!((y1 - 52.0).abs() < 1e-3);
@@ -1540,10 +1606,16 @@ mod tests {
         s2.set_terrain_heights(hf);
         let h2 = s2
             .runtime
-            .handle_by_id(&crate::scene::runtime::PersistentId::new(Vec::new(), "lantern"))
+            .handle_by_id(&crate::scene::runtime::PersistentId::new(
+                Vec::new(),
+                "lantern",
+            ))
             .unwrap();
         let y2 = s2.runtime.local_transforms[h2.index as usize].position[1];
-        assert!((y2 - 52.0).abs() < 1e-3, "ground_relative_y double-added: y1={y1} y2={y2}");
+        assert!(
+            (y2 - 52.0).abs() < 1e-3,
+            "ground_relative_y double-added: y1={y1} y2={y2}"
+        );
     }
 
     #[test]
@@ -1564,7 +1636,10 @@ mod tests {
         // 1. Main Camera Transform -> SceneState::camera + CameraRig + SceneAsset.
         let cam_h = scene
             .runtime
-            .handle_by_id(&crate::scene::runtime::PersistentId::new(Vec::new(), "main_camera"))
+            .handle_by_id(&crate::scene::runtime::PersistentId::new(
+                Vec::new(),
+                "main_camera",
+            ))
             .expect("main_camera exists");
         inspector::apply_inspector_transform(
             &mut scene,
@@ -1578,8 +1653,9 @@ mod tests {
         assert!((scene.camera.position - glam::Vec3::new(12.0, 310.0, 380.0)).length() < 1e-3);
         assert!((scene.camera.yaw_rad - 25.0_f32.to_radians()).abs() < 1e-4);
         assert!(
-            (scene.camera_rig.active_node().unwrap().position - glam::Vec3::new(12.0, 310.0, 380.0))
-                .length()
+            (scene.camera_rig.active_node().unwrap().position
+                - glam::Vec3::new(12.0, 310.0, 380.0))
+            .length()
                 < 1e-3
         );
         chrome.sync_document(&scene);
@@ -1588,7 +1664,10 @@ mod tests {
         // 2. FFT Water Transform.Y -> terrain.water_level_m + TerrainUniforms.
         let water_h = scene
             .runtime
-            .handle_by_id(&crate::scene::runtime::PersistentId::new(Vec::new(), "fft_water"))
+            .handle_by_id(&crate::scene::runtime::PersistentId::new(
+                Vec::new(),
+                "fft_water",
+            ))
             .expect("fft_water exists");
         inspector::apply_inspector_transform(
             &mut scene,
@@ -1606,7 +1685,10 @@ mod tests {
         // 3. PointLight Transform + Params -> ShadowUniforms GPU UBO + SceneAsset.
         let light_h = scene
             .runtime
-            .handle_by_id(&crate::scene::runtime::PersistentId::new(Vec::new(), "fg_lantern"))
+            .handle_by_id(&crate::scene::runtime::PersistentId::new(
+                Vec::new(),
+                "fg_lantern",
+            ))
             .expect("fg_lantern exists");
         inspector::apply_inspector_transform(
             &mut scene,
@@ -1629,14 +1711,16 @@ mod tests {
         );
         scene.point_lights_enabled = true;
         let su = crate::gfx::gpu_types::ShadowUniforms::from_scene(&scene, 1920, 1080);
-        assert!(su
-            .point_lights_col_int
-            .iter()
-            .any(|c| (c[3] - 42.0).abs() < 1e-3 && (c[2] - 1.0).abs() < 1e-3));
-        assert!(su
-            .point_lights_pos_rad
-            .iter()
-            .any(|p| (p[0] + 50.0).abs() < 1e-3 && (p[3] - 55.0).abs() < 1e-3));
+        assert!(
+            su.point_lights_col_int
+                .iter()
+                .any(|c| (c[3] - 42.0).abs() < 1e-3 && (c[2] - 1.0).abs() < 1e-3)
+        );
+        assert!(
+            su.point_lights_pos_rad
+                .iter()
+                .any(|p| (p[0] + 50.0).abs() < 1e-3 && (p[3] - 55.0).abs() < 1e-3)
+        );
 
         let asset = build_scene_asset(&scene, "terrain", true);
         assert!(asset.entities.iter().any(|e| e.id == "fg_lantern"));
@@ -1650,9 +1734,10 @@ mod tests {
 
     #[test]
     fn engine_mode_contract_truth_table() {
-        let mut ed = EditorState::default();
-        ed.editor_mode = true;
-        ed.runtime.live_sim = false;
+        let mut ed = EditorState {
+            editor_mode: true,
+            ..EditorState::default()
+        };
         assert_eq!(ed.engine_mode(), EngineMode::EditFrozen);
         assert!(!ed.engine_mode().allows_sim());
         assert!(ed.engine_mode().allows_undo_sync());
@@ -1682,17 +1767,82 @@ mod tests {
     fn tab_identity_sync_prevents_terrain_fallback_mismatch() {
         let mut scene = SceneState::new(7);
         let mut chrome = EngineChromeState::default();
-        crate::scene::presets::setup_preset(&mut scene, crate::scene::presets::ScenePreset::EmptyScene);
-        chrome.sync_active_tab_identity("empty_scene", Some("assets/scenes/empty_scene.scene.ron".into()), &scene);
+        crate::scene::presets::setup_preset(
+            &mut scene,
+            crate::scene::presets::ScenePreset::EmptyScene,
+        );
+        chrome.sync_active_tab_identity(
+            "empty_scene",
+            Some("assets/scenes/empty_scene.scene.ron".into()),
+            &scene,
+        );
         assert_eq!(chrome.active_tab().unwrap().name, "empty_scene");
         assert!(!chrome.active_tab().unwrap().dirty);
 
         // Loading terrain.scene.ron opens a clean terrain tab without studio_floor/center_marker.
         chrome.load_scene_from_path("assets/scenes/terrain.scene.ron", &mut scene);
         assert_eq!(chrome.active_tab().unwrap().name, "terrain");
-        assert!(scene.runtime.has_feature(crate::scene::runtime::SceneFeature::Terrain));
-        assert!(scene.runtime.has_feature(crate::scene::runtime::SceneFeature::Water));
-        assert!(scene.runtime.has_feature(crate::scene::runtime::SceneFeature::Camera));
-        assert!(!scene.runtime.names.iter().any(|n| n == "studio_floor" || n == "center_marker"));
+        assert!(
+            scene
+                .runtime
+                .has_feature(crate::scene::runtime::SceneFeature::Terrain)
+        );
+        assert!(
+            scene
+                .runtime
+                .has_feature(crate::scene::runtime::SceneFeature::Water)
+        );
+        assert!(
+            scene
+                .runtime
+                .has_feature(crate::scene::runtime::SceneFeature::Camera)
+        );
+        assert!(
+            !scene
+                .runtime
+                .names
+                .iter()
+                .any(|n| n == "studio_floor" || n == "center_marker")
+        );
+    }
+
+    #[test]
+    fn environment_section_persists_tuning_water_and_gizmo_fields() {
+        let mut scene = SceneState::new(11);
+        scene.tuning.fog_blur_scale = 0.35;
+        scene.tuning.water_ripple_scale = 1.8;
+        scene.tuning.water_refl_scale = 0.6;
+        scene.water_sim_enabled = true;
+        scene.show_camera_gizmos = false;
+
+        let section = environment_from_scene(&scene);
+        let mut restored = SceneState::new(11);
+        apply_environment_to_scene(&mut restored, &section);
+
+        assert!((restored.tuning.fog_blur_scale - 0.35).abs() < 1e-6);
+        assert!((restored.tuning.water_ripple_scale - 1.8).abs() < 1e-6);
+        assert!((restored.tuning.water_refl_scale - 0.6).abs() < 1e-6);
+        assert!(restored.water_sim_enabled);
+        assert!(!restored.show_camera_gizmos);
+    }
+
+    #[test]
+    fn old_environment_section_ron_uses_defaults_for_new_fields() {
+        // A scene written before these fields existed must still deserialize.
+        let legacy = r#"(
+            mode: Procedural,
+            time_hours: 9.5,
+            exposure_ev: 0.25,
+            fog_density: 1.0,
+            wind_speed: 1.0,
+        )"#;
+        let env: EnvironmentSection =
+            ron::from_str(legacy).expect("legacy environment section must parse");
+        assert!((env.time_hours - 9.5).abs() < 1e-9);
+        assert!((env.fog_blur_scale - 1.0).abs() < 1e-6);
+        assert!((env.water_ripple_scale - 1.0).abs() < 1e-6);
+        assert!((env.water_refl_scale - 1.0).abs() < 1e-6);
+        assert!(!env.water_sim_enabled);
+        assert!(env.show_camera_gizmos);
     }
 }

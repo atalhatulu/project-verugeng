@@ -69,7 +69,17 @@ impl VramBudgetTracker {
                 budget_mib: self.budget_bytes / MIB,
             });
         }
+        let crossed_soft_limit = projected > self.soft_limit_bytes()
+            && self.total_used_bytes() <= self.soft_limit_bytes();
         self.used_by_category[category as usize] += bytes;
+        if crossed_soft_limit {
+            log::warn!(
+                "VRAM usage passed the {:.0}% soft limit: {:.1} / {:.1} MiB",
+                self.soft_limit_ratio * 100.0,
+                projected as f64 / MIB as f64,
+                self.budget_bytes as f64 / MIB as f64
+            );
+        }
         Ok(())
     }
 

@@ -75,7 +75,7 @@ void main() {
     // Darken and gloss rigid bodies around/below the waterline for clear water-contact readability.
     float wet_band = 0.0;
     if (!use_editor_light && !is_cloth && u_frame.resolution_and_time.w < 0.5) {
-        wet_band = 1.0 - smoothstep(194.85, 195.65, v_world_pos.y);
+        wet_band = 1.0 - smoothstep(u_frame.env_params.x - 0.15, u_frame.env_params.x + 0.65, v_world_pos.y);
         albedo *= mix(1.0, 0.42, wet_band);
     }
 

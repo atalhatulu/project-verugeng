@@ -97,7 +97,7 @@ impl FftDisplacementGrid {
 
     fn decode_layer_rgba16f(bytes: &[u8], expected_cells: usize) -> Vec<Vec3> {
         let mut next = Vec::with_capacity(expected_cells);
-        for chunk in bytes[..expected_cells * 8].chunks_exact(8) {
+        for chunk in bytes[..expected_cells * 8].as_chunks::<8>().0 {
             let x = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])).clamp(-2.5, 2.5);
             let y = f16_to_f32(u16::from_le_bytes([chunk[2], chunk[3]])).clamp(-2.5, 2.5);
             let z = f16_to_f32(u16::from_le_bytes([chunk[4], chunk[5]])).clamp(-2.5, 2.5);
@@ -142,8 +142,14 @@ impl FftDisplacementGrid {
     /// Returns `(max_abs_y_c0, max_abs_y_3c_weighted)` for telemetry.
     pub fn amplitude_stats(&self) -> (f32, f32) {
         let c0 = self.disp.iter().map(|v| v.y.abs()).fold(0.0_f32, f32::max);
-        let c1 = self.disp_c12[0].iter().map(|v| v.y.abs()).fold(0.0_f32, f32::max);
-        let c2 = self.disp_c12[1].iter().map(|v| v.y.abs()).fold(0.0_f32, f32::max);
+        let c1 = self.disp_c12[0]
+            .iter()
+            .map(|v| v.y.abs())
+            .fold(0.0_f32, f32::max);
+        let c2 = self.disp_c12[1]
+            .iter()
+            .map(|v| v.y.abs())
+            .fold(0.0_f32, f32::max);
         let boost = self.weather_boost.clamp(0.2, 2.5);
         let total = (c0 * Self::CASCADE_WEIGHTS[0]
             + c1 * Self::CASCADE_WEIGHTS[1]
@@ -174,7 +180,11 @@ impl FftDisplacementGrid {
 
     fn sample_combined(&self, use_prev: bool, x: f32, z: f32) -> Vec3 {
         let (g0, g1, g2) = if use_prev {
-            (&self.prev_disp, &self.prev_disp_c12[0], &self.prev_disp_c12[1])
+            (
+                &self.prev_disp,
+                &self.prev_disp_c12[0],
+                &self.prev_disp_c12[1],
+            )
         } else {
             (&self.disp, &self.disp_c12[0], &self.disp_c12[1])
         };
@@ -396,7 +406,8 @@ impl FloatingBody {
         let ix = (mass_kg / 12.0) * (sy * sy + sz * sz);
         let iy = (mass_kg / 12.0) * (sx * sx + sz * sz);
         let iz = (mass_kg / 12.0) * (sx * sx + sy * sy);
-        let inv_inertia_local = Vec3::new(1.0 / ix.max(1e-4), 1.0 / iy.max(1e-4), 1.0 / iz.max(1e-4));
+        let inv_inertia_local =
+            Vec3::new(1.0 / ix.max(1e-4), 1.0 / iy.max(1e-4), 1.0 / iz.max(1e-4));
 
         // 8-point corner distribution matching half extents (wider lever arm for crisp wave pitch/roll).
         let pt_vol = total_vol / 8.0;
@@ -483,11 +494,8 @@ impl FloatingBody {
         let ix = (self.mass_kg / 12.0) * (sy * sy + sz * sz);
         let iy = (self.mass_kg / 12.0) * (sx * sx + sz * sz);
         let iz = (self.mass_kg / 12.0) * (sx * sx + sy * sy);
-        self.inv_inertia_local = Vec3::new(
-            1.0 / ix.max(1e-4),
-            1.0 / iy.max(1e-4),
-            1.0 / iz.max(1e-4),
-        );
+        self.inv_inertia_local =
+            Vec3::new(1.0 / ix.max(1e-4), 1.0 / iy.max(1e-4), 1.0 / iz.max(1e-4));
         self.sleeping = false;
         self.sleep_timer = 0.0;
     }
@@ -496,7 +504,12 @@ impl FloatingBody {
     pub fn world_sample_points(&self) -> Vec<(Vec3, bool)> {
         self.sample_points
             .iter()
-            .map(|pt| (self.position + self.orientation * pt.local_pos, pt.was_submerged))
+            .map(|pt| {
+                (
+                    self.position + self.orientation * pt.local_pos,
+                    pt.was_submerged,
+                )
+            })
             .collect()
     }
 }
@@ -569,7 +582,8 @@ where
                 let u_mag = u_rel.length();
                 if u_mag > 1e-4 {
                     let eff_area = pt.area_m2 * sub_ratio;
-                    let mut f_drag = -0.5 * WATER_DENSITY_KG_M3 * body.drag_coeff * eff_area * u_mag * u_rel;
+                    let mut f_drag =
+                        -0.5 * WATER_DENSITY_KG_M3 * body.drag_coeff * eff_area * u_mag * u_rel;
                     // Prevent drag from reversing velocity within a single substep.
                     let pt_mass = (body.mass_kg / point_count).max(0.05);
                     let max_drag = pt_mass * u_mag / dt * 0.65;
@@ -583,7 +597,12 @@ where
                     let nxu_len = nxu.length();
                     if nxu_len > 1e-4 && body.lift_coeff > 0.0 {
                         let lift_dir = u_rel.cross(nxu) / nxu_len;
-                        let f_lift = (-0.5 * WATER_DENSITY_KG_M3 * body.lift_coeff * eff_area * u_mag * lift_dir)
+                        let f_lift = (-0.5
+                            * WATER_DENSITY_KG_M3
+                            * body.lift_coeff
+                            * eff_area
+                            * u_mag
+                            * lift_dir)
                             .clamp_length_max(max_drag * 0.5);
                         total_force += f_lift;
                         total_torque += r.cross(f_lift);
@@ -594,7 +613,10 @@ where
                 if s == 0 {
                     let v_rel_y = v_pt.y - sample.velocity.y;
                     if (!pt.was_submerged && v_rel_y < -0.65)
-                        || (pt.was_submerged && sub_ratio > 0.08 && sub_ratio < 0.88 && v_rel_y.abs() > 0.85)
+                        || (pt.was_submerged
+                            && sub_ratio > 0.08
+                            && sub_ratio < 0.88
+                            && v_rel_y.abs() > 0.85)
                     {
                         let scale = if !pt.was_submerged { 0.045 } else { 0.015 };
                         let impact = v_rel_y.abs().min(6.0) * pt.area_m2 * scale;
@@ -604,7 +626,9 @@ where
                             delta_h: -impact.min(0.18),
                         });
                     } else if pt.was_submerged && sub_ratio > 0.08 && sub_ratio < 0.88 {
-                        let u_horiz = Vec3::new(v_pt.x - sample.velocity.x, 0.0, v_pt.z - sample.velocity.z).length();
+                        let u_horiz =
+                            Vec3::new(v_pt.x - sample.velocity.x, 0.0, v_pt.z - sample.velocity.z)
+                                .length();
                         if u_horiz > 1.4 {
                             let wake = (u_horiz * pt.area_m2 * 0.010).min(0.10);
                             impulses.push(WaterImpulse {
@@ -631,7 +655,9 @@ where
                 let f_n = Vec3::Y * f_n_mag;
                 let v_horiz = Vec3::new(v_pt.x, 0.0, v_pt.z);
                 let f_fric = if v_horiz.length() > 1e-4 {
-                    -v_horiz.normalize() * (f_n_mag * SEABED_FRICTION_MU).min(v_horiz.length() * (body.mass_kg / point_count) / dt * 0.5)
+                    -v_horiz.normalize()
+                        * (f_n_mag * SEABED_FRICTION_MU)
+                            .min(v_horiz.length() * (body.mass_kg / point_count) / dt * 0.5)
                 } else {
                     Vec3::ZERO
                 };
@@ -652,7 +678,8 @@ where
                 * sub_frac;
             total_torque += righting_axis * scale;
             let tilt_damp = body.mass_kg * body.half_extents.y * 0.45 * sub_frac;
-            total_torque -= Vec3::new(body.angular_velocity.x, 0.0, body.angular_velocity.z) * tilt_damp;
+            total_torque -=
+                Vec3::new(body.angular_velocity.x, 0.0, body.angular_velocity.z) * tilt_damp;
         }
 
         // Force / torque clamping and NaN guard.
@@ -700,7 +727,8 @@ where
         .fold(f32::MAX, f32::min);
     let ground_y = terrain_y_fn(body.position.x, body.position.z);
     let grounded = lowest_y <= ground_y + 0.08;
-    let can_sleep = grounded && (body.density_kg_m3 >= WATER_DENSITY_KG_M3 || max_wave_speed < 0.04);
+    let can_sleep =
+        grounded && (body.density_kg_m3 >= WATER_DENSITY_KG_M3 || max_wave_speed < 0.04);
     if can_sleep && v_len < body.sleep_linear_thresh && w_len < body.sleep_angular_thresh {
         body.sleep_timer += dt_sec;
         if body.sleep_timer >= SLEEP_TIME_SEC {
@@ -740,61 +768,66 @@ pub fn resolve_body_collisions(bodies: &mut [FloatingBody]) {
     for i in 0..n_bodies {
         for j in (i + 1)..n_bodies {
             let (left, right) = bodies.split_at_mut(j);
-            let a = &mut left[i];
-            let b = &mut right[0];
-            if a.sleeping && b.sleeping {
-                continue;
+            resolve_body_pair(&mut left[i], &mut right[0]);
+        }
+    }
+}
+
+/// Resolves a single colliding pair in place. Split out so callers that store bodies alongside
+/// other fields (scene entity tables) can iterate with `split_at_mut` instead of cloning the
+/// whole list every tick.
+pub fn resolve_body_pair(a: &mut FloatingBody, b: &mut FloatingBody) {
+    if a.sleeping && b.sleeping {
+        return;
+    }
+    let delta = b.position - a.position;
+    let dist = delta.length();
+    let normal = if dist > 1e-4 { delta / dist } else { Vec3::X };
+    let r_a = obb_projected_radius(a, normal);
+    let r_b = obb_projected_radius(b, normal);
+    let min_dist = r_a + r_b;
+    if dist >= min_dist {
+        return;
+    }
+
+    let inv_ma = 1.0 / a.mass_kg.max(0.1);
+    let inv_mb = 1.0 / b.mass_kg.max(0.1);
+    let inv_sum = inv_ma + inv_mb;
+    let pen = (min_dist - dist).min(1.0);
+    let corr = ((pen - 0.01).max(0.0) * 0.8) / inv_sum;
+    a.position -= normal * (corr * inv_ma);
+    b.position += normal * (corr * inv_mb);
+    a.sleeping = false;
+    a.sleep_timer = 0.0;
+    b.sleeping = false;
+    b.sleep_timer = 0.0;
+
+    let rel_v = b.linear_velocity - a.linear_velocity;
+    let vn = rel_v.dot(normal);
+    if vn < 0.0 {
+        let jn = -(1.0 + 0.2) * vn / inv_sum;
+        let imp_n = normal * jn;
+        a.linear_velocity -= imp_n * inv_ma;
+        b.linear_velocity += imp_n * inv_mb;
+
+        let tangent_v = rel_v - normal * vn;
+        let t_len = tangent_v.length();
+        if t_len > 1e-4 {
+            let t_dir = tangent_v / t_len;
+            let jt = (-t_len / inv_sum).clamp(-jn * 0.35, jn * 0.35);
+            let imp_t = t_dir * jt;
+            a.linear_velocity -= imp_t * inv_ma;
+            b.linear_velocity += imp_t * inv_mb;
+
+            let r_ac = normal * r_a;
+            let r_bc = -normal * r_b;
+            let da = a.world_inv_inertia() * r_ac.cross(-imp_t);
+            let db = b.world_inv_inertia() * r_bc.cross(imp_t);
+            if da.is_finite() {
+                a.angular_velocity += da.clamp_length_max(2.0);
             }
-            let delta = b.position - a.position;
-            let dist = delta.length();
-            let normal = if dist > 1e-4 { delta / dist } else { Vec3::X };
-            let r_a = obb_projected_radius(a, normal);
-            let r_b = obb_projected_radius(b, normal);
-            let min_dist = r_a + r_b;
-            if dist >= min_dist {
-                continue;
-            }
-
-            let inv_ma = 1.0 / a.mass_kg.max(0.1);
-            let inv_mb = 1.0 / b.mass_kg.max(0.1);
-            let inv_sum = inv_ma + inv_mb;
-            let pen = (min_dist - dist).min(1.0);
-            let corr = ((pen - 0.01).max(0.0) * 0.8) / inv_sum;
-            a.position -= normal * (corr * inv_ma);
-            b.position += normal * (corr * inv_mb);
-            a.sleeping = false;
-            a.sleep_timer = 0.0;
-            b.sleeping = false;
-            b.sleep_timer = 0.0;
-
-            let rel_v = b.linear_velocity - a.linear_velocity;
-            let vn = rel_v.dot(normal);
-            if vn < 0.0 {
-                let jn = -(1.0 + 0.2) * vn / inv_sum;
-                let imp_n = normal * jn;
-                a.linear_velocity -= imp_n * inv_ma;
-                b.linear_velocity += imp_n * inv_mb;
-
-                let tangent_v = rel_v - normal * vn;
-                let t_len = tangent_v.length();
-                if t_len > 1e-4 {
-                    let t_dir = tangent_v / t_len;
-                    let jt = (-t_len / inv_sum).clamp(-jn * 0.35, jn * 0.35);
-                    let imp_t = t_dir * jt;
-                    a.linear_velocity -= imp_t * inv_ma;
-                    b.linear_velocity += imp_t * inv_mb;
-
-                    let r_ac = normal * r_a;
-                    let r_bc = -normal * r_b;
-                    let da = a.world_inv_inertia() * r_ac.cross(-imp_t);
-                    let db = b.world_inv_inertia() * r_bc.cross(imp_t);
-                    if da.is_finite() {
-                        a.angular_velocity += da.clamp_length_max(2.0);
-                    }
-                    if db.is_finite() {
-                        b.angular_velocity += db.clamp_length_max(2.0);
-                    }
-                }
+            if db.is_finite() {
+                b.angular_velocity += db.clamp_length_max(2.0);
             }
         }
     }
@@ -884,6 +917,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pair_solver_matches_slice_solver() {
+        let make = || {
+            let mut bodies = vec![
+                FloatingBody::from_box_preset(
+                    Vec3::new(0.0, 1.0, 0.0),
+                    Vec3::splat(0.5),
+                    600.0,
+                    0.5,
+                    0.2,
+                    0.4,
+                ),
+                FloatingBody::from_box_preset(
+                    Vec3::new(0.6, 1.05, 0.0),
+                    Vec3::splat(0.5),
+                    700.0,
+                    0.5,
+                    0.2,
+                    0.4,
+                ),
+                FloatingBody::from_box_preset(
+                    Vec3::new(0.3, 1.0, 0.55),
+                    Vec3::splat(0.5),
+                    400.0,
+                    0.5,
+                    0.2,
+                    0.4,
+                ),
+            ];
+            bodies[0].linear_velocity = Vec3::new(1.2, 0.0, 0.0);
+            bodies[1].linear_velocity = Vec3::new(-0.8, 0.0, 0.3);
+            bodies
+        };
+        let mut slice_solved = make();
+        resolve_body_collisions(&mut slice_solved);
+
+        let mut pair_solved = make();
+        for i in 0..pair_solved.len() {
+            let (head, tail) = pair_solved.split_at_mut(i + 1);
+            let a = &mut head[i];
+            for other in tail.iter_mut() {
+                resolve_body_pair(a, other);
+            }
+        }
+
+        for (s, p) in slice_solved.iter().zip(pair_solved.iter()) {
+            assert!((s.position - p.position).length() < 1e-6);
+            assert!((s.linear_velocity - p.linear_velocity).length() < 1e-6);
+            assert!((s.angular_velocity - p.angular_velocity).length() < 1e-6);
+        }
+    }
+
+    #[test]
     fn choppiness_inversion_recovers_exact_surface_height() {
         let surface = AnalyticWaterSurface::calm_lake(10.0);
         let t = 1.7;
@@ -934,7 +1019,14 @@ mod tests {
         };
         let mut rock = FloatingBody::granite_rock(Vec3::new(0.0, 9.0, 0.0), Vec3::splat(0.4));
         for i in 0..600 {
-            let _ = step_body(&mut rock, &water, |_, _| 4.0, i as f32 / 60.0, 1.0 / 60.0, 4);
+            let _ = step_body(
+                &mut rock,
+                &water,
+                |_, _| 4.0,
+                i as f32 / 60.0,
+                1.0 / 60.0,
+                4,
+            );
             assert!(rock.position.is_finite());
         }
         assert!(
@@ -991,7 +1083,8 @@ mod tests {
     fn wave_orbital_drift_and_pitch_roll_response() {
         let water = AnalyticWaterSurface::calm_lake(10.0);
         let mut log = FloatingBody::wood_log(Vec3::new(0.0, 10.2, 0.0), 4.0, 0.35);
-        let mut crate_body = FloatingBody::hollow_crate(Vec3::new(5.0, 10.2, 0.0), Vec3::splat(0.5));
+        let mut crate_body =
+            FloatingBody::hollow_crate(Vec3::new(5.0, 10.2, 0.0), Vec3::splat(0.5));
         let start_log = log.position;
         let start_crate = crate_body.position;
         let mut max_tilt_log = 0.0_f32;
@@ -1005,19 +1098,42 @@ mod tests {
             max_tilt_log = max_tilt_log.max((log.orientation * Vec3::Y).y.acos());
             max_tilt_crate = max_tilt_crate.max((crate_body.orientation * Vec3::Y).y.acos());
         }
-        let drift_log = Vec3::new(log.position.x - start_log.x, 0.0, log.position.z - start_log.z).length();
-        let drift_crate = Vec3::new(crate_body.position.x - start_crate.x, 0.0, crate_body.position.z - start_crate.z).length();
-        assert!(drift_log > 0.02, "expected log drift > 0.02m, got {drift_log}");
-        assert!(drift_crate > 0.02, "expected crate drift > 0.02m, got {drift_crate}");
-        assert!(max_tilt_log > 0.005, "expected log pitch/roll tilt, got {max_tilt_log}");
-        assert!(max_tilt_crate > 0.005, "expected crate pitch/roll tilt, got {max_tilt_crate}");
+        let drift_log = Vec3::new(
+            log.position.x - start_log.x,
+            0.0,
+            log.position.z - start_log.z,
+        )
+        .length();
+        let drift_crate = Vec3::new(
+            crate_body.position.x - start_crate.x,
+            0.0,
+            crate_body.position.z - start_crate.z,
+        )
+        .length();
+        assert!(
+            drift_log > 0.02,
+            "expected log drift > 0.02m, got {drift_log}"
+        );
+        assert!(
+            drift_crate > 0.02,
+            "expected crate drift > 0.02m, got {drift_crate}"
+        );
+        assert!(
+            max_tilt_log > 0.005,
+            "expected log pitch/roll tilt, got {max_tilt_log}"
+        );
+        assert!(
+            max_tilt_crate > 0.005,
+            "expected crate pitch/roll tilt, got {max_tilt_crate}"
+        );
     }
 
     #[test]
     fn body_body_collision_separates_and_transfers_momentum() {
         let mut log = FloatingBody::wood_log(Vec3::new(0.0, 10.0, 0.0), 3.0, 0.4);
         log.sleeping = true;
-        let mut crate_body = FloatingBody::hollow_crate(Vec3::new(1.2, 10.0, 0.0), Vec3::splat(0.5));
+        let mut crate_body =
+            FloatingBody::hollow_crate(Vec3::new(1.2, 10.0, 0.0), Vec3::splat(0.5));
         crate_body.linear_velocity = Vec3::new(-2.5, 0.0, 0.0);
         let mut bodies = vec![log, crate_body];
         resolve_body_collisions(&mut bodies);

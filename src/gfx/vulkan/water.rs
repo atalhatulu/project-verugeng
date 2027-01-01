@@ -51,6 +51,22 @@ struct WaterPush {
     shallow_color_ext: [f32; 4],
 }
 
+/// Replacement scene-colour copy built by [`WaterSystem::prepare_resize`]; the live image stays
+/// untouched until [`WaterSystem::commit_resize`] swaps it in.
+pub struct PreparedWaterResize(GpuImage);
+
+impl PreparedWaterResize {
+    /// Releases a prepared image that will not be installed (a later pass failed to prepare).
+    pub fn discard(
+        mut self,
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        budget: &mut VramBudgetTracker,
+    ) {
+        self.0.destroy(device, allocator, budget);
+    }
+}
+
 pub struct WaterSystem {
     pub scene_color_copy: GpuImage,
     sampler: vk::Sampler,
@@ -568,13 +584,31 @@ impl WaterSystem {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn resize(
-        &mut self,
+    /// Builds the replacement scene-colour copy for `extent` without touching the live image.
+    pub fn prepare_resize(
+        &self,
         device: &ash::Device,
         allocator: &mut Allocator,
         budget: &mut VramBudgetTracker,
         extent: vk::Extent2D,
+    ) -> Result<PreparedWaterResize, EngineError> {
+        Ok(PreparedWaterResize(create_scene_copy(
+            device,
+            allocator,
+            budget,
+            extent,
+            self.hdr_format,
+        )?))
+    }
+
+    /// Installs a prepared scene-colour copy and releases the image it replaces.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_resize(
+        &mut self,
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        budget: &mut VramBudgetTracker,
+        prepared: PreparedWaterResize,
         frame_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         atmo_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
         terrain_ubos: &[GpuBuffer; FRAMES_IN_FLIGHT],
@@ -591,10 +625,10 @@ impl WaterSystem {
         post_sampler: vk::Sampler,
         weather_view: vk::ImageView,
         weather_sampler: vk::Sampler,
-    ) -> Result<(), EngineError> {
-        self.scene_color_copy.destroy(device, allocator, budget);
-        self.scene_color_copy =
-            create_scene_copy(device, allocator, budget, extent, self.hdr_format)?;
+    ) {
+        let mut old_copy = prepared.0;
+        std::mem::swap(&mut self.scene_color_copy, &mut old_copy);
+        old_copy.destroy(device, allocator, budget);
         self.write_descriptors(
             device,
             frame_ubos,
@@ -614,7 +648,6 @@ impl WaterSystem {
             weather_view,
             weather_sampler,
         );
-        Ok(())
     }
 
     pub fn attach_swe_state(
@@ -758,6 +791,54 @@ impl WaterSystem {
                 vk::AccessFlags2::SHADER_STORAGE_WRITE,
             );
         }
+        // FFT outputs are written by BOTH FFT passes (register 0 of the pass shader), so their
+        // GENERAL transition must precede the horizontal pass, not sit between the two passes.
+        cmd_fft_barrier(
+            device,
+            cmd,
+            self.fft_disp.image,
+            if first_frame {
+                vk::ImageLayout::UNDEFINED
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            },
+            vk::ImageLayout::GENERAL,
+            if first_frame {
+                vk::PipelineStageFlags2::TOP_OF_PIPE
+            } else {
+                vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER
+            },
+            if first_frame {
+                vk::AccessFlags2::NONE
+            } else {
+                vk::AccessFlags2::SHADER_SAMPLED_READ
+            },
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+        );
+        cmd_fft_barrier(
+            device,
+            cmd,
+            self.fft_grad_foam.image,
+            if first_frame {
+                vk::ImageLayout::UNDEFINED
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            },
+            vk::ImageLayout::GENERAL,
+            if first_frame {
+                vk::PipelineStageFlags2::TOP_OF_PIPE
+            } else {
+                vk::PipelineStageFlags2::FRAGMENT_SHADER
+            },
+            if first_frame {
+                vk::AccessFlags2::NONE
+            } else {
+                vk::AccessFlags2::SHADER_SAMPLED_READ
+            },
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+        );
         let axis_h: u32 = 0;
         unsafe {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.fft_pass_pipe);
@@ -791,40 +872,6 @@ impl WaterSystem {
                 vk::AccessFlags2::SHADER_STORAGE_READ,
             );
         }
-        cmd_fft_barrier(
-            device,
-            cmd,
-            self.fft_disp.image,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::GENERAL,
-            vk::PipelineStageFlags2::TOP_OF_PIPE,
-            vk::AccessFlags2::NONE,
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_WRITE,
-        );
-        cmd_fft_barrier(
-            device,
-            cmd,
-            self.fft_grad_foam.image,
-            if first_frame {
-                vk::ImageLayout::UNDEFINED
-            } else {
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-            },
-            vk::ImageLayout::GENERAL,
-            if first_frame {
-                vk::PipelineStageFlags2::TOP_OF_PIPE
-            } else {
-                vk::PipelineStageFlags2::FRAGMENT_SHADER
-            },
-            if first_frame {
-                vk::AccessFlags2::NONE
-            } else {
-                vk::AccessFlags2::SHADER_SAMPLED_READ
-            },
-            vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-        );
         let axis_v: u32 = 1;
         unsafe {
             device.cmd_bind_descriptor_sets(

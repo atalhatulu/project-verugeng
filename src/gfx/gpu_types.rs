@@ -22,6 +22,7 @@ pub struct FrameUniforms {
     pub sun_dir_and_intensity: [f32; 4],
     pub resolution_and_time: [f32; 4],
     pub jitter_and_dt: [f32; 4],
+    pub env_params: [f32; 4],
 }
 
 impl FrameUniforms {
@@ -100,6 +101,8 @@ impl FrameUniforms {
                 dt_sec.clamp(0.0, 0.25),
                 (frame_index % 1024) as f32,
             ],
+            // x: water surface height (m) — single source for every water-level comparison in shaders.
+            env_params: [scene.terrain.water_level_m, 0.0, 0.0, 0.0],
         }
     }
 
@@ -373,7 +376,7 @@ mod tests {
 
     #[test]
     fn frame_uniforms_matches_std140_layout() {
-        assert_eq!(std::mem::size_of::<FrameUniforms>(), 384);
+        assert_eq!(std::mem::size_of::<FrameUniforms>(), 400);
         assert_eq!(std::mem::align_of::<FrameUniforms>(), 4);
         assert_eq!(std::mem::size_of::<FrameUniforms>() % 16, 0);
     }

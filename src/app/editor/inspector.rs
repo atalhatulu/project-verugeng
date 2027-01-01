@@ -104,13 +104,17 @@ pub fn draw_inspector_panel(
         }
     } else if !any_down
         && !ctx.egui_wants_keyboard_input()
-        && hover_pos.map_or(true, |p| p.x < screen.right() - 320.0)
+        && hover_pos.is_none_or(|p| p.x < screen.right() - 320.0)
     {
         editor.chrome.right_hover_open = false;
     }
 
     if editor.chrome.right_hover_open {
-        let bottom_h = if editor.chrome.drawer_open { 136.0 } else { 26.0 };
+        let bottom_h = if editor.chrome.drawer_open {
+            136.0
+        } else {
+            26.0
+        };
         let h = (screen.height() - 36.0 - bottom_h).max(160.0);
         egui::Area::new(egui::Id::new("inspector_autohide_overlay"))
             .order(egui::Order::Foreground)
@@ -142,6 +146,7 @@ pub fn draw_inspector_panel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_godot_vec3_group(
     ui: &mut egui::Ui,
     label: &str,
@@ -161,25 +166,33 @@ fn draw_godot_vec3_group(
         ui.label(egui::RichText::new(label).size(11.0).color(TEXT_SECONDARY));
         if is_modified {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (rr, rresp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+                let (rr, rresp) =
+                    ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
                 if rresp.hovered() {
-                    ui.painter().rect_filled(
-                        rr,
-                        egui::CornerRadius::same(3),
-                        BG_HOVER,
-                    );
+                    ui.painter()
+                        .rect_filled(rr, egui::CornerRadius::same(3), BG_HOVER);
                 }
-                let col = if rresp.hovered() { TEXT_PRIMARY } else { TEXT_MUTED };
+                let col = if rresp.hovered() {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_MUTED
+                };
                 let c = rr.center();
                 let st = egui::Stroke::new(1.2, col);
                 ui.painter().circle_stroke(c, 4.2, st);
                 // Small top-right arrow head
                 ui.painter().line_segment(
-                    [egui::pos2(c.x + 1.5, c.y - 4.2), egui::pos2(c.x + 4.5, c.y - 4.2)],
+                    [
+                        egui::pos2(c.x + 1.5, c.y - 4.2),
+                        egui::pos2(c.x + 4.5, c.y - 4.2),
+                    ],
                     st,
                 );
                 ui.painter().line_segment(
-                    [egui::pos2(c.x + 4.5, c.y - 4.2), egui::pos2(c.x + 4.5, c.y - 1.2)],
+                    [
+                        egui::pos2(c.x + 4.5, c.y - 4.2),
+                        egui::pos2(c.x + 4.5, c.y - 1.2),
+                    ],
                     st,
                 );
                 if rresp.on_hover_text(format!("Reset {label}")).clicked() {
@@ -239,10 +252,7 @@ fn draw_godot_vec3_group(
                     child.add_sized(
                         [10.0, 18.0],
                         egui::Label::new(
-                            egui::RichText::new(letter)
-                                .size(10.5)
-                                .strong()
-                                .color(color),
+                            egui::RichText::new(letter).size(10.5).strong().color(color),
                         ),
                     );
                     let val_w = (col_w - 13.0).max(28.0);
@@ -287,10 +297,16 @@ fn draw_godot_vec3_group(
                     };
                     let lc = lr.center();
                     let lst = egui::Stroke::new(1.2, lcol);
-                    ui.painter().circle_stroke(egui::pos2(lc.x - 2.6, lc.y + 1.8), 2.6, lst);
-                    ui.painter().circle_stroke(egui::pos2(lc.x + 2.6, lc.y - 1.8), 2.6, lst);
+                    ui.painter()
+                        .circle_stroke(egui::pos2(lc.x - 2.6, lc.y + 1.8), 2.6, lst);
+                    ui.painter()
+                        .circle_stroke(egui::pos2(lc.x + 2.6, lc.y - 1.8), 2.6, lst);
                     if lresp
-                        .on_hover_text(if *linked { "Uniform scale ON" } else { "Uniform scale OFF" })
+                        .on_hover_text(if *linked {
+                            "Uniform scale ON"
+                        } else {
+                            "Uniform scale OFF"
+                        })
                         .clicked()
                     {
                         *linked = !*linked;
@@ -299,26 +315,27 @@ fn draw_godot_vec3_group(
             });
         });
 
-    if let (Some(axis), true) = (changed_axis, changed) {
-        if ui
+    if let (Some(axis), true) = (changed_axis, changed)
+        && ui
             .ctx()
             .data(|d| d.get_temp::<bool>(egui::Id::new("inspector_scale_linked")))
             .unwrap_or(false)
-            && label == "Scale"
+        && label == "Scale"
+    {
         {
             let old = old_v[axis];
             let new = v[axis];
             if old.abs() > 1e-4 {
                 let ratio = new / old;
-                for j in 0..3 {
+                for (j, slot) in v.iter_mut().enumerate() {
                     if j != axis {
-                        v[j] = old_v[j] * ratio;
+                        *slot = old_v[j] * ratio;
                     }
                 }
             } else {
-                for j in 0..3 {
+                for (j, slot) in v.iter_mut().enumerate() {
                     if j != axis {
-                        v[j] = new;
+                        *slot = new;
                     }
                 }
             }
@@ -357,7 +374,13 @@ pub fn apply_inspector_transform(
     scene.runtime.set_local_transform(handle, tr);
     scene.sync_floating_body_from_runtime(handle);
 
-    match scene.runtime.features.get(handle.index as usize).copied().flatten() {
+    match scene
+        .runtime
+        .features
+        .get(handle.index as usize)
+        .copied()
+        .flatten()
+    {
         Some(SceneFeature::Camera) => {
             let pos = scene
                 .runtime
@@ -394,7 +417,11 @@ pub fn apply_inspector_point_light(
         return;
     }
     for c in &mut light.color {
-        *c = if c.is_finite() { c.clamp(0.0, 1.0) } else { 1.0 };
+        *c = if c.is_finite() {
+            c.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
     }
     light.intensity = if light.intensity.is_finite() {
         light.intensity.clamp(0.0, 80.0)
@@ -424,11 +451,7 @@ fn draw_sun_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
                 2,
             );
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Season")
-                        .size(11.0)
-                        .color(TEXT_PRIMARY),
-                );
+                ui.label(egui::RichText::new("Season").size(11.0).color(TEXT_PRIMARY));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if action_button(ui, scene.season.label(), false, 92.0).clicked() {
                         scene.set_season(scene.season.next());
@@ -479,11 +502,7 @@ fn draw_cloud_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
     card_frame().show(ui, |ui| {
         section_block(ui, id, "Volumetric Clouds", |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Preset")
-                        .size(11.0)
-                        .color(TEXT_PRIMARY),
-                );
+                ui.label(egui::RichText::new("Preset").size(11.0).color(TEXT_PRIMARY));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if action_button(ui, scene.cloud_preset.label(), false, 92.0).clicked() {
                         scene.cloud_preset = scene.cloud_preset.next();
@@ -593,7 +612,11 @@ fn draw_water_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
                 ui.label(egui::RichText::new("Deep").size(11.0).color(TEXT_SECONDARY));
                 ui.color_edit_button_rgb(&mut scene.water_settings.deep_color);
                 ui.add_space(SPACE_SM);
-                ui.label(egui::RichText::new("Shallow").size(11.0).color(TEXT_SECONDARY));
+                ui.label(
+                    egui::RichText::new("Shallow")
+                        .size(11.0)
+                        .color(TEXT_SECONDARY),
+                );
                 ui.color_edit_button_rgb(&mut scene.water_settings.shallow_color);
             });
             slider_row_float(
@@ -745,308 +768,352 @@ fn draw_entity_inspector(
                     ..Default::default()
                 })
                 .show(ui, |ui| {
-            let is_global_procedural = matches!(
-                scene.runtime.features[idx],
-                Some(
-                    SceneFeature::SunAndSky
-                        | SceneFeature::Clouds
-                        | SceneFeature::VolumetricFog
-                        | SceneFeature::Terrain
-                        | SceneFeature::Foliage
-                )
-            );
-            if is_global_procedural {
-                ui.label(
-                    egui::RichText::new("Global procedural system — edit parameters below.")
-                        .size(10.5)
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(SPACE_XS);
-            } else {
-            card_frame().show(ui, |ui| {
-                section_block(ui, "ent_transform", "Transform", |ui| {
-                    if let Some(mut tr) = scene.runtime.local_transform(handle) {
-                        let mut changed = false;
-                        changed |= draw_godot_vec3_group(
-                            ui,
-                            "Position",
-                            &mut tr.position,
-                            [0.0; 3],
-                            0.05,
-                            2,
-                            " m",
-                            false,
-                            None,
+                    let is_global_procedural = matches!(
+                        scene.runtime.features[idx],
+                        Some(
+                            SceneFeature::SunAndSky
+                                | SceneFeature::Clouds
+                                | SceneFeature::VolumetricFog
+                                | SceneFeature::Terrain
+                                | SceneFeature::Foliage
+                        )
+                    );
+                    if is_global_procedural {
+                        ui.label(
+                            egui::RichText::new(
+                                "Global procedural system — edit parameters below.",
+                            )
+                            .size(10.5)
+                            .color(TEXT_MUTED),
                         );
-                        changed |= draw_godot_vec3_group(
-                            ui,
-                            "Rotation",
-                            &mut tr.rotation_deg,
-                            [0.0; 3],
-                            0.5,
-                            1,
-                            "°",
-                            true,
-                            None,
-                        );
-                        let link_id = egui::Id::new("inspector_scale_linked");
-                        let mut scale_linked = ui
-                            .ctx()
-                            .data(|d| d.get_temp::<bool>(link_id))
-                            .unwrap_or(false);
-                        changed |= draw_godot_vec3_group(
-                            ui,
-                            "Scale",
-                            &mut tr.scale,
-                            [1.0; 3],
-                            0.02,
-                            2,
-                            "",
-                            false,
-                            Some(&mut scale_linked),
-                        );
-                        ui.ctx().data_mut(|d| d.insert_temp(link_id, scale_linked));
-                        if changed {
-                            apply_inspector_transform(scene, handle, tr);
-                        }
-                        let can_drop = scene.runtime.has_feature(SceneFeature::Terrain)
-                            && !scene.terrain_heights.is_empty();
-                        if can_drop {
-                            ui.add_space(SPACE_XS);
-                            if action_button(ui, "Drop to Ground", false, 104.0).clicked()
-                                && let Some(pos) = scene.runtime.world_position(handle)
-                            {
-                                let ground = scene.terrain_heights.sample_height_m(pos.x, pos.z);
-                                scene.runtime.translate_world_delta(
-                                    handle,
-                                    glam::Vec3::new(0.0, ground - pos.y, 0.0),
-                                );
-                                if let Some(updated) = scene.runtime.local_transform(handle) {
-                                    apply_inspector_transform(scene, handle, updated);
-                                }
-                            }
-                        }
-                    }
-                });
-            });
-            }
-
-            let has_mesh = scene.runtime.meshes[idx].is_some();
-            let has_col = scene.runtime.colliders.get(idx).and_then(|c| *c).is_some();
-            let has_rb = scene.runtime.rigid_bodies.get(idx).and_then(|r| *r).is_some();
-            let has_light = scene.runtime.lights[idx].is_some();
-            if !has_mesh || !has_col || !has_rb || !has_light {
-                ui.add_space(SPACE_XS);
-                ui.menu_button("+ Add Component", |ui| {
-                    if !has_mesh && ui.button("Mesh3D").clicked() {
-                        scene.runtime.set_mesh(handle, Some(PrimitiveKind::Cube));
-                        editor.push_log("Added Mesh3D component.");
-                        ui.close();
-                    }
-                    if !has_col && ui.button("Collider3D").clicked() {
-                        scene
-                            .runtime
-                            .set_collider(handle, Some(crate::scene::asset::Collider3DData::default()));
-                        editor.push_log("Added Collider3D component.");
-                        ui.close();
-                    }
-                    if !has_rb && ui.button("RigidBody3D").clicked() {
-                        scene.runtime.set_rigid_body(
-                            handle,
-                            Some(crate::scene::asset::RigidBody3DData::default()),
-                        );
-                        editor.push_log("Added RigidBody3D component.");
-                        ui.close();
-                    }
-                    if !has_light && ui.button("PointLight").clicked() {
-                        scene.runtime.set_point_light(
-                            handle,
-                            Some(PointLightState {
-                                color: [1.0, 0.94, 0.82],
-                                intensity: 18.0,
-                                radius: 24.0,
-                                ground_offset_y: None,
-                            }),
-                        );
-                        scene.point_lights_enabled = true;
-                        editor.push_log("Added PointLight component.");
-                        ui.close();
-                    }
-                });
-            }
-
-            if let Some(mut kind) = scene.runtime.meshes[idx] {
-                let mut mat = scene
-                    .runtime
-                    .mesh_materials
-                    .get(idx)
-                    .copied()
-                    .unwrap_or_default();
-                let mut remove_mesh = false;
-                card_frame().show(ui, |ui| {
-                    section_block(ui, "ent_mesh", "Mesh3D", |ui| {
-                        if let Some(next) = segmented_row(
-                            ui,
-                            &[
-                                (PrimitiveKind::Cube, "Cube"),
-                                (PrimitiveKind::Sphere, "Sphere"),
-                                (PrimitiveKind::Plane, "Plane"),
-                            ],
-                            kind,
-                        ) {
-                            kind = next;
-                            scene.runtime.set_mesh(handle, Some(kind));
-                        }
                         ui.add_space(SPACE_XS);
-                        let mut mat_changed = false;
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Albedo").size(11.0).color(TEXT_SECONDARY));
-                            mat_changed |= ui.color_edit_button_rgb(&mut mat.albedo).changed();
-                        });
-                        mat_changed |=
-                            slider_row_float(ui, "Roughness", &mut mat.roughness, 0.05..=1.0, 2);
-                        mat_changed |=
-                            slider_row_float(ui, "Metallic", &mut mat.metallic, 0.0..=1.0, 2);
-                        if mat_changed {
-                            scene.runtime.set_mesh_material(handle, mat);
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Remove").clicked() {
-                                remove_mesh = true;
-                            }
-                        });
-                    });
-                });
-                if remove_mesh {
-                    scene.runtime.set_mesh(handle, None);
-                }
-            }
-
-            if let Some(mut col) = scene.runtime.colliders.get(idx).copied().flatten() {
-                let mut remove_col = false;
-                let mut col_changed = false;
-                card_frame().show(ui, |ui| {
-                    section_block(ui, "ent_collider", "Collider3D", |ui| {
-                        ui.horizontal(|ui| {
-                            col_changed |= ui.checkbox(&mut col.enabled, "Enabled").changed();
-                            col_changed |= ui.checkbox(&mut col.is_trigger, "Trigger").changed();
-                            if ui.small_button("Remove").clicked() {
-                                remove_col = true;
-                            }
-                        });
-                        let cur_tag = match col.shape {
-                            crate::scene::asset::ColliderShape::Auto => 0u8,
-                            crate::scene::asset::ColliderShape::Box { .. } => 1u8,
-                            crate::scene::asset::ColliderShape::Sphere { .. } => 2u8,
-                        };
-                        if let Some(next_tag) =
-                            segmented_row(ui, &[(0u8, "Auto"), (1u8, "Box"), (2u8, "Sphere")], cur_tag)
-                        {
-                            col.shape = match next_tag {
-                                1 => crate::scene::asset::ColliderShape::Box {
-                                    half_extents: [0.5, 0.5, 0.5],
-                                },
-                                2 => crate::scene::asset::ColliderShape::Sphere { radius: 0.5 },
-                                _ => crate::scene::asset::ColliderShape::Auto,
-                            };
-                            col_changed = true;
-                        }
-                    });
-                });
-                if remove_col {
-                    scene.runtime.set_collider(handle, None);
-                } else if col_changed {
-                    scene.runtime.set_collider(handle, Some(col));
-                }
-            }
-
-            if let Some(mut rb) = scene.runtime.rigid_bodies.get(idx).copied().flatten() {
-                let mut remove_rb = false;
-                let mut rb_changed = false;
-                card_frame().show(ui, |ui| {
-                    section_block(ui, "ent_rigidbody", "RigidBody3D", |ui| {
-                        if let Some(next_bt) = segmented_row(
-                            ui,
-                            &[
-                                (crate::scene::asset::BodyType::Static, "Static"),
-                                (crate::scene::asset::BodyType::Dynamic, "Dynamic"),
-                                (crate::scene::asset::BodyType::Kinematic, "Kinematic"),
-                            ],
-                            rb.body_type,
-                        ) {
-                            rb.body_type = next_bt;
-                            rb_changed = true;
-                        }
-                        rb_changed |= slider_row_float(
-                            ui,
-                            "Gravity",
-                            &mut rb.gravity_scale,
-                            -2.0..=3.0,
-                            2,
-                        );
-                        rb_changed |= slider_row_float(
-                            ui,
-                            "Density",
-                            &mut rb.density_kg_m3,
-                            50.0..=5000.0,
-                            0,
-                        );
-                        rb_changed |=
-                            slider_row_float(ui, "Drag", &mut rb.linear_drag, 0.0..=5.0, 2);
-                        ui.horizontal(|ui| {
-                            rb_changed |= ui.checkbox(&mut rb.use_buoyancy, "Buoyancy").changed();
-                            if ui.small_button("Remove").clicked() {
-                                remove_rb = true;
-                            }
-                        });
-                    });
-                });
-                if remove_rb {
-                    scene.runtime.set_rigid_body(handle, None);
-                } else if rb_changed {
-                    scene.runtime.set_rigid_body(handle, Some(rb));
-                }
-            }
-
-            if let Some(mut light) = scene.runtime.lights[idx] {
-                card_frame().show(ui, |ui| {
-                    section_block(ui, "ent_light", "Point Light", |ui| {
-                        let mut changed = false;
-                        changed |= ui.color_edit_button_rgb(&mut light.color).changed();
-                        changed |=
-                            slider_row_float(ui, "Intensity", &mut light.intensity, 0.0..=80.0, 1);
-                        changed |=
-                            slider_row_float(ui, "Radius", &mut light.radius, 1.0..=100.0, 1);
-                        if changed {
-                            apply_inspector_point_light(scene, handle, light);
-                        }
-                    });
-                });
-            }
-
-            if let Some(feat) = scene.runtime.features[idx] {
-                match feat {
-                    SceneFeature::SunAndSky => draw_sun_card(ui, scene, "ent_sky"),
-                    SceneFeature::Clouds => draw_cloud_card(ui, scene, "ent_clouds"),
-                    SceneFeature::VolumetricFog => draw_fog_card(ui, scene, "ent_fog"),
-                    SceneFeature::Water => {
-                        draw_water_card(ui, scene, "ent_water");
-                        if scene.water_lab_mode || scene.water_sim_enabled {
-                            super::workbench::draw_workbench_inspector(ui, editor, scene);
-                        }
-                    }
-                    SceneFeature::Terrain => {
+                    } else {
                         card_frame().show(ui, |ui| {
-                            section_block(ui, "ent_terrain", "Terrain & Erosion", |ui| {
-                                ui.checkbox(&mut scene.show_terrain, "Visible");
-                                slider_row_float(
+                            section_block(ui, "ent_transform", "Transform", |ui| {
+                                if let Some(mut tr) = scene.runtime.local_transform(handle) {
+                                    let mut changed = false;
+                                    changed |= draw_godot_vec3_group(
+                                        ui,
+                                        "Position",
+                                        &mut tr.position,
+                                        [0.0; 3],
+                                        0.05,
+                                        2,
+                                        " m",
+                                        false,
+                                        None,
+                                    );
+                                    changed |= draw_godot_vec3_group(
+                                        ui,
+                                        "Rotation",
+                                        &mut tr.rotation_deg,
+                                        [0.0; 3],
+                                        0.5,
+                                        1,
+                                        "°",
+                                        true,
+                                        None,
+                                    );
+                                    let link_id = egui::Id::new("inspector_scale_linked");
+                                    let mut scale_linked = ui
+                                        .ctx()
+                                        .data(|d| d.get_temp::<bool>(link_id))
+                                        .unwrap_or(false);
+                                    changed |= draw_godot_vec3_group(
+                                        ui,
+                                        "Scale",
+                                        &mut tr.scale,
+                                        [1.0; 3],
+                                        0.02,
+                                        2,
+                                        "",
+                                        false,
+                                        Some(&mut scale_linked),
+                                    );
+                                    ui.ctx().data_mut(|d| d.insert_temp(link_id, scale_linked));
+                                    if changed {
+                                        apply_inspector_transform(scene, handle, tr);
+                                    }
+                                    let can_drop = scene.runtime.has_feature(SceneFeature::Terrain)
+                                        && !scene.terrain_heights.is_empty();
+                                    if can_drop {
+                                        ui.add_space(SPACE_XS);
+                                        if action_button(ui, "Drop to Ground", false, 104.0)
+                                            .clicked()
+                                            && let Some(pos) = scene.runtime.world_position(handle)
+                                        {
+                                            let ground =
+                                                scene.terrain_heights.sample_height_m(pos.x, pos.z);
+                                            scene.runtime.translate_world_delta(
+                                                handle,
+                                                glam::Vec3::new(0.0, ground - pos.y, 0.0),
+                                            );
+                                            if let Some(updated) =
+                                                scene.runtime.local_transform(handle)
+                                            {
+                                                apply_inspector_transform(scene, handle, updated);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    }
+
+                    let has_mesh = scene.runtime.meshes[idx].is_some();
+                    let has_col = scene.runtime.colliders.get(idx).and_then(|c| *c).is_some();
+                    let has_rb = scene
+                        .runtime
+                        .rigid_bodies
+                        .get(idx)
+                        .and_then(|r| *r)
+                        .is_some();
+                    let has_light = scene.runtime.lights[idx].is_some();
+                    if !has_mesh || !has_col || !has_rb || !has_light {
+                        ui.add_space(SPACE_XS);
+                        ui.menu_button("+ Add Component", |ui| {
+                            if !has_mesh && ui.button("Mesh3D").clicked() {
+                                scene.runtime.set_mesh(handle, Some(PrimitiveKind::Cube));
+                                editor.push_log("Added Mesh3D component.");
+                                ui.close();
+                            }
+                            if !has_col && ui.button("Collider3D").clicked() {
+                                scene.runtime.set_collider(
+                                    handle,
+                                    Some(crate::scene::asset::Collider3DData::default()),
+                                );
+                                editor.push_log("Added Collider3D component.");
+                                ui.close();
+                            }
+                            if !has_rb && ui.button("RigidBody3D").clicked() {
+                                scene.runtime.set_rigid_body(
+                                    handle,
+                                    Some(crate::scene::asset::RigidBody3DData::default()),
+                                );
+                                editor.push_log("Added RigidBody3D component.");
+                                ui.close();
+                            }
+                            if !has_light && ui.button("PointLight").clicked() {
+                                scene.runtime.set_point_light(
+                                    handle,
+                                    Some(PointLightState {
+                                        color: [1.0, 0.94, 0.82],
+                                        intensity: 18.0,
+                                        radius: 24.0,
+                                        ground_offset_y: None,
+                                    }),
+                                );
+                                scene.point_lights_enabled = true;
+                                editor.push_log("Added PointLight component.");
+                                ui.close();
+                            }
+                        });
+                    }
+
+                    if let Some(mut kind) = scene.runtime.meshes[idx] {
+                        let mut mat = scene
+                            .runtime
+                            .mesh_materials
+                            .get(idx)
+                            .copied()
+                            .unwrap_or_default();
+                        let mut remove_mesh = false;
+                        card_frame().show(ui, |ui| {
+                            section_block(ui, "ent_mesh", "Mesh3D", |ui| {
+                                if let Some(next) = segmented_row(
                                     ui,
-                                    "Wetness",
-                                    &mut scene.ground_wetness,
+                                    &[
+                                        (PrimitiveKind::Cube, "Cube"),
+                                        (PrimitiveKind::Sphere, "Sphere"),
+                                        (PrimitiveKind::Plane, "Plane"),
+                                    ],
+                                    kind,
+                                ) {
+                                    kind = next;
+                                    scene.runtime.set_mesh(handle, Some(kind));
+                                }
+                                ui.add_space(SPACE_XS);
+                                let mut mat_changed = false;
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Albedo")
+                                            .size(11.0)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    mat_changed |=
+                                        ui.color_edit_button_rgb(&mut mat.albedo).changed();
+                                });
+                                mat_changed |= slider_row_float(
+                                    ui,
+                                    "Roughness",
+                                    &mut mat.roughness,
+                                    0.05..=1.0,
+                                    2,
+                                );
+                                mat_changed |= slider_row_float(
+                                    ui,
+                                    "Metallic",
+                                    &mut mat.metallic,
                                     0.0..=1.0,
                                     2,
                                 );
-                                ui.label(
+                                if mat_changed {
+                                    scene.runtime.set_mesh_material(handle, mat);
+                                }
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Remove").clicked() {
+                                        remove_mesh = true;
+                                    }
+                                });
+                            });
+                        });
+                        if remove_mesh {
+                            scene.runtime.set_mesh(handle, None);
+                        }
+                    }
+
+                    if let Some(mut col) = scene.runtime.colliders.get(idx).copied().flatten() {
+                        let mut remove_col = false;
+                        let mut col_changed = false;
+                        card_frame().show(ui, |ui| {
+                            section_block(ui, "ent_collider", "Collider3D", |ui| {
+                                ui.horizontal(|ui| {
+                                    col_changed |=
+                                        ui.checkbox(&mut col.enabled, "Enabled").changed();
+                                    col_changed |=
+                                        ui.checkbox(&mut col.is_trigger, "Trigger").changed();
+                                    if ui.small_button("Remove").clicked() {
+                                        remove_col = true;
+                                    }
+                                });
+                                let cur_tag = match col.shape {
+                                    crate::scene::asset::ColliderShape::Auto => 0u8,
+                                    crate::scene::asset::ColliderShape::Box { .. } => 1u8,
+                                    crate::scene::asset::ColliderShape::Sphere { .. } => 2u8,
+                                };
+                                if let Some(next_tag) = segmented_row(
+                                    ui,
+                                    &[(0u8, "Auto"), (1u8, "Box"), (2u8, "Sphere")],
+                                    cur_tag,
+                                ) {
+                                    col.shape = match next_tag {
+                                        1 => crate::scene::asset::ColliderShape::Box {
+                                            half_extents: [0.5, 0.5, 0.5],
+                                        },
+                                        2 => crate::scene::asset::ColliderShape::Sphere {
+                                            radius: 0.5,
+                                        },
+                                        _ => crate::scene::asset::ColliderShape::Auto,
+                                    };
+                                    col_changed = true;
+                                }
+                            });
+                        });
+                        if remove_col {
+                            scene.runtime.set_collider(handle, None);
+                        } else if col_changed {
+                            scene.runtime.set_collider(handle, Some(col));
+                        }
+                    }
+
+                    if let Some(mut rb) = scene.runtime.rigid_bodies.get(idx).copied().flatten() {
+                        let mut remove_rb = false;
+                        let mut rb_changed = false;
+                        card_frame().show(ui, |ui| {
+                            section_block(ui, "ent_rigidbody", "RigidBody3D", |ui| {
+                                if let Some(next_bt) = segmented_row(
+                                    ui,
+                                    &[
+                                        (crate::scene::asset::BodyType::Static, "Static"),
+                                        (crate::scene::asset::BodyType::Dynamic, "Dynamic"),
+                                        (crate::scene::asset::BodyType::Kinematic, "Kinematic"),
+                                    ],
+                                    rb.body_type,
+                                ) {
+                                    rb.body_type = next_bt;
+                                    rb_changed = true;
+                                }
+                                rb_changed |= slider_row_float(
+                                    ui,
+                                    "Gravity",
+                                    &mut rb.gravity_scale,
+                                    -2.0..=3.0,
+                                    2,
+                                );
+                                rb_changed |= slider_row_float(
+                                    ui,
+                                    "Density",
+                                    &mut rb.density_kg_m3,
+                                    50.0..=5000.0,
+                                    0,
+                                );
+                                rb_changed |=
+                                    slider_row_float(ui, "Drag", &mut rb.linear_drag, 0.0..=5.0, 2);
+                                ui.horizontal(|ui| {
+                                    rb_changed |=
+                                        ui.checkbox(&mut rb.use_buoyancy, "Buoyancy").changed();
+                                    if ui.small_button("Remove").clicked() {
+                                        remove_rb = true;
+                                    }
+                                });
+                            });
+                        });
+                        if remove_rb {
+                            scene.runtime.set_rigid_body(handle, None);
+                        } else if rb_changed {
+                            scene.runtime.set_rigid_body(handle, Some(rb));
+                        }
+                    }
+
+                    if let Some(mut light) = scene.runtime.lights[idx] {
+                        card_frame().show(ui, |ui| {
+                            section_block(ui, "ent_light", "Point Light", |ui| {
+                                let mut changed = false;
+                                changed |= ui.color_edit_button_rgb(&mut light.color).changed();
+                                changed |= slider_row_float(
+                                    ui,
+                                    "Intensity",
+                                    &mut light.intensity,
+                                    0.0..=80.0,
+                                    1,
+                                );
+                                changed |= slider_row_float(
+                                    ui,
+                                    "Radius",
+                                    &mut light.radius,
+                                    1.0..=100.0,
+                                    1,
+                                );
+                                if changed {
+                                    apply_inspector_point_light(scene, handle, light);
+                                }
+                            });
+                        });
+                    }
+
+                    if let Some(feat) = scene.runtime.features[idx] {
+                        match feat {
+                            SceneFeature::SunAndSky => draw_sun_card(ui, scene, "ent_sky"),
+                            SceneFeature::Clouds => draw_cloud_card(ui, scene, "ent_clouds"),
+                            SceneFeature::VolumetricFog => draw_fog_card(ui, scene, "ent_fog"),
+                            SceneFeature::Water => {
+                                draw_water_card(ui, scene, "ent_water");
+                                if scene.water_lab_mode || scene.water_sim_enabled {
+                                    super::workbench::draw_workbench_inspector(ui, editor, scene);
+                                }
+                            }
+                            SceneFeature::Terrain => {
+                                card_frame().show(ui, |ui| {
+                                    section_block(ui, "ent_terrain", "Terrain & Erosion", |ui| {
+                                        ui.checkbox(&mut scene.show_terrain, "Visible");
+                                        slider_row_float(
+                                            ui,
+                                            "Wetness",
+                                            &mut scene.ground_wetness,
+                                            0.0..=1.0,
+                                            2,
+                                        );
+                                        ui.label(
                                     egui::RichText::new(format!(
                                         "Cell {:.1}m | Max H {:.0}m | Seed {} | {}x{} | er {} it",
                                         scene.terrain.base_cell_size_m,
@@ -1060,100 +1127,123 @@ fn draw_entity_inspector(
                                     .size(9.5)
                                     .color(TEXT_MUTED),
                                 );
-                            });
-                        });
-                    }
-                    SceneFeature::Foliage => {
-                        card_frame().show(ui, |ui| {
-                            section_block(ui, "ent_foliage", "Foliage", |ui| {
-                                ui.checkbox(&mut scene.show_foliage, "Visible");
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("Season")
-                                            .size(11.0)
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if action_button(ui, scene.season.label(), false, 92.0)
-                                                .clicked()
-                                            {
-                                                scene.set_season(scene.season.next());
-                                            }
-                                        },
-                                    );
+                                    });
                                 });
-                                slider_row_float(
-                                    ui,
-                                    "Wind Speed",
-                                    &mut scene.tuning.cloud_speed_scale,
-                                    0.0..=4.0,
-                                    2,
-                                );
-                            });
-                        });
-                    }
-                    SceneFeature::Camera => {
-                        card_frame().show(ui, |ui| {
-                            section_block(ui, "ent_camera", "Camera", |ui| {
-                                if let Some(m) = segmented_row(
-                                    ui,
-                                    &[
-                                        (MovementMode::Flying, "Fly"),
-                                        (MovementMode::Walking, "Walk"),
-                                    ],
-                                    scene.camera.mode,
-                                ) {
-                                    scene.camera.mode = m;
-                                }
-                                let mut fov_deg = scene.camera.fov_y_rad.to_degrees().clamp(25.0, 110.0);
-                                if slider_row_float(ui, "FOV (deg)", &mut fov_deg, 25.0..=110.0, 1) {
-                                    scene.camera.fov_y_rad = fov_deg.clamp(25.0, 110.0).to_radians();
-                                    if let Some(node) = scene.camera_rig.active_node_mut() {
-                                        node.fov_y_deg = fov_deg.clamp(25.0, 110.0);
-                                    }
-                                }
-                                slider_row_float(ui, "Near (m)", &mut scene.camera.near_m, 0.05..=5.0, 2);
-                                slider_row_float(
-                                    ui,
-                                    "Move Speed (m/s)",
-                                    &mut scene.camera.move_speed_mps,
-                                    2.0..=240.0,
-                                    1,
-                                );
-                                slider_row_float(
-                                    ui,
-                                    "Exposure EV",
-                                    &mut scene.tuning.exposure_offset,
-                                    -2.0..=2.0,
-                                    2,
-                                );
-                                ui.checkbox(&mut scene.dof_enabled, "Depth of Field");
-                                ui.checkbox(&mut scene.show_camera_gizmos, "Show Camera Gizmos");
-                                let mut vis = scene.runtime.visible.get(idx).copied().unwrap_or(true);
-                                if ui.checkbox(&mut vis, "Node Visible").changed() {
-                                    scene.runtime.set_visible(handle, vis);
-                                }
-                            });
-                        });
-                        super::workbench::draw_camera_script_panel(ui, scene);
-                    }
-                    SceneFeature::PlayerStart => {
-                        card_frame().show(ui, |ui| {
-                            section_block(ui, "ent_player_start", "PlayerStart", |ui| {
-                                ui.label(
+                            }
+                            SceneFeature::Foliage => {
+                                card_frame().show(ui, |ui| {
+                                    section_block(ui, "ent_foliage", "Foliage", |ui| {
+                                        ui.checkbox(&mut scene.show_foliage, "Visible");
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("Season")
+                                                    .size(11.0)
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if action_button(
+                                                        ui,
+                                                        scene.season.label(),
+                                                        false,
+                                                        92.0,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        scene.set_season(scene.season.next());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        slider_row_float(
+                                            ui,
+                                            "Wind Speed",
+                                            &mut scene.tuning.cloud_speed_scale,
+                                            0.0..=4.0,
+                                            2,
+                                        );
+                                    });
+                                });
+                            }
+                            SceneFeature::Camera => {
+                                card_frame().show(ui, |ui| {
+                                    section_block(ui, "ent_camera", "Camera", |ui| {
+                                        if let Some(m) = segmented_row(
+                                            ui,
+                                            &[
+                                                (MovementMode::Flying, "Fly"),
+                                                (MovementMode::Walking, "Walk"),
+                                            ],
+                                            scene.camera.mode,
+                                        ) {
+                                            scene.camera.mode = m;
+                                        }
+                                        let mut fov_deg =
+                                            scene.camera.fov_y_rad.to_degrees().clamp(25.0, 110.0);
+                                        if slider_row_float(
+                                            ui,
+                                            "FOV (deg)",
+                                            &mut fov_deg,
+                                            25.0..=110.0,
+                                            1,
+                                        ) {
+                                            scene.camera.fov_y_rad =
+                                                fov_deg.clamp(25.0, 110.0).to_radians();
+                                            if let Some(node) = scene.camera_rig.active_node_mut() {
+                                                node.fov_y_deg = fov_deg.clamp(25.0, 110.0);
+                                            }
+                                        }
+                                        slider_row_float(
+                                            ui,
+                                            "Near (m)",
+                                            &mut scene.camera.near_m,
+                                            0.05..=5.0,
+                                            2,
+                                        );
+                                        slider_row_float(
+                                            ui,
+                                            "Move Speed (m/s)",
+                                            &mut scene.camera.move_speed_mps,
+                                            2.0..=240.0,
+                                            1,
+                                        );
+                                        slider_row_float(
+                                            ui,
+                                            "Exposure EV",
+                                            &mut scene.tuning.exposure_offset,
+                                            -2.0..=2.0,
+                                            2,
+                                        );
+                                        ui.checkbox(&mut scene.dof_enabled, "Depth of Field");
+                                        ui.checkbox(
+                                            &mut scene.show_camera_gizmos,
+                                            "Show Camera Gizmos",
+                                        );
+                                        let mut vis =
+                                            scene.runtime.visible.get(idx).copied().unwrap_or(true);
+                                        if ui.checkbox(&mut vis, "Node Visible").changed() {
+                                            scene.runtime.set_visible(handle, vis);
+                                        }
+                                    });
+                                });
+                                super::workbench::draw_camera_script_panel(ui, scene);
+                            }
+                            SceneFeature::PlayerStart => {
+                                card_frame().show(ui, |ui| {
+                                    section_block(ui, "ent_player_start", "PlayerStart", |ui| {
+                                        ui.label(
                                     egui::RichText::new(
                                         "Play spawns the player at this position and Y rotation.",
                                     )
                                     .size(11.0)
                                     .color(TEXT_MUTED),
                                 );
-                            });
-                        });
+                                    });
+                                });
+                            }
+                        }
                     }
-                }
-            }
                 });
         });
 }

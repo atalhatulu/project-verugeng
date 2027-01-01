@@ -1,15 +1,17 @@
 //! Godot-style "Create New Node" modal dialog with Favorites, Recent, Search, categorized Matches, and Description.
 
-use crate::scene::asset::{BodyType, Collider3DData, PrimitiveKind, RigidBody3DData, TransformData};
+use crate::scene::asset::{
+    BodyType, Collider3DData, PrimitiveKind, RigidBody3DData, TransformData,
+};
 use crate::scene::runtime::{EntityHandle, PointLightState, SceneFeature};
 use crate::scene::world::SceneState;
 
+use super::EditorState;
 use super::theme::{
     ACCENT, BG_CARD, BG_INPUT, BG_PANEL, HAIRLINE, RADIUS_BUTTON, RADIUS_PANEL, SPACE_SM, SPACE_XS,
     TEXT_MUTED, TEXT_ON_ACCENT, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use super::widgets::action_button;
-use super::EditorState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeCategory {
@@ -180,7 +182,10 @@ pub fn spawn_node_template(
 ) -> Option<EntityHandle> {
     let tpl = find_template(template_id)?;
     if !can_spawn_template(tpl, scene) {
-        editor.push_log(format!("Cannot add `{}`: singleton already exists.", tpl.label));
+        editor.push_log(format!(
+            "Cannot add `{}`: singleton already exists.",
+            tpl.label
+        ));
         return None;
     }
 
@@ -334,8 +339,8 @@ pub fn draw_create_node_modal(
         )
         .show(ctx, |ui| {
             let query = editor.chrome.add_node_search.to_ascii_lowercase();
-            let selected_tpl = find_template(editor.chrome.add_node_selected)
-                .unwrap_or(&NODE_CATALOG[0]);
+            let selected_tpl =
+                find_template(editor.chrome.add_node_selected).unwrap_or(&NODE_CATALOG[0]);
             let can_create_selected = can_spawn_template(selected_tpl, scene);
 
             ui.horizontal_top(|ui| {
@@ -344,7 +349,11 @@ pub fn draw_create_node_modal(
                     egui::vec2(165.0, 396.0),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
-                        ui.label(egui::RichText::new("Favorites:").size(11.0).color(TEXT_SECONDARY));
+                        ui.label(
+                            egui::RichText::new("Favorites:")
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                        );
                         egui::Frame::NONE
                             .fill(BG_CARD)
                             .corner_radius(egui::CornerRadius::same(RADIUS_BUTTON))
@@ -370,7 +379,9 @@ pub fn draw_create_node_modal(
                                             };
                                             let resp = ui.selectable_label(
                                                 sel,
-                                                egui::RichText::new(tpl.label).size(11.0).color(col),
+                                                egui::RichText::new(tpl.label)
+                                                    .size(11.0)
+                                                    .color(col),
                                             );
                                             if resp.clicked() {
                                                 editor.chrome.add_node_selected = tpl.id;
@@ -383,7 +394,11 @@ pub fn draw_create_node_modal(
                             });
 
                         ui.add_space(SPACE_SM);
-                        ui.label(egui::RichText::new("Recent:").size(11.0).color(TEXT_SECONDARY));
+                        ui.label(
+                            egui::RichText::new("Recent:")
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                        );
                         egui::Frame::NONE
                             .fill(BG_CARD)
                             .corner_radius(egui::CornerRadius::same(RADIUS_BUTTON))
@@ -416,7 +431,9 @@ pub fn draw_create_node_modal(
                                             };
                                             let resp = ui.selectable_label(
                                                 sel,
-                                                egui::RichText::new(tpl.label).size(11.0).color(col),
+                                                egui::RichText::new(tpl.label)
+                                                    .size(11.0)
+                                                    .color(col),
                                             );
                                             if resp.clicked() {
                                                 editor.chrome.add_node_selected = tpl.id;
@@ -437,144 +454,163 @@ pub fn draw_create_node_modal(
                     egui::vec2(442.0, 396.0),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
-                    ui.label(egui::RichText::new("Search:").size(11.0).color(TEXT_SECONDARY));
-                    ui.horizontal(|ui| {
-                        let sw = (ui.available_width() - 34.0).max(120.0);
-                        let resp = ui.add_sized(
-                            [sw, 24.0],
-                            egui::TextEdit::singleline(&mut editor.chrome.add_node_search)
-                                .hint_text("Filter node types..."),
+                        ui.label(
+                            egui::RichText::new("Search:")
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
                         );
-                        if editor.chrome.add_node_just_opened {
-                            resp.request_focus();
-                            editor.chrome.add_node_just_opened = false;
-                        }
-                        let is_fav = editor
-                            .chrome
-                            .add_node_favorites
-                            .contains(&selected_tpl.id);
-                        let star = if is_fav { "★" } else { "☆" };
-                        if ui
-                            .add_sized([26.0, 24.0], egui::Button::new(star))
-                            .on_hover_text("Toggle favorite")
-                            .clicked()
-                        {
-                            if is_fav {
-                                editor
-                                    .chrome
-                                    .add_node_favorites
-                                    .retain(|&id| id != selected_tpl.id);
-                            } else {
-                                editor.chrome.add_node_favorites.push(selected_tpl.id);
+                        ui.horizontal(|ui| {
+                            let sw = (ui.available_width() - 34.0).max(120.0);
+                            let resp = ui.add_sized(
+                                [sw, 24.0],
+                                egui::TextEdit::singleline(&mut editor.chrome.add_node_search)
+                                    .hint_text("Filter node types..."),
+                            );
+                            if editor.chrome.add_node_just_opened {
+                                resp.request_focus();
+                                editor.chrome.add_node_just_opened = false;
                             }
-                        }
-                    });
-
-                    ui.add_space(SPACE_XS);
-                    ui.label(egui::RichText::new("Matches:").size(11.0).color(TEXT_SECONDARY));
-                    egui::Frame::NONE
-                        .fill(BG_INPUT)
-                        .corner_radius(egui::CornerRadius::same(RADIUS_BUTTON))
-                        .inner_margin(egui::Margin::same(SPACE_XS as i8))
-                        .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("cnn_matches_scroll")
-                                .max_height(215.0)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    for cat in NodeCategory::ALL {
-                                        let items: Vec<&NodeTemplate> = NODE_CATALOG
-                                            .iter()
-                                            .filter(|t| t.category == cat)
-                                            .filter(|t| {
-                                                query.is_empty()
-                                                    || t.label.to_ascii_lowercase().contains(&query)
-                                                    || t.summary
-                                                        .to_ascii_lowercase()
-                                                        .contains(&query)
-                                            })
-                                            .collect();
-                                        if items.is_empty() {
-                                            continue;
-                                        }
-                                        egui::CollapsingHeader::new(
-                                            egui::RichText::new(cat.label())
-                                                .strong()
-                                                .size(11.0)
-                                                .color(TEXT_PRIMARY),
-                                        )
-                                        .default_open(true)
-                                        .show(ui, |ui| {
-                                            for tpl in items {
-                                                let sel =
-                                                    editor.chrome.add_node_selected == tpl.id;
-                                                let ok = can_spawn_template(tpl, scene);
-                                                let text = if ok {
-                                                    tpl.label.to_string()
-                                                } else {
-                                                    format!("{} (exists)", tpl.label)
-                                                };
-                                                let col = if sel {
-                                                    TEXT_ON_ACCENT
-                                                } else if ok {
-                                                    TEXT_PRIMARY
-                                                } else {
-                                                    TEXT_MUTED
-                                                };
-                                                let resp = ui.selectable_label(
-                                                    sel,
-                                                    egui::RichText::new(text).size(11.5).color(col),
-                                                );
-                                                if resp.clicked() {
-                                                    editor.chrome.add_node_selected = tpl.id;
-                                                }
-                                                if resp.double_clicked() && ok {
-                                                    create_id = Some(tpl.id);
-                                                }
-                                            }
-                                        });
-                                    }
-                                });
+                            let is_fav =
+                                editor.chrome.add_node_favorites.contains(&selected_tpl.id);
+                            let star = if is_fav { "★" } else { "☆" };
+                            if ui
+                                .add_sized([26.0, 24.0], egui::Button::new(star))
+                                .on_hover_text("Toggle favorite")
+                                .clicked()
+                            {
+                                if is_fav {
+                                    editor
+                                        .chrome
+                                        .add_node_favorites
+                                        .retain(|&id| id != selected_tpl.id);
+                                } else {
+                                    editor.chrome.add_node_favorites.push(selected_tpl.id);
+                                }
+                            }
                         });
 
-                    ui.add_space(SPACE_XS);
-                    ui.label(egui::RichText::new("Description:").size(11.0).color(TEXT_SECONDARY));
-                    egui::Frame::NONE
-                        .fill(BG_CARD)
-                        .corner_radius(egui::CornerRadius::same(RADIUS_BUTTON))
-                        .inner_margin(egui::Margin::same(SPACE_SM as i8))
-                        .show(ui, |ui| {
-                            ui.set_width(422.0);
-                            ui.horizontal(|ui| {
+                        ui.add_space(SPACE_XS);
+                        ui.label(
+                            egui::RichText::new("Matches:")
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        egui::Frame::NONE
+                            .fill(BG_INPUT)
+                            .corner_radius(egui::CornerRadius::same(RADIUS_BUTTON))
+                            .inner_margin(egui::Margin::same(SPACE_XS as i8))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("cnn_matches_scroll")
+                                    .max_height(215.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        for cat in NodeCategory::ALL {
+                                            let items: Vec<&NodeTemplate> = NODE_CATALOG
+                                                .iter()
+                                                .filter(|t| t.category == cat)
+                                                .filter(|t| {
+                                                    query.is_empty()
+                                                        || t.label
+                                                            .to_ascii_lowercase()
+                                                            .contains(&query)
+                                                        || t.summary
+                                                            .to_ascii_lowercase()
+                                                            .contains(&query)
+                                                })
+                                                .collect();
+                                            if items.is_empty() {
+                                                continue;
+                                            }
+                                            egui::CollapsingHeader::new(
+                                                egui::RichText::new(cat.label())
+                                                    .strong()
+                                                    .size(11.0)
+                                                    .color(TEXT_PRIMARY),
+                                            )
+                                            .default_open(true)
+                                            .show(
+                                                ui,
+                                                |ui| {
+                                                    for tpl in items {
+                                                        let sel = editor.chrome.add_node_selected
+                                                            == tpl.id;
+                                                        let ok = can_spawn_template(tpl, scene);
+                                                        let text = if ok {
+                                                            tpl.label.to_string()
+                                                        } else {
+                                                            format!("{} (exists)", tpl.label)
+                                                        };
+                                                        let col = if sel {
+                                                            TEXT_ON_ACCENT
+                                                        } else if ok {
+                                                            TEXT_PRIMARY
+                                                        } else {
+                                                            TEXT_MUTED
+                                                        };
+                                                        let resp = ui.selectable_label(
+                                                            sel,
+                                                            egui::RichText::new(text)
+                                                                .size(11.5)
+                                                                .color(col),
+                                                        );
+                                                        if resp.clicked() {
+                                                            editor.chrome.add_node_selected =
+                                                                tpl.id;
+                                                        }
+                                                        if resp.double_clicked() && ok {
+                                                            create_id = Some(tpl.id);
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    });
+                            });
+
+                        ui.add_space(SPACE_XS);
+                        ui.label(
+                            egui::RichText::new("Description:")
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        egui::Frame::NONE
+                            .fill(BG_CARD)
+                            .corner_radius(egui::CornerRadius::same(RADIUS_BUTTON))
+                            .inner_margin(egui::Margin::same(SPACE_SM as i8))
+                            .show(ui, |ui| {
+                                ui.set_width(422.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(selected_tpl.label)
+                                            .strong()
+                                            .size(11.5)
+                                            .color(ACCENT),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "<{}>",
+                                            selected_tpl.category.label()
+                                        ))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(TEXT_MUTED),
+                                    );
+                                });
                                 ui.label(
-                                    egui::RichText::new(selected_tpl.label)
+                                    egui::RichText::new(selected_tpl.summary)
                                         .strong()
-                                        .size(11.5)
-                                        .color(ACCENT),
+                                        .size(11.0)
+                                        .color(TEXT_PRIMARY),
                                 );
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "<{}>",
-                                        selected_tpl.category.label()
-                                    ))
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(TEXT_MUTED),
+                                    egui::RichText::new(selected_tpl.details)
+                                        .size(10.5)
+                                        .color(TEXT_SECONDARY),
                                 );
                             });
-                            ui.label(
-                                egui::RichText::new(selected_tpl.summary)
-                                    .strong()
-                                    .size(11.0)
-                                    .color(TEXT_PRIMARY),
-                            );
-                            ui.label(
-                                egui::RichText::new(selected_tpl.details)
-                                    .size(10.5)
-                                    .color(TEXT_SECONDARY),
-                            );
-                        });
-                });
+                    },
+                );
             });
 
             ui.add_space(SPACE_XS);
@@ -634,12 +670,17 @@ mod tests {
         let mut scene = SceneState::new(7);
 
         let mesh_h = spawn_node_template(&mut editor, &mut scene, "Mesh3D").unwrap();
-        assert_eq!(scene.runtime.meshes[mesh_h.index as usize], Some(PrimitiveKind::Cube));
+        assert_eq!(
+            scene.runtime.meshes[mesh_h.index as usize],
+            Some(PrimitiveKind::Cube)
+        );
         assert!(scene.runtime.colliders[mesh_h.index as usize].is_some());
 
         let box_h = spawn_node_template(&mut editor, &mut scene, "PhysicsBox3D").unwrap();
         assert_eq!(
-            scene.runtime.rigid_bodies[box_h.index as usize].unwrap().body_type,
+            scene.runtime.rigid_bodies[box_h.index as usize]
+                .unwrap()
+                .body_type,
             BodyType::Dynamic
         );
 

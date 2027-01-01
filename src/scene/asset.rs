@@ -67,6 +67,21 @@ pub struct EnvironmentSection {
     pub show_foliage: bool,
     #[serde(default = "default_true")]
     pub point_lights_enabled: bool,
+    /// Fog blur multiplier (`TuningParams::fog_blur_scale`).
+    #[serde(default = "default_one")]
+    pub fog_blur_scale: f32,
+    /// Water ripple strength multiplier (`TuningParams::water_ripple_scale`).
+    #[serde(default = "default_one")]
+    pub water_ripple_scale: f32,
+    /// Water reflection strength multiplier (`TuningParams::water_refl_scale`).
+    #[serde(default = "default_one")]
+    pub water_refl_scale: f32,
+    /// SWE shallow-water simulation toggle (lab scenes).
+    #[serde(default)]
+    pub water_sim_enabled: bool,
+    /// Editor camera-path gizmo visibility.
+    #[serde(default = "default_true")]
+    pub show_camera_gizmos: bool,
 }
 
 /// Procedural terrain configuration and world seed stored in `*.scene.ron`.
@@ -413,6 +428,11 @@ mod tests {
                 show_terrain: true,
                 show_foliage: true,
                 point_lights_enabled: true,
+                fog_blur_scale: 1.0,
+                water_ripple_scale: 1.0,
+                water_refl_scale: 1.0,
+                water_sim_enabled: false,
+                show_camera_gizmos: true,
             }),
             terrain: None,
             camera: Some(TransformData {
