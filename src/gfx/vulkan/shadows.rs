@@ -398,6 +398,74 @@ impl ShadowSystem {
         update
     }
 
+    /// Leaves every cascade in SHADER_READ_ONLY_OPTIMAL cleared to 1.0 (no occluders).
+    /// The studio path draws meshes straight to the swapchain without `record_csm`, yet the
+    /// mesh pipeline still samples the CSM; without this clear the image is sampled while
+    /// UNDEFINED (validation error, garbage shadow lookups).
+    pub fn record_clear_cascades(&self, device: &ash::Device, cmd: vk::CommandBuffer) {
+        let extent = vk::Extent2D {
+            width: CSM_MAP_SIZE,
+            height: CSM_MAP_SIZE,
+        };
+        for cascade in 0..CSM_CASCADE_COUNT {
+            cmd_image_barrier_range(
+                device,
+                cmd,
+                self.csm_map.image,
+                vk::ImageAspectFlags::DEPTH,
+                0,
+                1,
+                cascade as u32,
+                1,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::NONE,
+                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            );
+            let depth_att = vk::RenderingAttachmentInfo::default()
+                .image_view(self.csm_map.layer_views[cascade])
+                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: 1.0,
+                        stencil: 0,
+                    },
+                });
+            let rendering = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                })
+                .layer_count(1)
+                .depth_attachment(&depth_att);
+            unsafe {
+                device.cmd_begin_rendering(cmd, &rendering);
+                device.cmd_end_rendering(cmd);
+            }
+            cmd_image_barrier_range(
+                device,
+                cmd,
+                self.csm_map.image,
+                vk::ImageAspectFlags::DEPTH,
+                0,
+                1,
+                cascade as u32,
+                1,
+                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+            );
+        }
+    }
+
     pub fn destroy(
         &mut self,
         device: &ash::Device,

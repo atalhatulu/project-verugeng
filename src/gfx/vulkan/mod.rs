@@ -1041,6 +1041,8 @@ impl VulkanRenderer {
                     | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
                 vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
             );
+            // Studio preview samples the CSM but never renders it: clear + legalize the layout.
+            self.shadows.record_clear_cascades(device, cmd);
             self.meshes.record_swapchain_meshes(
                 device,
                 cmd,
