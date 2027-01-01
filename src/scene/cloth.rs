@@ -565,6 +565,11 @@ impl ClothSim {
                 if c.broken {
                     continue;
                 }
+                // Constraints are public data: a stale index (e.g. after a cloth rebuild) must
+                // not index out of bounds.
+                if c.a >= n || c.b >= n {
+                    continue;
+                }
                 let wa = self.inv_masses[c.a];
                 let wb = self.inv_masses[c.b];
                 let w_sum = wa + wb;
@@ -859,6 +864,21 @@ fn ray_segment_dist(ray_orig: Vec3, ray_dir: Vec3, a: Vec3, b: Vec3) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_constraint_index_is_skipped_instead_of_panicking() {
+        let mut cloth = ClothSim::new(6, 6, Vec3::new(0.0, 4.0, 0.0), 2.0, 1.0);
+        cloth.constraints.push(DistanceConstraint {
+            a: 0,
+            b: 9_999,
+            rest_len: 0.25,
+            compliance: 1e-5,
+            is_tearable: false,
+            broken: false,
+        });
+        cloth.step(0.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
+        assert!(cloth.positions.iter().all(|p| p.is_finite()));
+    }
 
     #[test]
     fn pinned_corners_stay_fixed_while_center_sags_under_gravity() {
