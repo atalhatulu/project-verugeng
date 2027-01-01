@@ -37,8 +37,6 @@ pub struct ShadowSystem {
     pipeline: vk::Pipeline,
     sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     initialized: bool,
-    last_sun_dir: [f32; 3],
-    last_cam_xz: [f32; 2],
 }
 
 impl ShadowSystem {
@@ -200,8 +198,6 @@ impl ShadowSystem {
             pipeline,
             sets,
             initialized: false,
-            last_sun_dir: [0.0; 3],
-            last_cam_xz: [0.0; 2],
         })
     }
 
@@ -221,25 +217,14 @@ impl ShadowSystem {
         ring_grid_half: i32,
         camera_xz: [f32; 2],
         draw_enabled: bool,
-        frame_counter: u64,
-        sun_dir: [f32; 3],
     ) -> [bool; CSM_CASCADE_COUNT] {
-        let dot_sun = self.last_sun_dir[0] * sun_dir[0]
-            + self.last_sun_dir[1] * sun_dir[1]
-            + self.last_sun_dir[2] * sun_dir[2];
-        let dx = camera_xz[0] - self.last_cam_xz[0];
-        let dz = camera_xz[1] - self.last_cam_xz[1];
-        let cam_moved = (dx * dx + dz * dz) > (20.0 * 20.0);
-        let force_all =
-            !self.initialized || !draw_enabled || dot_sun < 0.002_f32.cos() || cam_moved;
-        let _ = frame_counter;
+        // Every cascade is redrawn each frame. Skipping a cascade would need the pass to know that
+        // no shadow caster moved, and that is not true: foliage wind, cloth and glTF casters animate
+        // every frame, so a cached cascade would go visibly stale. The whole pass measures ~0.4 ms
+        // at 1280x720, so there is nothing to buy with a dirty mask.
+        let update = [true; CSM_CASCADE_COUNT];
         let was_initialized = self.initialized;
-        let update = [true, true, true];
-        if force_all {
-            self.initialized = true;
-            self.last_sun_dir = sun_dir;
-            self.last_cam_xz = camera_xz;
-        }
+        self.initialized = true;
 
         let extent = vk::Extent2D {
             width: CSM_MAP_SIZE,

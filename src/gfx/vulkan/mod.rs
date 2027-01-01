@@ -1166,8 +1166,6 @@ impl VulkanRenderer {
                 64,
                 [scene.camera.position.x, scene.camera.position.z],
                 has_terrain && scene.show_terrain && !scene.tree_lab_mode,
-                self.frame_counter,
-                crate::gfx::gpu_types::active_shadow_light_dir(scene.sun.direction()).to_array(),
             );
             self.meshes.record_shadows(
                 device,
