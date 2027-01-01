@@ -749,10 +749,25 @@ impl ClothSim {
     }
 
     pub fn write_double_sided_vertices(&self) -> Vec<([f32; 3], [f32; 3])> {
+        let mut out = Vec::with_capacity(self.positions.len() * 2);
+        let mut normals = Vec::new();
+        self.write_double_sided_vertices_into(&mut out, &mut normals);
+        out
+    }
+
+    /// Fills `out` with the double-sided vertex stream, reusing `out` and `normals_scratch` so
+    /// a caller that keeps its buffers warm performs no allocation (the cloth mesh is rebuilt
+    /// every frame).
+    pub fn write_double_sided_vertices_into(
+        &self,
+        out: &mut Vec<([f32; 3], [f32; 3])>,
+        normals_scratch: &mut Vec<Vec3>,
+    ) {
         let n = self.positions.len();
         let w = self.width;
         let h = self.height;
-        let mut normals = vec![Vec3::ZERO; n];
+        normals_scratch.clear();
+        normals_scratch.resize(n, Vec3::ZERO);
         let mut ti = 0usize;
         for y in 0..(h - 1) {
             for x in 0..(w - 1) {
@@ -764,24 +779,24 @@ impl ClothSim {
                     if !self.tri_broken[ti] {
                         let fn_ = (self.positions[b] - self.positions[a])
                             .cross(self.positions[c] - self.positions[a]);
-                        normals[a] += fn_;
-                        normals[b] += fn_;
-                        normals[c] += fn_;
+                        normals_scratch[a] += fn_;
+                        normals_scratch[b] += fn_;
+                        normals_scratch[c] += fn_;
                     }
                     ti += 1;
                 }
             }
         }
-        let mut out = Vec::with_capacity(n * 2);
+        out.clear();
+        out.reserve(n * 2);
         for i in 0..n {
-            let nr = normals[i].normalize_or(Vec3::Z);
+            let nr = normals_scratch[i].normalize_or(Vec3::Z);
             out.push((self.positions[i].to_array(), nr.to_array()));
         }
         for i in 0..n {
-            let nr = -normals[i].normalize_or(Vec3::Z);
+            let nr = -normals_scratch[i].normalize_or(Vec3::Z);
             out.push((self.positions[i].to_array(), nr.to_array()));
         }
-        out
     }
 
     /// Emits front and back indices for intact triangles only (vertex indices remain fixed).
