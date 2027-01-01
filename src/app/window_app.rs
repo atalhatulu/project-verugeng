@@ -256,6 +256,7 @@ pub fn run_windowed(
         walk_mode,
         screenshot_taken: false,
         pending_clipboard_shot: false,
+        exit_without_saving: false,
         window: None,
         renderer: None,
         scene,
@@ -316,6 +317,8 @@ struct VerugengApp {
     walk_mode: bool,
     screenshot_taken: bool,
     pending_clipboard_shot: bool,
+    /// Set after the first close request with unsaved tabs; a second request discards them.
+    exit_without_saving: bool,
     window: Option<Window>,
     renderer: Option<VulkanRenderer>,
     scene: SceneState,
@@ -360,6 +363,15 @@ impl VerugengApp {
     }
 
     fn capture_validation_and_exit(&mut self, event_loop: &ActiveEventLoop) {
+        // Data-loss guard: never drop unsaved editor tabs on the first close request.
+        if self.smoke_frames.is_none() && self.editor.chrome.has_unsaved_tabs() && !self.exit_without_saving
+        {
+            self.exit_without_saving = true;
+            let msg = "Unsaved changes in editor tabs — close again to discard.".to_string();
+            log::warn!("{msg}");
+            self.editor.push_log(msg);
+            return;
+        }
         self.set_cursor_lock(false);
         self.egui_winit = None;
         if let Some(renderer) = self.renderer.take() {

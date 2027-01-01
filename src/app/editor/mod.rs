@@ -397,6 +397,11 @@ impl EngineChromeState {
         self.last_edit_at = Some(now);
     }
 
+    /// True when any editor tab has edits that were never written to disk.
+    pub fn has_unsaved_tabs(&self) -> bool {
+        self.tabs.iter().any(|t| t.dirty)
+    }
+
     fn store_active_draft(&mut self, scene: &SceneState) {
         self.sync_document(scene);
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
@@ -416,6 +421,14 @@ impl EngineChromeState {
             apply_asset_to_scene(scene, &asset);
             if let Some(preset) = crate::scene::presets::ScenePreset::from_name(&name) {
                 scene.active_preset = Some(preset);
+                // Lab preset tabs are template-owned: `setup_preset` rebuilds lab runtime state
+                // (floating bodies, cloth/fog sim, camera rig) that the .scene.ron does not carry.
+                // Entity edits made inside a preset tab are therefore rebuilt from the template.
+                if !asset.entities.is_empty() {
+                    log::warn!(
+                        "preset tab '{name}' rebuilt from template; its saved entities are replaced"
+                    );
+                }
                 crate::scene::presets::setup_preset(scene, preset);
             }
             if let Some(tab) = self.tabs.get_mut(index) {
@@ -978,10 +991,10 @@ pub fn handle_shortcuts(
             editor.chrome.selected_entity = None;
             editor.push_log("Deleted node.");
         }
-    } else if focus && !cmd {
-        if let Some(handle) = editor.chrome.selected_entity {
-            focus_camera_on_entity(scene, handle);
-        }
+    } else if focus && !cmd
+        && let Some(handle) = editor.chrome.selected_entity
+    {
+        focus_camera_on_entity(scene, handle);
     }
 }
 
@@ -1650,9 +1663,10 @@ mod tests {
 
     #[test]
     fn engine_mode_contract_truth_table() {
-        let mut ed = EditorState::default();
-        ed.editor_mode = true;
-        ed.runtime.live_sim = false;
+        let mut ed = EditorState {
+            editor_mode: true,
+            ..EditorState::default()
+        };
         assert_eq!(ed.engine_mode(), EngineMode::EditFrozen);
         assert!(!ed.engine_mode().allows_sim());
         assert!(ed.engine_mode().allows_undo_sync());
