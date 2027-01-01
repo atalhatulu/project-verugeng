@@ -314,7 +314,10 @@ impl FogLabPass {
         fog: &FogSim,
     ) {
         fog.write_r8_bytes(&mut self.scratch_bytes);
-        if self.staging[frame_idx].write_slice(&self.scratch_bytes).is_err() {
+        if self.staging[frame_idx]
+            .write_slice(&self.scratch_bytes)
+            .is_err()
+        {
             return;
         }
         let old_layout = if self.first_upload.get() {

@@ -545,7 +545,8 @@ impl CameraRig {
         let mut buf = ScriptCommandBuffer::new();
         {
             let node = self.nodes.iter_mut().find(|n| n.id == id)?;
-            let (pos, yaw, pitch, fov) = (node.position, node.yaw_rad, node.pitch_rad, node.fov_y_deg);
+            let (pos, yaw, pitch, fov) =
+                (node.position, node.yaw_rad, node.pitch_rad, node.fov_y_deg);
             node.script
                 .on_update_queued(id, pos, yaw, pitch, fov, ctx, dt_sec, &mut buf);
         }
@@ -668,20 +669,41 @@ mod tests {
         assert!(rig.nodes[0].active);
 
         // auto_make_main defaults to true: new camera automatically becomes Main.
-        let cam2 = rig.add_camera("Cam 2", Vec3::new(4.0, 2.0, 4.0), 0.0, 0.0, 50.0, CameraScript::Static);
+        let cam2 = rig.add_camera(
+            "Cam 2",
+            Vec3::new(4.0, 2.0, 4.0),
+            0.0,
+            0.0,
+            50.0,
+            CameraScript::Static,
+        );
         assert_eq!(rig.active_camera_id, Some(cam2));
         assert!(!rig.nodes[0].active && rig.nodes[1].active);
 
         // When disabled, adding a camera preserves the existing Main Camera.
         rig.auto_make_main = false;
-        let _cam3 = rig.add_camera("Cam 3", Vec3::new(-4.0, 2.0, 4.0), 0.0, 0.0, 50.0, CameraScript::Static);
+        let _cam3 = rig.add_camera(
+            "Cam 3",
+            Vec3::new(-4.0, 2.0, 4.0),
+            0.0,
+            0.0,
+            50.0,
+            CameraScript::Static,
+        );
         assert_eq!(rig.active_camera_id, Some(cam2));
     }
 
     #[test]
     fn orbit_and_waypoints_advance_via_command_buffer_with_lifecycle_hooks() {
         let mut rig = CameraRig::default();
-        let id = rig.add_camera("ScriptCam", Vec3::new(0.0, 2.0, 6.0), 0.0, 0.0, 180.0, CameraScript::Static);
+        let id = rig.add_camera(
+            "ScriptCam",
+            Vec3::new(0.0, 2.0, 6.0),
+            0.0,
+            0.0,
+            180.0,
+            CameraScript::Static,
+        );
         let ctx = CameraScriptCtx { entities: &[] };
 
         assert!(rig.attach_script(
@@ -734,7 +756,14 @@ mod tests {
     #[test]
     fn fly_mode_handoff_and_remove_camera_preserve_single_authority() {
         let mut rig = CameraRig::default();
-        let a = rig.add_camera("CamA", Vec3::new(0.0, 2.0, 5.0), 0.1, -0.1, 60.0, CameraScript::Static);
+        let a = rig.add_camera(
+            "CamA",
+            Vec3::new(0.0, 2.0, 5.0),
+            0.1,
+            -0.1,
+            60.0,
+            CameraScript::Static,
+        );
         let b = rig.add_camera(
             "CamB",
             Vec3::new(4.0, 2.0, 5.0),
@@ -887,7 +916,10 @@ mod tests {
         buf.push(ScriptCommand::LogEvent("attach:switch".into()));
         rig.apply_command_buffer(&mut buf);
 
-        assert_eq!(rig.nodes.iter().find(|n| n.id == cam_a).unwrap().fov_y_deg, 82.0);
+        assert_eq!(
+            rig.nodes.iter().find(|n| n.id == cam_a).unwrap().fov_y_deg,
+            82.0
+        );
         assert_eq!(rig.active_camera_id, Some(cam_b));
         assert_eq!(rig.nodes.iter().filter(|n| n.active).count(), 1);
         assert_eq!(rig.attach_count, attach_before + 1);
@@ -896,7 +928,14 @@ mod tests {
     #[test]
     fn static_script_does_not_block_fly_and_non_loop_path_ends_at_last_point() {
         let mut rig = CameraRig::default();
-        let s_id = rig.add_camera("StaticCam", Vec3::ZERO, 0.0, 0.0, 60.0, CameraScript::Static);
+        let s_id = rig.add_camera(
+            "StaticCam",
+            Vec3::ZERO,
+            0.0,
+            0.0,
+            60.0,
+            CameraScript::Static,
+        );
         rig.set_active(Some(s_id));
         rig.script_playing = true;
         assert!(!rig.is_script_controlling());
@@ -925,6 +964,9 @@ mod tests {
             let _ = rig.step(&ctx, 1.0 / 60.0);
         }
         let end_pos = rig.active_node().unwrap().position;
-        assert!((end_pos - p1).length() < 1e-3, "expected end at {p1:?}, got {end_pos:?}");
+        assert!(
+            (end_pos - p1).length() < 1e-3,
+            "expected end at {p1:?}, got {end_pos:?}"
+        );
     }
 }

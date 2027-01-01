@@ -468,11 +468,7 @@ impl RuntimeScene {
             if let Some(kind) = self.meshes[i] {
                 components.push(ComponentData::Mesh3D(crate::scene::asset::Mesh3DData {
                     shape: kind,
-                    material: self
-                        .mesh_materials
-                        .get(i)
-                        .copied()
-                        .unwrap_or_default(),
+                    material: self.mesh_materials.get(i).copied().unwrap_or_default(),
                 }));
             }
             if let Some(col) = self.colliders.get(i).copied().flatten() {
@@ -868,7 +864,14 @@ impl RuntimeScene {
 
     pub fn iter_meshes_with_materials(
         &self,
-    ) -> impl Iterator<Item = (EntityHandle, PrimitiveKind, crate::scene::asset::MaterialData, Mat4)> + '_ {
+    ) -> impl Iterator<
+        Item = (
+            EntityHandle,
+            PrimitiveKind,
+            crate::scene::asset::MaterialData,
+            Mat4,
+        ),
+    > + '_ {
         (0..self.ids.len()).filter_map(move |i| {
             if !self.alive[i] || !self.is_visible_idx(i) {
                 return None;

@@ -547,10 +547,34 @@ pub fn pin_button(ui: &mut egui::Ui, pinned: bool, tip: &str) -> bool {
     let c = r.center();
     let st = egui::Stroke::new(1.2, icon_col);
     // Same upright push-pin silhouette in both active/passive states.
-    p.line_segment([egui::pos2(c.x - 3.5, c.y - 4.0), egui::pos2(c.x + 3.5, c.y - 4.0)], st);
-    p.line_segment([egui::pos2(c.x - 2.2, c.y - 4.0), egui::pos2(c.x - 2.2, c.y + 0.5)], st);
-    p.line_segment([egui::pos2(c.x + 2.2, c.y - 4.0), egui::pos2(c.x + 2.2, c.y + 0.5)], st);
-    p.line_segment([egui::pos2(c.x - 4.0, c.y + 0.5), egui::pos2(c.x + 4.0, c.y + 0.5)], st);
+    p.line_segment(
+        [
+            egui::pos2(c.x - 3.5, c.y - 4.0),
+            egui::pos2(c.x + 3.5, c.y - 4.0),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            egui::pos2(c.x - 2.2, c.y - 4.0),
+            egui::pos2(c.x - 2.2, c.y + 0.5),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            egui::pos2(c.x + 2.2, c.y - 4.0),
+            egui::pos2(c.x + 2.2, c.y + 0.5),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            egui::pos2(c.x - 4.0, c.y + 0.5),
+            egui::pos2(c.x + 4.0, c.y + 0.5),
+        ],
+        st,
+    );
     p.line_segment([egui::pos2(c.x, c.y + 0.5), egui::pos2(c.x, c.y + 5.0)], st);
     resp.on_hover_text(tip).clicked()
 }

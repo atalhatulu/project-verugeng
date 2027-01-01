@@ -322,7 +322,11 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
     }
 
     if editor.chrome.left_hover_open {
-        let bottom_h = if editor.chrome.drawer_open { 136.0 } else { 26.0 };
+        let bottom_h = if editor.chrome.drawer_open {
+            136.0
+        } else {
+            26.0
+        };
         let h = (screen.height() - 36.0 - bottom_h).max(160.0);
         egui::Area::new(egui::Id::new("left_panel_autohide_overlay"))
             .order(egui::Order::Foreground)
@@ -370,7 +374,10 @@ fn node_matches_filter(
     if !scene.runtime.is_alive(handle) || idx >= scene.runtime.names.len() {
         return false;
     }
-    if scene.runtime.names[idx].to_ascii_lowercase().contains(filter) {
+    if scene.runtime.names[idx]
+        .to_ascii_lowercase()
+        .contains(filter)
+    {
         return true;
     }
     scene
@@ -440,7 +447,10 @@ fn draw_runtime_node_tree(
                         egui::pos2(gr.center().x, gr.top()),
                         egui::pos2(gr.center().x, gr.bottom()),
                     ],
-                    egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+                    egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                    ),
                 );
             }
         }
@@ -490,18 +500,24 @@ fn draw_runtime_node_tree(
             };
             let lc = lr.center();
             let lp = ui.painter();
-            let body = egui::Rect::from_center_size(
-                egui::pos2(lc.x, lc.y + 1.8),
-                egui::vec2(7.0, 5.2),
+            let body =
+                egui::Rect::from_center_size(egui::pos2(lc.x, lc.y + 1.8), egui::vec2(7.0, 5.2));
+            lp.rect_stroke(
+                body,
+                1.0,
+                egui::Stroke::new(1.1, lock_col),
+                egui::StrokeKind::Inside,
             );
-            lp.rect_stroke(body, 1.0, egui::Stroke::new(1.1, lock_col), egui::StrokeKind::Inside);
             let shackle_shift = if node_locked { 0.0 } else { 1.4 };
             lp.circle_stroke(
                 egui::pos2(lc.x + shackle_shift, lc.y - 2.0),
                 2.2,
                 egui::Stroke::new(1.1, lock_col),
             );
-            if lresp.on_hover_text(if node_locked { "Unlock" } else { "Lock" }).clicked() {
+            if lresp
+                .on_hover_text(if node_locked { "Unlock" } else { "Lock" })
+                .clicked()
+            {
                 toggle_lock = true;
             }
 
@@ -522,11 +538,17 @@ fn draw_runtime_node_tree(
                 ep.circle_filled(ec, 1.5, eye_col);
             } else {
                 ep.line_segment(
-                    [egui::pos2(ec.x - 4.8, ec.y + 4.0), egui::pos2(ec.x + 4.8, ec.y - 4.0)],
+                    [
+                        egui::pos2(ec.x - 4.8, ec.y + 4.0),
+                        egui::pos2(ec.x + 4.8, ec.y - 4.0),
+                    ],
                     egui::Stroke::new(1.2, eye_col),
                 );
             }
-            if eresp.on_hover_text(if node_vis { "Hide" } else { "Show" }).clicked() {
+            if eresp
+                .on_hover_text(if node_vis { "Hide" } else { "Show" })
+                .clicked()
+            {
                 toggle_vis = true;
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -594,9 +616,7 @@ fn draw_runtime_node_tree(
         editor.chrome.selected_entity = Some(child);
         editor.push_log("Added child node.");
     }
-    if menu_duplicate
-        && let Some(copy) = scene.runtime.duplicate_entity(handle)
-    {
+    if menu_duplicate && let Some(copy) = scene.runtime.duplicate_entity(handle) {
         editor.chrome.selected_entity = Some(copy);
         editor.push_log("Duplicated node.");
     }

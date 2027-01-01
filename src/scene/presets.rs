@@ -105,8 +105,12 @@ fn reset_water_basin(
     clear_lab_state(scene);
     scene.environment_mode = EnvironmentMode::Procedural;
     scene.runtime = RuntimeScene::default();
-    let sky = scene.runtime.create_entity("Sun & Sky", None, TransformData::default());
-    scene.runtime.set_feature(sky, Some(SceneFeature::SunAndSky));
+    let sky = scene
+        .runtime
+        .create_entity("Sun & Sky", None, TransformData::default());
+    scene
+        .runtime
+        .set_feature(sky, Some(SceneFeature::SunAndSky));
     let water = scene.runtime.create_entity(
         "FFT Water",
         None,
@@ -336,8 +340,16 @@ pub fn setup_preset(scene: &mut SceneState, preset: ScenePreset) {
             scene.runtime.set_mesh(floor, Some(PrimitiveKind::Plane));
 
             for (name, pos, scale) in [
-                ("cloth_post_left", base + glam::Vec3::new(-2.2, 2.0, 0.0), [0.25, 4.0, 0.25]),
-                ("cloth_post_right", base + glam::Vec3::new(2.2, 2.0, 0.0), [0.25, 4.0, 0.25]),
+                (
+                    "cloth_post_left",
+                    base + glam::Vec3::new(-2.2, 2.0, 0.0),
+                    [0.25, 4.0, 0.25],
+                ),
+                (
+                    "cloth_post_right",
+                    base + glam::Vec3::new(2.2, 2.0, 0.0),
+                    [0.25, 4.0, 0.25],
+                ),
                 ("cloth_obstacle", obs_center, (obs_half * 2.0).to_array()),
             ] {
                 let h = scene.runtime.create_entity(
@@ -567,16 +579,28 @@ mod tests {
         assert_eq!(ScenePreset::parse_cli_args(&eq), Some(ScenePreset::Sea5x5));
 
         let sep = vec!["verugeng".into(), "--scene".into(), "cloth_lab".into()];
-        assert_eq!(ScenePreset::parse_cli_args(&sep), Some(ScenePreset::ClothLab));
+        assert_eq!(
+            ScenePreset::parse_cli_args(&sep),
+            Some(ScenePreset::ClothLab)
+        );
 
         let wf = vec!["verugeng".into(), "--scene=waterfall_lab".into()];
-        assert_eq!(ScenePreset::parse_cli_args(&wf), Some(ScenePreset::WaterfallLab));
+        assert_eq!(
+            ScenePreset::parse_cli_args(&wf),
+            Some(ScenePreset::WaterfallLab)
+        );
 
         let wl = vec!["verugeng".into(), "--scene=water_lab".into()];
-        assert_eq!(ScenePreset::parse_cli_args(&wl), Some(ScenePreset::WaterLab));
+        assert_eq!(
+            ScenePreset::parse_cli_args(&wl),
+            Some(ScenePreset::WaterLab)
+        );
 
         let es = vec!["verugeng".into(), "--scene=empty_scene".into()];
-        assert_eq!(ScenePreset::parse_cli_args(&es), Some(ScenePreset::EmptyScene));
+        assert_eq!(
+            ScenePreset::parse_cli_args(&es),
+            Some(ScenePreset::EmptyScene)
+        );
 
         let bad = vec!["verugeng".into(), "--scene=unknown".into()];
         assert_eq!(ScenePreset::parse_cli_args(&bad), None);
@@ -600,7 +624,10 @@ mod tests {
         setup_preset(&mut cloth, ScenePreset::ClothLab);
         assert!(!cloth.water_sim_enabled);
         assert!(cloth.cloth_sim.is_some());
-        assert!(matches!(cloth.environment_mode, EnvironmentMode::Empty { .. }));
+        assert!(matches!(
+            cloth.environment_mode,
+            EnvironmentMode::Empty { .. }
+        ));
         assert!(!cloth.runtime.has_feature(SceneFeature::Terrain));
 
         let mut wf = SceneState::new(7);

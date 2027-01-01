@@ -1172,11 +1172,9 @@ impl TerrainSystem {
             );
             if (batch + 1) % BATCHES_PER_SUBMIT == 0 || batch + 1 == DROPLET_BATCHES {
                 unsafe {
-                    device
-                        .end_command_buffer(cmd)
-                        .map_err(|e| {
-                            EngineError::Vulkan(format!("end erosion chunk failed: {e}"))
-                        })?;
+                    device.end_command_buffer(cmd).map_err(|e| {
+                        EngineError::Vulkan(format!("end erosion chunk failed: {e}"))
+                    })?;
                     let cmd_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
                     let submit = [vk::SubmitInfo2::default().command_buffer_infos(&cmd_infos)];
                     device

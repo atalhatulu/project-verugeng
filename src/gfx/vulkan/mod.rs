@@ -42,13 +42,13 @@ pub enum ScreenshotTarget<'a> {
 use crate::gfx::vulkan::buffer::GpuBuffer;
 use crate::gfx::vulkan::clouds::CloudSystem;
 use crate::gfx::vulkan::context::VulkanContext;
+use crate::gfx::vulkan::fog_lab::FogLabPass;
 use crate::gfx::vulkan::foliage::FoliageSystem;
 use crate::gfx::vulkan::gltf_mesh::{GltfBenchConfig, GltfMeshSystem};
 use crate::gfx::vulkan::hot_reload::compile_glsl_to_spv;
 use crate::gfx::vulkan::hud::{GpuPassTimings, HudMetrics, HudSystem};
 use crate::gfx::vulkan::image::GpuImage;
 use crate::gfx::vulkan::materials::MaterialLibrary;
-use crate::gfx::vulkan::fog_lab::FogLabPass;
 use crate::gfx::vulkan::mesh::PrimitiveMeshSystem;
 use crate::gfx::vulkan::physics::PhysicsSystem;
 use crate::gfx::vulkan::post::PostProcessSystem;
@@ -793,14 +793,20 @@ impl VulkanRenderer {
 
         self.sync.wait_for_current_frame(&self.context.device)?;
         let frame_idx = self.sync.current_frame;
-        self.meshes.update_cloth(frame_idx, scene.cloth_sim.as_ref());
+        self.meshes
+            .update_cloth(frame_idx, scene.cloth_sim.as_ref());
         if scene.water_sim_enabled
             && let Some(bytes) = self.water.try_read_cascade_bytes(frame_idx)
         {
-            let precip = scene.rain_intensity.max(scene.snow_intensity).clamp(0.0, 1.0);
+            let precip = scene
+                .rain_intensity
+                .max(scene.snow_intensity)
+                .clamp(0.0, 1.0);
             scene.fft_water_grid.weather_boost =
                 (1.0 + 0.45 * precip) * scene.tuning.water_ripple_scale.clamp(0.2, 2.5);
-            scene.fft_water_grid.update_from_rgba16f_cascades(bytes, 1.0 / 60.0);
+            scene
+                .fft_water_grid
+                .update_from_rgba16f_cascades(bytes, 1.0 / 60.0);
         }
         if !self.pending_egui_free[frame_idx].is_empty()
             && let Some(egui_r) = self.egui_renderer.as_mut()
@@ -965,11 +971,8 @@ impl VulkanRenderer {
         self.sky.record_luts(device, cmd, frame_idx);
         self.physics.ensure_swe_ready(device, cmd);
         if scene.water_sim_enabled {
-            self.physics.upload_impulses(
-                scene.swe_origin_xz,
-                128.0,
-                &scene.pending_water_impulses,
-            );
+            self.physics
+                .upload_impulses(scene.swe_origin_xz, 128.0, &scene.pending_water_impulses);
             let gust_boost = if scene.wind_storm_mode { 2.4 } else { 1.0 };
             self.physics
                 .record_step(device, cmd, scene.elapsed_sec as f32, dt_sec, gust_boost);
@@ -1179,7 +1182,8 @@ impl VulkanRenderer {
                 let sbs = self.gltf_mesh.is_active();
                 let lineup = self.gltf_mesh.is_lineup();
                 if !lineup {
-                    self.foliage.record_tree_lab(device, cmd, scene.lab.item, sbs);
+                    self.foliage
+                        .record_tree_lab(device, cmd, scene.lab.item, sbs);
                 }
                 if sbs {
                     let cp = scene.camera.position;
@@ -1193,12 +1197,8 @@ impl VulkanRenderer {
                             updated_csm,
                         );
                     }
-                    self.gltf_mesh.record_shadows(
-                        device,
-                        cmd,
-                        frame_idx,
-                        &self.shadows.csm_map,
-                    );
+                    self.gltf_mesh
+                        .record_shadows(device, cmd, frame_idx, &self.shadows.csm_map);
                 }
             } else if has_terrain && has_foliage && scene.show_terrain && scene.show_foliage {
                 let ground_y = scene

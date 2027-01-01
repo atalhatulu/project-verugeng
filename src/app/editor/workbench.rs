@@ -3,7 +3,9 @@
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, StrokeKind};
 use glam::Vec3;
 
-use crate::app::editor::theme::{ACCENT, SPACE_XS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, bg_overlay};
+use crate::app::editor::theme::{
+    ACCENT, SPACE_XS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, bg_overlay,
+};
 use crate::app::editor::{EditorMetrics, EditorState};
 use crate::scene::buoyancy::SpawnBrushKind;
 use crate::scene::world::SceneState;
@@ -79,8 +81,7 @@ pub fn draw_workbench_inspector(
         );
         ui.checkbox(&mut scene.water_sim_enabled, "Enable water_sim");
         ui.add(
-            egui::Slider::new(&mut scene.workbench.swe_impulse_gain, 0.0..=3.0)
-                .text("SWE Gain"),
+            egui::Slider::new(&mut scene.workbench.swe_impulse_gain, 0.0..=3.0).text("SWE Gain"),
         );
         ui.add(
             egui::Slider::new(&mut scene.fft_water_grid.readback_latency_sec, 0.0..=0.035)
@@ -92,10 +93,8 @@ pub fn draw_workbench_inspector(
         );
 
         if let Some(sel) = editor.chrome.selected_entity
-            && let Some((_, name, body)) = scene
-                .floating_bodies
-                .iter_mut()
-                .find(|(h, _, _)| *h == sel)
+            && let Some((_, name, body)) =
+                scene.floating_bodies.iter_mut().find(|(h, _, _)| *h == sel)
         {
             ui.separator();
             ui.label(
@@ -220,11 +219,7 @@ fn project(
     Some(Pos2::new(center.x + x, center.y - y))
 }
 
-pub fn draw_buoyancy_points_overlay(
-    ctx: &egui::Context,
-    scene: &SceneState,
-    clip_rect: Rect,
-) {
+pub fn draw_buoyancy_points_overlay(ctx: &egui::Context, scene: &SceneState, clip_rect: Rect) {
     let screen = ctx.content_rect();
     let center = screen.center();
     let cam_pos = scene.camera.position;
@@ -303,9 +298,18 @@ pub fn draw_workbench_overlays(
             .with_clip_rect(clip_rect);
         if ui_state.show_collision_bounds {
             let edges: [(usize, usize); 12] = [
-                (0, 1), (1, 3), (3, 2), (2, 0),
-                (4, 5), (5, 7), (7, 6), (6, 4),
-                (0, 4), (1, 5), (2, 6), (3, 7),
+                (0, 1),
+                (1, 3),
+                (3, 2),
+                (2, 0),
+                (4, 5),
+                (5, 7),
+                (7, 6),
+                (6, 4),
+                (0, 4),
+                (1, 5),
+                (2, 6),
+                (3, 7),
             ];
             let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 240, 160, 190));
             for (_, _, wm) in scene.runtime.iter_meshes() {
@@ -473,7 +477,10 @@ pub fn draw_cloth_play_hud(ctx: &egui::Context, scene: &mut SceneState) {
                             (ClothTool::KnifeCut, "Knife Cut"),
                             (ClothTool::ThrowBall, "Throw Ball"),
                         ] {
-                            if ui.selectable_label(cloth.active_tool == tool, lbl).clicked() {
+                            if ui
+                                .selectable_label(cloth.active_tool == tool, lbl)
+                                .clicked()
+                            {
                                 cloth.active_tool = tool;
                             }
                         }

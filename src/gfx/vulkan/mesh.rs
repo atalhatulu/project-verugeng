@@ -435,8 +435,8 @@ impl PrimitiveMeshSystem {
                 self.cloth_last_torn[frame_idx] = sim.torn_count;
                 self.cloth_last_dims[frame_idx] = (sim.width, sim.height);
             }
-            self.cloth_index_count = self.cloth_frame_index_count[frame_idx]
-                .min(self.cloth_max_index_count);
+            self.cloth_index_count =
+                self.cloth_frame_index_count[frame_idx].min(self.cloth_max_index_count);
         }
     }
 
@@ -818,12 +818,7 @@ impl PrimitiveMeshSystem {
                     0,
                     bytemuck::bytes_of(&push),
                 );
-                device.cmd_bind_vertex_buffers(
-                    cmd,
-                    0,
-                    &[self.cloth_vb[frame_idx].buffer],
-                    &[0],
-                );
+                device.cmd_bind_vertex_buffers(cmd, 0, &[self.cloth_vb[frame_idx].buffer], &[0]);
                 device.cmd_bind_index_buffer(
                     cmd,
                     self.cloth_ib[frame_idx].buffer,

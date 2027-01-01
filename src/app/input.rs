@@ -389,10 +389,34 @@ mod tests {
         let start_pos = scene.camera.position;
 
         // Hold Ctrl + S / D / Z in editor mode (allow_interaction = false).
-        input.on_key(PhysicalKey::Code(KeyCode::ControlLeft), ElementState::Pressed, &mut scene, false, true);
-        input.on_key(PhysicalKey::Code(KeyCode::KeyS), ElementState::Pressed, &mut scene, false, true);
-        input.on_key(PhysicalKey::Code(KeyCode::KeyD), ElementState::Pressed, &mut scene, false, true);
-        input.on_key(PhysicalKey::Code(KeyCode::KeyZ), ElementState::Pressed, &mut scene, false, true);
+        input.on_key(
+            PhysicalKey::Code(KeyCode::ControlLeft),
+            ElementState::Pressed,
+            &mut scene,
+            false,
+            true,
+        );
+        input.on_key(
+            PhysicalKey::Code(KeyCode::KeyS),
+            ElementState::Pressed,
+            &mut scene,
+            false,
+            true,
+        );
+        input.on_key(
+            PhysicalKey::Code(KeyCode::KeyD),
+            ElementState::Pressed,
+            &mut scene,
+            false,
+            true,
+        );
+        input.on_key(
+            PhysicalKey::Code(KeyCode::KeyZ),
+            ElementState::Pressed,
+            &mut scene,
+            false,
+            true,
+        );
         input.apply_to_scene(&mut scene, 1.0 / 60.0, false, false);
         assert_eq!(scene.camera.position, start_pos);
 
@@ -408,11 +432,23 @@ mod tests {
         let mut input = InputState::default();
         let mut scene = SceneState::new(7);
         assert_eq!(
-            input.on_key(PhysicalKey::Code(KeyCode::F5), ElementState::Pressed, &mut scene, false, true),
+            input.on_key(
+                PhysicalKey::Code(KeyCode::F5),
+                ElementState::Pressed,
+                &mut scene,
+                false,
+                true
+            ),
             KeyAction::TogglePlayStop
         );
         assert_eq!(
-            input.on_key(PhysicalKey::Code(KeyCode::F6), ElementState::Pressed, &mut scene, false, true),
+            input.on_key(
+                PhysicalKey::Code(KeyCode::F6),
+                ElementState::Pressed,
+                &mut scene,
+                false,
+                true
+            ),
             KeyAction::ReloadShaders
         );
         input.clear_held_inputs();
@@ -420,7 +456,13 @@ mod tests {
         // Without RMB in editor mode, WASD/E/Q must NOT move the camera.
         let p0 = scene.camera.position;
         for k in [KeyCode::KeyW, KeyCode::KeyE, KeyCode::KeyD] {
-            input.on_key(PhysicalKey::Code(k), ElementState::Pressed, &mut scene, false, true);
+            input.on_key(
+                PhysicalKey::Code(k),
+                ElementState::Pressed,
+                &mut scene,
+                false,
+                true,
+            );
         }
         input.apply_to_scene(&mut scene, 1.0 / 60.0, false, false);
         assert_eq!(scene.camera.position, p0);
@@ -433,7 +475,13 @@ mod tests {
         // Ctrl + RMB must NOT push the editor camera down.
         input.clear_held_inputs();
         let p_ctrl = scene.camera.position;
-        input.on_key(PhysicalKey::Code(KeyCode::ControlLeft), ElementState::Pressed, &mut scene, false, true);
+        input.on_key(
+            PhysicalKey::Code(KeyCode::ControlLeft),
+            ElementState::Pressed,
+            &mut scene,
+            false,
+            true,
+        );
         input.on_mouse_button(MouseButton::Right, ElementState::Pressed);
         input.apply_to_scene(&mut scene, 1.0 / 60.0, false, false);
         assert_eq!(scene.camera.position.y, p_ctrl.y);

@@ -81,13 +81,7 @@ pub struct ClothSim {
 }
 
 impl ClothSim {
-    pub fn new(
-        width: usize,
-        height: usize,
-        top_center: Vec3,
-        width_m: f32,
-        height_m: f32,
-    ) -> Self {
+    pub fn new(width: usize, height: usize, top_center: Vec3, width_m: f32, height_m: f32) -> Self {
         let w = width.max(2);
         let h = height.max(2);
         let n = w * h;
@@ -508,7 +502,9 @@ impl ClothSim {
                             let area = double_area * 0.5;
                             let center = (pa + pb + pc) * (1.0 / 3.0);
                             let o1 = (t * 1.9 + center.x * 0.7 + center.y * 0.4).sin();
-                            let o2 = (t * 4.3 - center.x * 1.6 + center.y * 1.3 + center.z * 0.9).sin() * 0.55;
+                            let o2 = (t * 4.3 - center.x * 1.6 + center.y * 1.3 + center.z * 0.9)
+                                .sin()
+                                * 0.55;
                             let o3 = (t * 7.7 + center.x * 3.1 - center.y * 2.7).cos() * 0.28;
                             let swirl = (o1 + o2 + o3) * self.wind_gust_amp * turb;
                             let wind = self.wind_base
@@ -517,8 +513,9 @@ impl ClothSim {
                                     o3 * 0.6 * turb,
                                     swirl,
                                 );
-                            let avg_v = (self.velocities[a] + self.velocities[b] + self.velocities[c])
-                                * (1.0 / 3.0);
+                            let avg_v =
+                                (self.velocities[a] + self.velocities[b] + self.velocities[c])
+                                    * (1.0 / 3.0);
                             let rel_v = wind - avg_v;
                             let vn = n_tri.dot(rel_v);
                             let f = (n_tri * (vn * vn.abs() * area * 1.15) + rel_v * (area * 0.35))
@@ -580,7 +577,9 @@ impl ClothSim {
                     continue;
                 }
                 let ratio = len / c.rest_len;
-                let touches_grab = self.grabbed.is_some_and(|(gi, _, _)| c.a == gi || c.b == gi);
+                let touches_grab = self
+                    .grabbed
+                    .is_some_and(|(gi, _, _)| c.a == gi || c.b == gi);
                 if c.is_tearable
                     && !touches_grab
                     && self.tear_ratio > 1.0
@@ -655,21 +654,24 @@ impl ClothSim {
                         let dz = half.z + fillet - rel.z.abs();
                         let np = if dx <= dy && dx <= dz {
                             Vec3::new(
-                                center.x + (half.x + fillet) * if rel.x >= 0.0 { 1.0 } else { -1.0 },
+                                center.x
+                                    + (half.x + fillet) * if rel.x >= 0.0 { 1.0 } else { -1.0 },
                                 p.y,
                                 p.z,
                             )
                         } else if dy <= dz {
                             Vec3::new(
                                 p.x,
-                                center.y + (half.y + fillet) * if rel.y >= 0.0 { 1.0 } else { -1.0 },
+                                center.y
+                                    + (half.y + fillet) * if rel.y >= 0.0 { 1.0 } else { -1.0 },
                                 p.z,
                             )
                         } else {
                             Vec3::new(
                                 p.x,
                                 p.y,
-                                center.z + (half.z + fillet) * if rel.z >= 0.0 { 1.0 } else { -1.0 },
+                                center.z
+                                    + (half.z + fillet) * if rel.z >= 0.0 { 1.0 } else { -1.0 },
                             )
                         };
                         self.positions[i] = np;
@@ -736,7 +738,8 @@ impl ClothSim {
                 self.velocities[i] = if v.is_finite() { v } else { Vec3::ZERO };
             }
         }
-        self.projectiles.retain(|p| p.age < 6.0 && p.pos.is_finite());
+        self.projectiles
+            .retain(|p| p.age < 6.0 && p.pos.is_finite());
         self.last_step_ms = t_start.elapsed().as_secs_f32() * 1000.0;
     }
 
@@ -821,7 +824,8 @@ impl ClothSim {
     /// Returns `(center_sag_m, mean_z_disp_m, max_vel, nan_count)` for telemetry.
     pub fn stats(&self) -> (f32, f32, f32, usize) {
         let mid_top = (self.height / 2) * self.width + self.width / 2;
-        let rest_y = self.top_center.y - (self.height / 2) as f32 / (self.height - 1) as f32 * self.rest_height_m;
+        let rest_y = self.top_center.y
+            - (self.height / 2) as f32 / (self.height - 1) as f32 * self.rest_height_m;
         let center_sag = rest_y - self.positions[mid_top].y;
         let mean_z = self
             .positions
@@ -834,11 +838,7 @@ impl ClothSim {
             .iter()
             .map(|v| v.length())
             .fold(0.0_f32, f32::max);
-        let nans = self
-            .positions
-            .iter()
-            .filter(|p| !p.is_finite())
-            .count();
+        let nans = self.positions.iter().filter(|p| !p.is_finite()).count();
         (center_sag, mean_z, max_v, nans)
     }
 }
@@ -874,7 +874,10 @@ mod tests {
         assert!((cloth.positions[cloth.width - 1] - pr).length() < 1e-6);
         let (sag, _, _, nans) = cloth.stats();
         assert_eq!(nans, 0);
-        assert!(sag > 0.02 && sag < 1.2, "expected realistic center sag in (0.02, 1.2), got {sag}");
+        assert!(
+            sag > 0.02 && sag < 1.2,
+            "expected realistic center sag in (0.02, 1.2), got {sag}"
+        );
     }
 
     #[test]
@@ -887,7 +890,10 @@ mod tests {
         }
         let (_, mean_z, max_v, nans) = cloth.stats();
         assert_eq!(nans, 0);
-        assert!(mean_z > 0.15, "expected positive wind deflection, got {mean_z}");
+        assert!(
+            mean_z > 0.15,
+            "expected positive wind deflection, got {mean_z}"
+        );
         assert!(max_v <= MAX_CLOTH_SPEED + 1e-3);
     }
 
@@ -942,7 +948,10 @@ mod tests {
         for i in 0..60 {
             cloth.step(i as f32 / 60.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
         }
-        assert!(cloth.torn_count > 0, "expected high stretch to tear constraints");
+        assert!(
+            cloth.torn_count > 0,
+            "expected high stretch to tear constraints"
+        );
         assert!((cloth.positions[0] - p0).length() < 1e-6);
         assert!((cloth.positions[cloth.width - 1] - pr).length() < 1e-6);
         assert!(
@@ -1019,7 +1028,10 @@ mod tests {
             }
         }
         cloth.prune_isolated_nodes();
-        assert!(cloth.isolated[corner], "expected dangling corner to be pruned");
+        assert!(
+            cloth.isolated[corner],
+            "expected dangling corner to be pruned"
+        );
         let (_, _, _, nans) = cloth.stats();
         assert_eq!(nans, 0);
     }
@@ -1041,7 +1053,10 @@ mod tests {
         let (_, _, max_v, nans) = cloth.stats();
         assert_eq!(nans, 0);
         assert!(max_v < MAX_CLOTH_SPEED + 1e-3);
-        assert!(cloth.last_obstacle_hits > 0, "expected drape contact with box");
+        assert!(
+            cloth.last_obstacle_hits > 0,
+            "expected drape contact with box"
+        );
     }
 
     #[test]
@@ -1065,7 +1080,10 @@ mod tests {
             cloth.step(i as f32 / 60.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
         }
         let drop = y_start - cloth.positions[bottom_mid].y;
-        assert!(drop > 0.8, "expected detached bottom piece to fall > 0.8m, got {drop}");
+        assert!(
+            drop > 0.8,
+            "expected detached bottom piece to fall > 0.8m, got {drop}"
+        );
         assert_eq!(cloth.stats().3, 0);
     }
 
@@ -1084,7 +1102,10 @@ mod tests {
             cloth.step(i as f32 / 60.0, 1.0 / 60.0, DEFAULT_CLOTH_SUBSTEPS);
         }
         cloth.end_grab();
-        assert_eq!(cloth.torn_count, 0, "grab pull should not accidentally tear adjacent constraints");
+        assert_eq!(
+            cloth.torn_count, 0,
+            "grab pull should not accidentally tear adjacent constraints"
+        );
         assert!(cloth.positions[mid].z >= start_z - 0.5);
         assert_eq!(cloth.stats().3, 0);
     }

@@ -607,7 +607,12 @@ impl PhysicsSystem {
             ];
         }
         let ubo = SweImpulseUbo {
-            origin_size_count: [origin_xz[0], origin_xz[1], world_size_m.max(1.0), count as f32],
+            origin_size_count: [
+                origin_xz[0],
+                origin_xz[1],
+                world_size_m.max(1.0),
+                count as f32,
+            ],
             impulses: buf,
         };
         let _ = self.swe_impulse_buf.write_slice(&[ubo]);

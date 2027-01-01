@@ -2122,7 +2122,11 @@ fn upload_rgba_image_with_mips(
     )?;
 
     let mut levels: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(mip_levels as usize);
-    levels.push((extent.width.max(1), extent.height.max(1), pixels_mip0.to_vec()));
+    levels.push((
+        extent.width.max(1),
+        extent.height.max(1),
+        pixels_mip0.to_vec(),
+    ));
     for _ in 1..mip_levels {
         let (pw, ph, ref prev) = levels[levels.len() - 1];
         let nw = (pw / 2).max(1);

@@ -19,10 +19,14 @@ const GLTF_VERT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/mesh/gltf.vert.spv"));
 const GLTF_FRAG_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/mesh/gltf.frag.spv"));
-const GLTF_SHADOW_VERT_SPV: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/mesh/gltf_shadow.vert.spv"));
-const GLTF_SHADOW_FRAG_SPV: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/mesh/gltf_shadow.frag.spv"));
+const GLTF_SHADOW_VERT_SPV: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shaders/mesh/gltf_shadow.vert.spv"
+));
+const GLTF_SHADOW_FRAG_SPV: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shaders/mesh/gltf_shadow.frag.spv"
+));
 
 const TARGET_TREE_HEIGHT_M: f32 = 12.2;
 const LOD0_DIST_M: f32 = 25.0;
@@ -275,8 +279,7 @@ impl GltfMeshSystem {
 
         let draw_pipeline =
             create_draw_pipeline(device, pipeline_layout, hdr_format, depth_format)?;
-        let shadow_pipeline =
-            create_shadow_pipeline(device, shadow_pipeline_layout, depth_format)?;
+        let shadow_pipeline = create_shadow_pipeline(device, shadow_pipeline_layout, depth_format)?;
 
         let scene_layouts = [scene_set_layout; FRAMES_IN_FLIGHT];
         let scene_sets_vec = unsafe {
@@ -649,8 +652,7 @@ impl GltfMeshSystem {
             vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
                 | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
                 | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                | vk::AccessFlags2::SHADER_SAMPLED_READ,
+            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::SHADER_SAMPLED_READ,
             vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
                 | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
             vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
@@ -759,8 +761,7 @@ impl GltfMeshSystem {
             vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
             vk::PipelineStageFlags2::FRAGMENT_SHADER
                 | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS,
-            vk::AccessFlags2::SHADER_SAMPLED_READ
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+            vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
         );
     }
 
@@ -1129,14 +1130,46 @@ fn build_impostor_mesh(
     let hw = TARGET_TREE_HEIGHT_M * 0.42;
     let th = TARGET_TREE_HEIGHT_M;
     let verts = [
-        GltfVertex { pos: [-hw, 0.0, 0.0], normal: [0.0, 0.3, 1.0], uv: [0.0, 1.0] },
-        GltfVertex { pos: [hw, 0.0, 0.0], normal: [0.0, 0.3, 1.0], uv: [1.0, 1.0] },
-        GltfVertex { pos: [hw, th, 0.0], normal: [0.0, 0.3, 1.0], uv: [1.0, 0.0] },
-        GltfVertex { pos: [-hw, th, 0.0], normal: [0.0, 0.3, 1.0], uv: [0.0, 0.0] },
-        GltfVertex { pos: [0.0, 0.0, -hw], normal: [1.0, 0.3, 0.0], uv: [0.0, 1.0] },
-        GltfVertex { pos: [0.0, 0.0, hw], normal: [1.0, 0.3, 0.0], uv: [1.0, 1.0] },
-        GltfVertex { pos: [0.0, th, hw], normal: [1.0, 0.3, 0.0], uv: [1.0, 0.0] },
-        GltfVertex { pos: [0.0, th, -hw], normal: [1.0, 0.3, 0.0], uv: [0.0, 0.0] },
+        GltfVertex {
+            pos: [-hw, 0.0, 0.0],
+            normal: [0.0, 0.3, 1.0],
+            uv: [0.0, 1.0],
+        },
+        GltfVertex {
+            pos: [hw, 0.0, 0.0],
+            normal: [0.0, 0.3, 1.0],
+            uv: [1.0, 1.0],
+        },
+        GltfVertex {
+            pos: [hw, th, 0.0],
+            normal: [0.0, 0.3, 1.0],
+            uv: [1.0, 0.0],
+        },
+        GltfVertex {
+            pos: [-hw, th, 0.0],
+            normal: [0.0, 0.3, 1.0],
+            uv: [0.0, 0.0],
+        },
+        GltfVertex {
+            pos: [0.0, 0.0, -hw],
+            normal: [1.0, 0.3, 0.0],
+            uv: [0.0, 1.0],
+        },
+        GltfVertex {
+            pos: [0.0, 0.0, hw],
+            normal: [1.0, 0.3, 0.0],
+            uv: [1.0, 1.0],
+        },
+        GltfVertex {
+            pos: [0.0, th, hw],
+            normal: [1.0, 0.3, 0.0],
+            uv: [1.0, 0.0],
+        },
+        GltfVertex {
+            pos: [0.0, th, -hw],
+            normal: [1.0, 0.3, 0.0],
+            uv: [0.0, 0.0],
+        },
     ];
     let indices: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
     let mut vb = GpuBuffer::new_host_visible(
@@ -1379,11 +1412,36 @@ fn create_draw_pipeline(
         },
     ];
     let attrs = [
-        vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
-        vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 12 },
-        vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 24 },
-        vk::VertexInputAttributeDescription { location: 3, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 0 },
-        vk::VertexInputAttributeDescription { location: 4, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 16 },
+        vk::VertexInputAttributeDescription {
+            location: 0,
+            binding: 0,
+            format: vk::Format::R32G32B32_SFLOAT,
+            offset: 0,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 1,
+            binding: 0,
+            format: vk::Format::R32G32B32_SFLOAT,
+            offset: 12,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 2,
+            binding: 0,
+            format: vk::Format::R32G32_SFLOAT,
+            offset: 24,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 3,
+            binding: 1,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+            offset: 0,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 4,
+            binding: 1,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+            offset: 16,
+        },
     ];
     let vi = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
@@ -1466,10 +1524,30 @@ fn create_shadow_pipeline(
     // gltf_shadow.vert only reads position (0), uv (2) and the per-instance attributes (3, 4);
     // the normal attribute is not part of the shadow vertex stage.
     let attrs = [
-        vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
-        vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 24 },
-        vk::VertexInputAttributeDescription { location: 3, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 0 },
-        vk::VertexInputAttributeDescription { location: 4, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 16 },
+        vk::VertexInputAttributeDescription {
+            location: 0,
+            binding: 0,
+            format: vk::Format::R32G32B32_SFLOAT,
+            offset: 0,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 2,
+            binding: 0,
+            format: vk::Format::R32G32_SFLOAT,
+            offset: 24,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 3,
+            binding: 1,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+            offset: 0,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 4,
+            binding: 1,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+            offset: 16,
+        },
     ];
     let vi = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
