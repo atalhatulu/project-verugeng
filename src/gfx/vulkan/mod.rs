@@ -675,8 +675,8 @@ impl VulkanRenderer {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        unsafe { self.context.device.device_wait_idle() }
-            .map_err(|e| EngineError::Vulkan(format!("device_wait_idle failed: {e}")))?;
+        let latest = self.sync.latest_submitted_timeline_value();
+        self.sync.wait_for_timeline(&self.context.device, latest)?;
 
         let old_swapchain = self.swapchain.swapchain;
         let mut new_swapchain =
