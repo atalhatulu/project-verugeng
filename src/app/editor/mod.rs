@@ -303,8 +303,8 @@ impl Default for EngineChromeState {
             fs_filter: String::new(),
             fs_cache: Vec::new(),
             selected_fs_path: "res://".to_string(),
-            drawer_open: true,
-            drawer_pinned: true,
+            drawer_open: false,
+            drawer_pinned: false,
             drawer_tab: DrawerTab::Output,
             dock: DockLayout::default(),
             log_show_info: true,
@@ -1285,7 +1285,7 @@ impl GizmoMode {
 
 /// Layer 3: Runtime & viewport overlay state (Play/Pause/Stop + cursor lock + view menu).
 /// Layer 2 (World/Scene data) lives exclusively in `crate::scene::world::SceneState`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RuntimeOverlayState {
     pub play_state: PlayState,
     pub live_sim: bool,
@@ -1296,10 +1296,38 @@ pub struct RuntimeOverlayState {
     pub gizmo_active_op: GizmoMode,
     pub gizmo_hovered: bool,
     pub gizmo_snap: bool,
+    pub snap_translate: f32,
+    pub snap_rotate_deg: f32,
+    pub snap_scale: f32,
+    pub viewport_popup: Option<u8>,
     pub gizmo_dragging_axis: Option<usize>,
     pub gizmo_drag_start: Option<TransformData>,
     pub gizmo_drag_world_origin: Option<glam::Vec3>,
     pub gizmo_drag_accum: f32,
+}
+
+impl Default for RuntimeOverlayState {
+    fn default() -> Self {
+        Self {
+            play_state: PlayState::default(),
+            live_sim: false,
+            watchdog_paused: false,
+            mouse_locked: false,
+            perspective_menu_open: false,
+            gizmo_mode: GizmoMode::default(),
+            gizmo_active_op: GizmoMode::default(),
+            gizmo_hovered: false,
+            gizmo_snap: false,
+            snap_translate: 0.5,
+            snap_rotate_deg: 15.0,
+            snap_scale: 0.1,
+            viewport_popup: None,
+            gizmo_dragging_axis: None,
+            gizmo_drag_start: None,
+            gizmo_drag_world_origin: None,
+            gizmo_drag_accum: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1667,7 +1695,6 @@ pub fn draw_editor_ui(
         &mut editor.runtime,
         scene,
         editor.chrome.selected_entity,
-        metrics,
         &mut actions,
     );
     draw_editor_dialogs(&ctx, editor, scene);

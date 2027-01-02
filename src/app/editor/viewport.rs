@@ -409,8 +409,9 @@ fn draw_translation_gizmo(
                         let cur = scene.runtime.world_position(handle).unwrap_or(origin);
                         let mut target = start_origin + dir * world_dist;
                         if snap {
+                            let step = runtime.snap_translate.max(0.01);
                             let along = target.dot(dir);
-                            let snapped = (along / 0.5).round() * 0.5;
+                            let snapped = (along / step).round() * step;
                             target += dir * (snapped - along);
                         }
                         scene.runtime.translate_world_delta(handle, target - cur);
@@ -422,7 +423,8 @@ fn draw_translation_gizmo(
                         let factor = (1.0 + runtime.gizmo_drag_accum * 0.01).max(0.05);
                         let mut value = (start.scale[drag_axis] * factor).max(0.05);
                         if snap {
-                            value = ((value / 0.1).round() * 0.1).max(0.1);
+                            let step = runtime.snap_scale.max(0.01);
+                            value = ((value / step).round() * step).max(step);
                         }
                         start.scale[drag_axis] = value;
                         scene.runtime.set_local_transform(handle, start);
@@ -444,7 +446,8 @@ fn draw_translation_gizmo(
                         let mut angle =
                             start.rotation_deg[drag_axis] + runtime.gizmo_drag_accum * 0.5;
                         if snap {
-                            angle = (angle / 15.0).round() * 15.0;
+                            let step = runtime.snap_rotate_deg.max(1.0);
+                            angle = (angle / step).round() * step;
                         }
                         start.rotation_deg[drag_axis] = angle;
                         scene.runtime.set_local_transform(handle, start);
@@ -733,7 +736,6 @@ pub fn draw_runtime_viewport_overlay(
     runtime: &mut RuntimeOverlayState,
     scene: &mut SceneState,
     selected: Option<crate::scene::runtime::EntityHandle>,
-    metrics: &super::EditorMetrics,
     actions: &mut EditorActions,
 ) {
     draw_empty_scene_canvas(ctx, scene);
@@ -957,99 +959,363 @@ pub fn draw_runtime_viewport_overlay(
                                 runtime.gizmo_mode = mode;
                             }
                         }
-                        ui.separator();
-                        let snap_lbl = if runtime.gizmo_snap {
-                            "Snap 0.5m · 15° · 0.1"
-                        } else {
-                            "Snap OFF"
-                        };
-                        if ui
-                            .selectable_label(
-                                runtime.gizmo_snap,
-                                egui::RichText::new(snap_lbl).size(11.0).color(
-                                    if runtime.gizmo_snap {
-                                        ACCENT
-                                    } else {
-                                        TEXT_MUTED
-                                    },
-                                ),
-                            )
-                            .on_hover_text("Snap: 0.5 m move, 15 deg rotate, 0.1 scale")
-                            .clicked()
-                        {
-                            runtime.gizmo_snap = !runtime.gizmo_snap;
-                        }
                     });
                 });
         });
 
-    // 1b. Compact top-right quick toggle pill (Wire / DoF / F5) + subtle FPS/ms readout
-    egui::Area::new(egui::Id::new("viewport_quick_toggles_pill"))
+    // 1b. Reference-style top-right viewport strip: [Grid | Angle | Scale] [Eye] [Cam] [Layers] [Gear]
+    let strip_bg = egui::Color32::from_rgba_unmultiplied(28, 30, 34, 225);
+    let draw_caret = |p: &egui::Painter, c: egui::Pos2, col: egui::Color32| {
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(c.x - 2.6, c.y - 1.2),
+                egui::pos2(c.x + 2.6, c.y - 1.2),
+                egui::pos2(c.x, c.y + 2.0),
+            ],
+            col,
+            egui::Stroke::NONE,
+        ));
+    };
+    egui::Area::new(egui::Id::new("viewport_top_right_toolbar"))
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::RIGHT_TOP, [-(right_offset + 90.0), top_offset])
+        .anchor(egui::Align2::RIGHT_TOP, [-right_offset, top_offset])
         .fade_in(false)
         .show(ctx, |ui| {
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                egui::Frame::NONE
-                    .fill(bg_overlay())
-                    .stroke(egui::Stroke::new(1.0, HAIRLINE))
-                    .corner_radius(egui::CornerRadius::same(RADIUS_CONTROL))
-                    .inner_margin(egui::Margin::symmetric(6, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = SPACE_XS;
-                            for (active, label, tip, id) in [
-                                (
-                                    scene.wireframe_mode,
-                                    "Wire",
-                                    "Toggle wireframe mode (F2)",
-                                    0u8,
-                                ),
-                                (scene.dof_enabled, "DoF", "Toggle depth of field (C)", 1u8),
-                                (false, "F5", "Hot-reload shaders (F5)", 2u8),
-                            ] {
-                                let fg = if active { ACCENT } else { TEXT_SECONDARY };
-                                let resp = ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(label).size(11.0).color(fg),
-                                        )
-                                        .fill(if active {
-                                            BG_HOVER
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    // Grouped Snap pill
+                    egui::Frame::NONE
+                        .fill(strip_bg)
+                        .stroke(egui::Stroke::new(1.0, HAIRLINE))
+                        .corner_radius(egui::CornerRadius::same(RADIUS_CONTROL))
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let snap_active = runtime.gizmo_snap;
+                                let s_col = if snap_active { ACCENT } else { TEXT_PRIMARY };
+                                let t_label = format!("{}", runtime.snap_translate);
+                                let r_label = format!("{}°", runtime.snap_rotate_deg);
+                                let sc_label = format!("{}", runtime.snap_scale);
+
+                                // 0: Grid / Move snap
+                                let (gr, gresp) = ui.allocate_exact_size(
+                                    egui::vec2(52.0, 22.0),
+                                    egui::Sense::click(),
+                                );
+                                let gp = ui.painter();
+                                let ic = egui::pos2(gr.left() + 7.0, gr.center().y);
+                                for (dx, dy) in [(-2.5, -2.5), (1.0, -2.5), (-2.5, 1.0), (1.0, 1.0)] {
+                                    gp.rect_filled(
+                                        egui::Rect::from_min_size(
+                                            egui::pos2(ic.x + dx, ic.y + dy),
+                                            egui::vec2(2.6, 2.6),
+                                        ),
+                                        0.4,
+                                        s_col,
+                                    );
+                                }
+                                gp.text(
+                                    egui::pos2(gr.left() + 16.0, gr.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    t_label,
+                                    egui::FontId::monospace(10.5),
+                                    s_col,
+                                );
+                                draw_caret(gp, egui::pos2(gr.right() - 5.0, gr.center().y), TEXT_MUTED);
+                                if gresp.on_hover_text("Move snap step (m)").clicked() {
+                                    runtime.viewport_popup =
+                                        if runtime.viewport_popup == Some(0) {
+                                            None
                                         } else {
-                                            egui::Color32::TRANSPARENT
-                                        })
-                                        .stroke(egui::Stroke::NONE)
-                                        .corner_radius(egui::CornerRadius::same(RADIUS_BUTTON))
-                                        .min_size(egui::vec2(0.0, 20.0)),
-                                    )
-                                    .on_hover_text(tip);
-                                if resp.clicked() {
-                                    match id {
-                                        0 => scene.wireframe_mode = !scene.wireframe_mode,
-                                        1 => scene.dof_enabled = !scene.dof_enabled,
-                                        _ => actions.reload_shaders = true,
+                                            Some(0)
+                                        };
+                                }
+
+                                // 1: Angle / Rotate snap
+                                let (ar, aresp) = ui.allocate_exact_size(
+                                    egui::vec2(54.0, 22.0),
+                                    egui::Sense::click(),
+                                );
+                                let ap = ui.painter();
+                                let ac = egui::pos2(ar.left() + 7.0, ar.center().y);
+                                let stroke = egui::Stroke::new(1.2, s_col);
+                                ap.line_segment(
+                                    [egui::pos2(ac.x - 4.0, ac.y + 3.5), egui::pos2(ac.x + 4.0, ac.y + 3.5)],
+                                    stroke,
+                                );
+                                ap.line_segment(
+                                    [egui::pos2(ac.x - 4.0, ac.y + 3.5), egui::pos2(ac.x + 2.5, ac.y - 3.5)],
+                                    stroke,
+                                );
+                                ap.text(
+                                    egui::pos2(ar.left() + 16.0, ar.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    r_label,
+                                    egui::FontId::monospace(10.5),
+                                    s_col,
+                                );
+                                draw_caret(ap, egui::pos2(ar.right() - 5.0, ar.center().y), TEXT_MUTED);
+                                if aresp.on_hover_text("Rotate snap angle (deg)").clicked() {
+                                    runtime.viewport_popup =
+                                        if runtime.viewport_popup == Some(1) {
+                                            None
+                                        } else {
+                                            Some(1)
+                                        };
+                                }
+
+                                // 2: Scale snap
+                                let (sr, sresp) = ui.allocate_exact_size(
+                                    egui::vec2(52.0, 22.0),
+                                    egui::Sense::click(),
+                                );
+                                let sp = ui.painter();
+                                let sc = egui::pos2(sr.left() + 7.0, sr.center().y);
+                                let stroke = egui::Stroke::new(1.2, s_col);
+                                sp.line_segment(
+                                    [egui::pos2(sc.x - 3.5, sc.y + 3.5), egui::pos2(sc.x + 3.5, sc.y - 3.5)],
+                                    stroke,
+                                );
+                                sp.circle_filled(egui::pos2(sc.x - 3.5, sc.y + 3.5), 1.3, s_col);
+                                sp.circle_filled(egui::pos2(sc.x + 3.5, sc.y - 3.5), 1.3, s_col);
+                                sp.text(
+                                    egui::pos2(sr.left() + 16.0, sr.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    sc_label,
+                                    egui::FontId::monospace(10.5),
+                                    s_col,
+                                );
+                                draw_caret(sp, egui::pos2(sr.right() - 5.0, sr.center().y), TEXT_MUTED);
+                                if sresp.on_hover_text("Scale snap step").clicked() {
+                                    runtime.viewport_popup =
+                                        if runtime.viewport_popup == Some(2) {
+                                            None
+                                        } else {
+                                            Some(2)
+                                        };
+                                }
+                            });
+                        });
+
+                    // 4 square icon buttons: Eye, Camera, Layers, Gear
+                    for (id, tip) in [
+                        (3u8, "Visibility / Show"),
+                        (4u8, "Camera speed & FOV"),
+                        (5u8, "Shading / Debug views"),
+                        (6u8, "Viewport settings & F5 reload"),
+                    ] {
+                        let active = runtime.viewport_popup == Some(id);
+                        let (br, bresp) = ui.allocate_exact_size(
+                            egui::vec2(26.0, 26.0),
+                            egui::Sense::click(),
+                        );
+                        let p = ui.painter();
+                        p.rect(
+                            br,
+                            egui::CornerRadius::same(RADIUS_CONTROL),
+                            if active || bresp.hovered() { BG_HOVER } else { strip_bg },
+                            egui::Stroke::new(1.0, if active { ACCENT } else { HAIRLINE }),
+                            egui::StrokeKind::Inside,
+                        );
+                        let c = br.center();
+                        let fg = if active { ACCENT } else { TEXT_PRIMARY };
+                        match id {
+                            3 => {
+                                // Eye icon
+                                p.circle_stroke(c, 3.0, egui::Stroke::new(1.2, fg));
+                                p.circle_filled(c, 1.3, fg);
+                                p.line_segment(
+                                    [egui::pos2(c.x - 6.0, c.y), egui::pos2(c.x, c.y - 4.0)],
+                                    egui::Stroke::new(1.1, fg),
+                                );
+                                p.line_segment(
+                                    [egui::pos2(c.x, c.y - 4.0), egui::pos2(c.x + 6.0, c.y)],
+                                    egui::Stroke::new(1.1, fg),
+                                );
+                                p.line_segment(
+                                    [egui::pos2(c.x - 6.0, c.y), egui::pos2(c.x, c.y + 4.0)],
+                                    egui::Stroke::new(1.1, fg),
+                                );
+                                p.line_segment(
+                                    [egui::pos2(c.x, c.y + 4.0), egui::pos2(c.x + 6.0, c.y)],
+                                    egui::Stroke::new(1.1, fg),
+                                );
+                            }
+                            4 => {
+                                // Camera icon
+                                p.rect_filled(
+                                    egui::Rect::from_center_size(
+                                        egui::pos2(c.x - 1.5, c.y),
+                                        egui::vec2(8.5, 6.2),
+                                    ),
+                                    1.2,
+                                    fg,
+                                );
+                                p.add(egui::Shape::convex_polygon(
+                                    vec![
+                                        egui::pos2(c.x + 3.0, c.y - 1.2),
+                                        egui::pos2(c.x + 6.2, c.y - 3.2),
+                                        egui::pos2(c.x + 6.2, c.y + 3.2),
+                                        egui::pos2(c.x + 3.0, c.y + 1.2),
+                                    ],
+                                    fg,
+                                    egui::Stroke::NONE,
+                                ));
+                            }
+                            5 => {
+                                // Stacked layers icon
+                                for dy in [-3.2_f32, 0.0, 3.2] {
+                                    p.add(egui::Shape::closed_line(
+                                        vec![
+                                            egui::pos2(c.x, c.y + dy - 2.0),
+                                            egui::pos2(c.x + 5.5, c.y + dy),
+                                            egui::pos2(c.x, c.y + dy + 2.0),
+                                            egui::pos2(c.x - 5.5, c.y + dy),
+                                        ],
+                                        egui::Stroke::new(1.15, fg),
+                                    ));
+                                }
+                            }
+                            _ => {
+                                // Gear icon
+                                p.circle_stroke(c, 3.6, egui::Stroke::new(1.3, fg));
+                                p.circle_filled(c, 1.4, fg);
+                                for i in 0..8 {
+                                    let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                                    p.line_segment(
+                                        [
+                                            egui::pos2(c.x + a.cos() * 4.2, c.y + a.sin() * 4.2),
+                                            egui::pos2(c.x + a.cos() * 6.0, c.y + a.sin() * 6.0),
+                                        ],
+                                        egui::Stroke::new(1.4, fg),
+                                    );
+                                }
+                            }
+                        }
+                        if bresp.on_hover_text(tip).clicked() {
+                            runtime.viewport_popup = if active { None } else { Some(id) };
+                        }
+                    }
+                });
+
+                // Popup menu directly beneath the toolbar
+                if let Some(pid) = runtime.viewport_popup {
+                    ui.add_space(4.0);
+                    egui::Frame::NONE
+                        .fill(strip_bg)
+                        .stroke(egui::Stroke::new(1.0, HAIRLINE))
+                        .corner_radius(egui::CornerRadius::same(RADIUS_CONTROL))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(170.0);
+                            match pid {
+                                0 => {
+                                    ui.label(egui::RichText::new("Move Snap").size(10.5).color(TEXT_MUTED));
+                                    if ui.selectable_label(!runtime.gizmo_snap, "OFF").clicked() {
+                                        runtime.gizmo_snap = false;
+                                        runtime.viewport_popup = None;
                                     }
+                                    for v in [0.25_f32, 0.5, 1.0, 2.0] {
+                                        let sel = runtime.gizmo_snap && (runtime.snap_translate - v).abs() < 0.001;
+                                        if ui.selectable_label(sel, format!("{v} m")).clicked() {
+                                            runtime.gizmo_snap = true;
+                                            runtime.snap_translate = v;
+                                            runtime.viewport_popup = None;
+                                        }
+                                    }
+                                }
+                                1 => {
+                                    ui.label(egui::RichText::new("Rotate Snap").size(10.5).color(TEXT_MUTED));
+                                    if ui.selectable_label(!runtime.gizmo_snap, "OFF").clicked() {
+                                        runtime.gizmo_snap = false;
+                                        runtime.viewport_popup = None;
+                                    }
+                                    for v in [5.0_f32, 15.0, 45.0, 90.0] {
+                                        let sel = runtime.gizmo_snap && (runtime.snap_rotate_deg - v).abs() < 0.01;
+                                        if ui.selectable_label(sel, format!("{v}°")).clicked() {
+                                            runtime.gizmo_snap = true;
+                                            runtime.snap_rotate_deg = v;
+                                            runtime.viewport_popup = None;
+                                        }
+                                    }
+                                }
+                                2 => {
+                                    ui.label(egui::RichText::new("Scale Snap").size(10.5).color(TEXT_MUTED));
+                                    if ui.selectable_label(!runtime.gizmo_snap, "OFF").clicked() {
+                                        runtime.gizmo_snap = false;
+                                        runtime.viewport_popup = None;
+                                    }
+                                    for v in [0.05_f32, 0.1, 0.25, 0.5] {
+                                        let sel = runtime.gizmo_snap && (runtime.snap_scale - v).abs() < 0.001;
+                                        if ui.selectable_label(sel, format!("{v}")).clicked() {
+                                            runtime.gizmo_snap = true;
+                                            runtime.snap_scale = v;
+                                            runtime.viewport_popup = None;
+                                        }
+                                    }
+                                }
+                                3 => {
+                                    ui.label(egui::RichText::new("Visibility").size(10.5).color(TEXT_MUTED));
+                                    ui.checkbox(&mut scene.show_terrain, "Terrain");
+                                    ui.checkbox(&mut scene.show_foliage, "Foliage");
+                                    ui.checkbox(&mut scene.point_lights_enabled, "Point Lights");
+                                    ui.checkbox(&mut scene.show_crosshair, "Crosshair");
+                                    ui.checkbox(&mut scene.show_hud, "HUD");
+                                }
+                                4 => {
+                                    ui.label(egui::RichText::new("Camera").size(10.5).color(TEXT_MUTED));
+                                    let is_fly = scene.camera.mode == crate::scene::camera::MovementMode::Flying;
+                                    if ui.selectable_label(is_fly, "Flight Mode").clicked() {
+                                        scene.camera.mode = crate::scene::camera::MovementMode::Flying;
+                                    }
+                                    if ui.selectable_label(!is_fly, "Walk Mode").clicked() {
+                                        scene.camera.mode = crate::scene::camera::MovementMode::Walking;
+                                    }
+                                    ui.add(egui::Slider::new(&mut scene.camera.move_speed_mps, 1.0..=200.0).text("Speed"));
+                                    let mut fov_deg = scene.camera.fov_y_rad.to_degrees();
+                                    if ui.add(egui::Slider::new(&mut fov_deg, 30.0..=110.0).text("FOV")).changed() {
+                                        scene.camera.fov_y_rad = fov_deg.to_radians();
+                                    }
+                                }
+                                5 => {
+                                    ui.label(egui::RichText::new("Shading / View").size(10.5).color(TEXT_MUTED));
+                                    use crate::scene::world::DebugViewMode;
+                                    for (dv, label) in [
+                                        (DebugViewMode::Off, "Lit (Default)"),
+                                        (DebugViewMode::Albedo, "Albedo"),
+                                        (DebugViewMode::Normal, "Normal"),
+                                        (DebugViewMode::Roughness, "Roughness"),
+                                        (DebugViewMode::Ao, "Ambient Occlusion"),
+                                        (DebugViewMode::Wear, "Wear / Erosion"),
+                                    ] {
+                                        if ui.selectable_label(scene.debug_view == dv, label).clicked() {
+                                            scene.debug_view = dv;
+                                        }
+                                    }
+                                    ui.separator();
+                                    ui.checkbox(&mut scene.wireframe_mode, "Wireframe (F2)");
+                                    ui.checkbox(&mut scene.dof_enabled, "Depth of Field (C)");
+                                }
+                                _ => {
+                                    ui.label(egui::RichText::new("Viewport").size(10.5).color(TEXT_MUTED));
+                                    if ui.button("Hot-Reload Shaders (F5)").clicked() {
+                                        actions.reload_shaders = true;
+                                        runtime.viewport_popup = None;
+                                    }
+                                    ui.checkbox(&mut runtime.live_sim, "Live Simulation");
+                                    ui.checkbox(&mut scene.orbit_auto_enabled, "Auto Sun Orbit");
                                 }
                             }
                         });
-                    });
-                ui.add_space(3.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{:3.0} FPS  {:.2} ms",
-                        metrics.fps, metrics.frame_ms
-                    ))
-                    .monospace()
-                    .size(10.5)
-                    .color(egui::Color32::from_rgba_unmultiplied(230, 230, 230, 200)),
-                );
+                }
             });
         });
 
-    // 2. Live Interactive Draggable 3D X/Y/Z Orientation Gizmo (top-right inside viewport)
+    // 2. Live Interactive Draggable 3D X/Y/Z Orientation Gizmo (below top-right strip)
     egui::Area::new(egui::Id::new("viewport_top_right_gizmo"))
-        .anchor(egui::Align2::RIGHT_TOP, [-right_offset, top_offset])
+        .anchor(egui::Align2::RIGHT_TOP, [-right_offset, top_offset + 34.0])
         .fade_in(false)
         .show(ctx, |ui| {
             let (rect, resp) =
