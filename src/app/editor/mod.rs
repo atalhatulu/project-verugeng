@@ -115,6 +115,146 @@ pub enum PlayState {
 }
 
 /// Layer 1: Fixed editor shell state (never moves or hides during runtime).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogEntry {
+    pub timestamp: String,
+    pub level: LogLevel,
+    pub category: &'static str,
+    pub message: String,
+}
+
+pub const LOG_CAPACITY: usize = 500;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClampedDockRanges {
+    pub left_min: f32,
+    pub left_max: f32,
+    pub right_min: f32,
+    pub right_max: f32,
+    pub bottom_min: f32,
+    pub bottom_max: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DockLayout {
+    pub left_width: f32,
+    pub right_width: f32,
+    pub bottom_height: f32,
+    pub left_split_ratio: f32,
+    pub top_bar_height: f32,
+    pub status_bar_height: f32,
+}
+
+impl DockLayout {
+    pub const MIN_VIEWPORT_W: f32 = 320.0;
+    pub const MIN_VIEWPORT_H: f32 = 200.0;
+    pub const LEFT_MIN: f32 = 200.0;
+    pub const LEFT_MAX: f32 = 380.0;
+    pub const RIGHT_MIN: f32 = 250.0;
+    pub const RIGHT_MAX: f32 = 440.0;
+    pub const BOTTOM_MIN: f32 = 96.0;
+    pub const BOTTOM_MAX: f32 = 360.0;
+
+    pub fn clamped_ranges(
+        &self,
+        screen_w: f32,
+        screen_h: f32,
+        left_pinned: bool,
+        right_pinned: bool,
+    ) -> ClampedDockRanges {
+        let usable_w = (screen_w - Self::MIN_VIEWPORT_W).max(0.0);
+        let (left_min, left_max, right_min, right_max) = match (left_pinned, right_pinned) {
+            (true, true) => {
+                let l_cap = (usable_w - self.right_width.clamp(Self::RIGHT_MIN, Self::RIGHT_MAX))
+                    .max(Self::LEFT_MIN.min(usable_w * 0.45));
+                let r_cap = (usable_w - self.left_width.clamp(Self::LEFT_MIN, Self::LEFT_MAX))
+                    .max(Self::RIGHT_MIN.min(usable_w * 0.55));
+                let l_max = Self::LEFT_MAX.min(l_cap).max(0.0);
+                let r_max = Self::RIGHT_MAX.min(r_cap).max(0.0);
+                let l_min = Self::LEFT_MIN.min(l_max);
+                let r_min = Self::RIGHT_MIN.min(r_max);
+                (l_min, l_max, r_min, r_max)
+            }
+            (true, false) => {
+                let l_max = Self::LEFT_MAX.min(usable_w).max(0.0);
+                (Self::LEFT_MIN.min(l_max), l_max, 0.0, Self::RIGHT_MAX)
+            }
+            (false, true) => {
+                let r_max = Self::RIGHT_MAX.min(usable_w).max(0.0);
+                (0.0, Self::LEFT_MAX, Self::RIGHT_MIN.min(r_max), r_max)
+            }
+            (false, false) => (0.0, Self::LEFT_MAX, 0.0, Self::RIGHT_MAX),
+        };
+        let usable_h =
+            (screen_h - self.top_bar_height - self.status_bar_height - Self::MIN_VIEWPORT_H)
+                .max(Self::BOTTOM_MIN);
+        let bottom_max = Self::BOTTOM_MAX.min(usable_h).max(Self::BOTTOM_MIN);
+        ClampedDockRanges {
+            left_min,
+            left_max,
+            right_min,
+            right_max,
+            bottom_min: Self::BOTTOM_MIN,
+            bottom_max,
+        }
+    }
+}
+
+impl Default for DockLayout {
+    fn default() -> Self {
+        Self {
+            left_width: 244.0,
+            right_width: 304.0,
+            bottom_height: 164.0,
+            left_split_ratio: 0.50,
+            top_bar_height: 36.0,
+            status_bar_height: 24.0,
+        }
+    }
+}
+
+fn format_log_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn classify_log_message(msg: &str) -> (LogLevel, &'static str) {
+    let lower = msg.to_ascii_lowercase();
+    let level = if lower.contains("failed") || lower.contains("error") {
+        LogLevel::Error
+    } else if lower.contains("cannot") || lower.contains("warn") {
+        LogLevel::Warn
+    } else {
+        LogLevel::Info
+    };
+    let category = if msg == "Undo" || msg == "Redo" || lower.contains("history") {
+        "History"
+    } else if lower.contains("saved")
+        || lower.contains("opened")
+        || lower.contains("added")
+        || lower.contains("removed")
+        || lower.contains("instanced")
+    {
+        "Scene"
+    } else {
+        "Editor"
+    };
+    (level, category)
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineChromeState {
     pub selected: HierarchyNode,
@@ -127,6 +267,11 @@ pub struct EngineChromeState {
     pub drawer_open: bool,
     pub drawer_pinned: bool,
     pub drawer_tab: DrawerTab,
+    pub dock: DockLayout,
+    pub log_show_info: bool,
+    pub log_show_warn: bool,
+    pub log_show_error: bool,
+    pub log_filter: String,
     pub left_pinned: bool,
     pub left_hover_open: bool,
     pub right_pinned: bool,
@@ -141,7 +286,7 @@ pub struct EngineChromeState {
     pub force_open_scene_menu: bool,
     pub tabs: Vec<SceneTab>,
     pub active_tab: usize,
-    pub logs: Vec<String>,
+    pub logs: Vec<LogEntry>,
     pub save_as_path: Option<String>,
     pub pending_close_tab: Option<usize>,
     pub last_edit_at: Option<Instant>,
@@ -158,9 +303,14 @@ impl Default for EngineChromeState {
             fs_filter: String::new(),
             fs_cache: Vec::new(),
             selected_fs_path: "res://".to_string(),
-            drawer_open: false,
-            drawer_pinned: false,
+            drawer_open: true,
+            drawer_pinned: true,
             drawer_tab: DrawerTab::Output,
+            dock: DockLayout::default(),
+            log_show_info: true,
+            log_show_warn: true,
+            log_show_error: true,
+            log_filter: String::new(),
             left_pinned: true,
             left_hover_open: false,
             right_pinned: true,
@@ -179,7 +329,12 @@ impl Default for EngineChromeState {
                 EnvironmentMode::Procedural,
             )],
             active_tab: 0,
-            logs: vec!["Ready.".to_string()],
+            logs: vec![LogEntry {
+                timestamp: format_log_timestamp(),
+                level: LogLevel::Info,
+                category: "Editor",
+                message: "Ready.".to_string(),
+            }],
             save_as_path: None,
             pending_close_tab: None,
             last_edit_at: None,
@@ -431,11 +586,46 @@ fn scene_name_from_path(path: &str) -> Option<String> {
 
 impl EngineChromeState {
     pub fn push_log(&mut self, msg: impl Into<String>) {
-        self.logs.push(msg.into());
-        if self.logs.len() > 32 {
-            let overflow = self.logs.len() - 32;
+        let message = msg.into();
+        let (level, category) = classify_log_message(&message);
+        self.push_log_entry(level, category, message);
+    }
+
+    pub fn push_log_entry(
+        &mut self,
+        level: LogLevel,
+        category: &'static str,
+        msg: impl Into<String>,
+    ) {
+        self.logs.push(LogEntry {
+            timestamp: format_log_timestamp(),
+            level,
+            category,
+            message: msg.into(),
+        });
+        if self.logs.len() > LOG_CAPACITY {
+            let overflow = self.logs.len() - LOG_CAPACITY;
             self.logs.drain(0..overflow);
         }
+    }
+
+    pub fn log_counts(&self) -> (usize, usize, usize) {
+        let (mut info, mut warn, mut error) = (0, 0, 0);
+        for entry in &self.logs {
+            match entry.level {
+                LogLevel::Info => info += 1,
+                LogLevel::Warn => warn += 1,
+                LogLevel::Error => error += 1,
+            }
+        }
+        (info, warn, error)
+    }
+
+    pub fn last_status_message(&self) -> &str {
+        self.logs
+            .last()
+            .map(|e| e.message.as_str())
+            .unwrap_or("Ready.")
     }
 
     pub fn active_tab(&self) -> Option<&SceneTab> {
@@ -1456,10 +1646,14 @@ pub fn draw_editor_ui(
     }
 
     handle_shortcuts(&ctx, editor, scene);
+    let top_before = ui.available_rect_before_wrap().top();
     top_bar::draw_top_bar(ui, editor, scene, metrics, &mut actions);
-    bottom_panel::draw_bottom_panel(ui, editor, scene, metrics);
+    let measured_top_h = (ui.available_rect_before_wrap().top() - top_before).max(24.0);
+    editor.chrome.dock.top_bar_height = measured_top_h;
+    bottom_panel::draw_status_bar(ui, editor, scene, metrics);
     left_panel::draw_left_panel(ui, editor, scene);
     inspector::draw_inspector_panel(ui, editor, scene, metrics);
+    bottom_panel::draw_bottom_drawer(ui, editor, scene, metrics);
     let vp_rect = ui.available_rect_before_wrap();
     let vp_rect = if vp_rect.width() >= 20.0 && vp_rect.height() >= 20.0 {
         vp_rect
@@ -1524,6 +1718,44 @@ mod tests {
             per_capture < std::time::Duration::from_millis(20),
             "document snapshot became far too slow: {per_capture:?}"
         );
+    }
+
+    #[test]
+    fn dock_layout_clamps_panels_to_preserve_min_viewport() {
+        let dock = DockLayout::default();
+        let wide = dock.clamped_ranges(1920.0, 1080.0, true, true);
+        assert!(wide.left_max >= wide.left_min);
+        assert!(wide.right_max >= wide.right_min);
+        assert!(wide.bottom_max >= wide.bottom_min);
+        assert!(1920.0 - wide.left_min - wide.right_min >= DockLayout::MIN_VIEWPORT_W);
+        assert!(
+            1080.0 - dock.top_bar_height - dock.status_bar_height - wide.bottom_max
+                >= DockLayout::MIN_VIEWPORT_H
+        );
+
+        let narrow = dock.clamped_ranges(900.0, 600.0, true, true);
+        assert!(900.0 - narrow.left_min - narrow.right_min >= DockLayout::MIN_VIEWPORT_W - 0.1);
+        assert!(narrow.bottom_max >= narrow.bottom_min);
+    }
+
+    #[test]
+    fn structured_log_entries_classify_and_count_levels() {
+        let mut chrome = EngineChromeState::default();
+        chrome.logs.clear();
+        chrome.push_log("Saved res://assets/scenes/terrain.scene.ron");
+        chrome.push_log("Undo");
+        chrome.push_log("Nodes inside a prefab cannot be duplicated on their own.");
+        chrome.push_log("Save failed: disk full");
+        assert_eq!(chrome.log_counts(), (2, 1, 1));
+        assert_eq!(chrome.logs[0].category, "Scene");
+        assert_eq!(chrome.logs[1].category, "History");
+        assert_eq!(chrome.logs[2].level, LogLevel::Warn);
+        assert_eq!(chrome.logs[3].level, LogLevel::Error);
+
+        for i in 0..LOG_CAPACITY + 20 {
+            chrome.push_log(format!("entry {i}"));
+        }
+        assert_eq!(chrome.logs.len(), LOG_CAPACITY);
     }
 
     #[test]
@@ -1820,6 +2052,7 @@ mod tests {
                 .logs
                 .last()
                 .unwrap()
+                .message
                 .contains("prefab instance"),
             "log must explain why nothing was deleted"
         );

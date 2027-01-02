@@ -85,11 +85,24 @@ pub fn draw_inspector_panel(
     scene: &mut SceneState,
     _metrics: &EditorMetrics,
 ) {
+    let ctx = ui.ctx().clone();
+    let screen = ctx.content_rect();
+    let ranges = editor.chrome.dock.clamped_ranges(
+        screen.width(),
+        screen.height(),
+        editor.chrome.left_pinned,
+        editor.chrome.right_pinned,
+    );
     if editor.chrome.right_pinned {
-        egui::Panel::right("verugeng_inspector")
+        let default_w = editor
+            .chrome
+            .dock
+            .right_width
+            .clamp(ranges.right_min, ranges.right_max);
+        let panel_resp = egui::Panel::right("verugeng_inspector")
             .resizable(true)
-            .default_size(304.0)
-            .size_range(260.0..=420.0)
+            .default_size(default_w)
+            .size_range(ranges.right_min..=ranges.right_max)
             .frame(
                 egui::Frame::NONE
                     .fill(BG_CANVAS)
@@ -99,42 +112,48 @@ pub fn draw_inspector_panel(
                 let inner_h = ui.available_height();
                 draw_inspector_contents(ui, editor, scene, inner_h);
             });
+        let live_w = panel_resp.response.rect.width();
+        if live_w > 0.0 {
+            editor.chrome.dock.right_width = live_w;
+        }
         return;
     }
 
-    let ctx = ui.ctx().clone();
-    let screen = ctx.content_rect();
+    let top_y = screen.top() + editor.chrome.dock.top_bar_height;
+    let status_h = editor.chrome.dock.status_bar_height;
+    let overlay_w = editor
+        .chrome
+        .dock
+        .right_width
+        .clamp(ranges.right_min, ranges.right_max);
     let (hover_pos, any_down) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down()));
     if !editor.chrome.right_hover_open {
         if let Some(p) = hover_pos
             && p.x >= screen.right() - 14.0
-            && p.y > screen.top() + 36.0
+            && p.y > top_y
+            && p.y < screen.bottom() - status_h
         {
             editor.chrome.right_hover_open = true;
         }
     } else if !any_down
         && !ctx.egui_wants_keyboard_input()
-        && hover_pos.is_none_or(|p| p.x < screen.right() - 320.0)
+        && hover_pos.is_none_or(|p| p.x < screen.right() - overlay_w - 16.0)
     {
         editor.chrome.right_hover_open = false;
     }
 
     if editor.chrome.right_hover_open {
-        let bottom_h = if editor.chrome.drawer_open {
-            136.0
-        } else {
-            26.0
-        };
-        let h = (screen.height() - 36.0 - bottom_h).max(160.0);
+        let h = (screen.height() - editor.chrome.dock.top_bar_height - status_h).max(160.0);
         egui::Area::new(egui::Id::new("inspector_autohide_overlay"))
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(screen.right() - 304.0, screen.top() + 36.0))
+            .fixed_pos(egui::pos2(screen.right() - overlay_w, top_y))
             .show(&ctx, |ui| {
                 egui::Frame::NONE
                     .fill(BG_CANVAS)
                     .inner_margin(egui::Margin::same(SPACE_XS as i8))
                     .show(ui, |ui| {
-                        ui.set_width(296.0);
+                        let inner_w = (overlay_w - SPACE_XS * 2.0).max(180.0);
+                        ui.set_width(inner_w);
                         ui.set_min_height(h - SPACE_XS * 2.0);
                         ui.set_max_height(h - SPACE_XS * 2.0);
                         draw_inspector_contents(ui, editor, scene, h - SPACE_XS * 2.0);

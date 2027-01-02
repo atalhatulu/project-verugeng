@@ -180,12 +180,7 @@ fn draw_left_panel_contents(
     total_h: f32,
 ) {
     let splitter_h = 8.0;
-    let split_id = egui::Id::new("left_panel_scene_fs_split");
-    let mut ratio = ui
-        .ctx()
-        .data(|d| d.get_temp::<f32>(split_id))
-        .unwrap_or(0.50)
-        .clamp(0.22, 0.78);
+    let mut ratio = editor.chrome.dock.left_split_ratio.clamp(0.22, 0.78);
     let avail_for_boxes = (total_h - splitter_h).max(240.0);
     let scene_h = (avail_for_boxes * ratio).clamp(130.0, avail_for_boxes - 110.0);
     let fs_h = (avail_for_boxes - scene_h).max(110.0);
@@ -264,7 +259,7 @@ fn draw_left_panel_contents(
     }
     if sresp.dragged() {
         ratio = ((scene_h + sresp.drag_delta().y) / avail_for_boxes).clamp(0.22, 0.78);
-        ui.ctx().data_mut(|d| d.insert_temp(split_id, ratio));
+        editor.chrome.dock.left_split_ratio = ratio;
     }
     let bar_col = if sresp.dragged() {
         ACCENT
@@ -334,11 +329,24 @@ fn draw_left_panel_contents(
 }
 
 pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut SceneState) {
+    let ctx = ui.ctx().clone();
+    let screen = ctx.content_rect();
+    let ranges = editor.chrome.dock.clamped_ranges(
+        screen.width(),
+        screen.height(),
+        editor.chrome.left_pinned,
+        editor.chrome.right_pinned,
+    );
     if editor.chrome.left_pinned {
+        let default_w = editor
+            .chrome
+            .dock
+            .left_width
+            .clamp(ranges.left_min, ranges.left_max);
         let panel_resp = egui::Panel::left("verugeng_left_panel")
             .resizable(true)
-            .default_size(244.0)
-            .size_range(210.0..=360.0)
+            .default_size(default_w)
+            .size_range(ranges.left_min..=ranges.left_max)
             .frame(
                 egui::Frame::NONE
                     .fill(BG_CANVAS)
@@ -348,51 +356,54 @@ pub fn draw_left_panel(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut 
                 let total_h = ui.available_height();
                 draw_left_panel_contents(ui, editor, scene, total_h);
             });
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(
-                egui::Id::new("left_panel_live_w"),
-                panel_resp.response.rect.width(),
-            );
+        let live_w = panel_resp.response.rect.width();
+        if live_w > 0.0 {
+            editor.chrome.dock.left_width = live_w;
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("left_panel_live_w"), live_w);
         });
         return;
     }
 
-    let ctx = ui.ctx().clone();
     ctx.data_mut(|d| {
         d.insert_temp(egui::Id::new("left_panel_live_w"), 0.0_f32);
     });
-    let screen = ctx.content_rect();
+    let top_y = screen.top() + editor.chrome.dock.top_bar_height;
+    let status_h = editor.chrome.dock.status_bar_height;
+    let overlay_w = editor
+        .chrome
+        .dock
+        .left_width
+        .clamp(ranges.left_min, ranges.left_max);
     let (hover_pos, any_down) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down()));
     if !editor.chrome.left_hover_open {
         if let Some(p) = hover_pos
             && p.x <= screen.left() + 14.0
-            && p.y > screen.top() + 36.0
+            && p.y > top_y
+            && p.y < screen.bottom() - status_h
         {
             editor.chrome.left_hover_open = true;
         }
     } else if !any_down
         && !editor.chrome.add_node_menu_open
-        && hover_pos.is_none_or(|p| p.x > screen.left() + 260.0)
+        && hover_pos.is_none_or(|p| p.x > screen.left() + overlay_w + 16.0)
     {
         editor.chrome.left_hover_open = false;
     }
 
     if editor.chrome.left_hover_open {
-        let bottom_h = if editor.chrome.drawer_open {
-            136.0
-        } else {
-            26.0
-        };
-        let h = (screen.height() - 36.0 - bottom_h).max(160.0);
+        let h = (screen.height() - editor.chrome.dock.top_bar_height - status_h).max(160.0);
         egui::Area::new(egui::Id::new("left_panel_autohide_overlay"))
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(screen.left(), screen.top() + 36.0))
+            .fixed_pos(egui::pos2(screen.left(), top_y))
             .show(&ctx, |ui| {
                 egui::Frame::NONE
                     .fill(BG_CANVAS)
                     .inner_margin(egui::Margin::same(SPACE_XS as i8))
                     .show(ui, |ui| {
-                        ui.set_width(236.0);
+                        let inner_w = (overlay_w - SPACE_XS * 2.0).max(160.0);
+                        ui.set_width(inner_w);
                         ui.set_min_height(h - SPACE_XS * 2.0);
                         ui.set_max_height(h - SPACE_XS * 2.0);
                         draw_left_panel_contents(ui, editor, scene, h - SPACE_XS * 2.0);
