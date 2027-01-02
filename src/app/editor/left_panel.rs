@@ -9,7 +9,9 @@ use super::theme::{
     ACCENT, BG_CANVAS, BG_PANEL, RADIUS_PANEL, SPACE_SM, SPACE_XS, TEXT_MUTED, TEXT_ON_ACCENT,
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use super::widgets::{action_button, draw_fs_icon, draw_node_icon, filter_input, pin_button};
+use super::widgets::{
+    action_button, draw_fs_file_icon, draw_node_icon, filter_input, pin_button,
+};
 use super::{EditorState, FsEntry, HierarchyNode, focus_camera_on_entity};
 
 pub fn scan_dir(path: &Path, depth: usize, max_depth: usize) -> Option<FsEntry> {
@@ -116,9 +118,10 @@ fn draw_fs_tree(
             let is_scene = entry.name.ends_with(".scene.ron");
             let resp = ui.horizontal(|ui| {
                 let (ir, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                draw_fs_icon(
+                draw_fs_file_icon(
                     ui.painter(),
                     ir.center(),
+                    &entry.name,
                     false,
                     if is_sel {
                         ACCENT
@@ -128,18 +131,47 @@ fn draw_fs_tree(
                         TEXT_MUTED
                     },
                 );
-                ui.selectable_label(
-                    is_sel,
-                    egui::RichText::new(&entry.name)
-                        .size(11.0)
-                        .color(if is_sel {
-                            TEXT_ON_ACCENT
-                        } else if is_scene {
-                            TEXT_PRIMARY
-                        } else {
-                            TEXT_SECONDARY
-                        }),
-                )
+                let label_job = {
+                    let mut job = egui::text::LayoutJob::default();
+                    let stem_col = if is_sel {
+                        TEXT_ON_ACCENT
+                    } else if is_scene {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    let ext_col = if is_sel {
+                        TEXT_ON_ACCENT
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(130, 136, 148, 175)
+                    };
+                    let font = egui::FontId::proportional(11.0);
+                    let split = entry
+                        .name
+                        .strip_suffix(".scene.ron")
+                        .map(|s| (s, ".scene.ron"))
+                        .or_else(|| {
+                            entry.name.rsplit_once('.').and_then(|(s, _)| {
+                                if s.is_empty() {
+                                    None
+                                } else {
+                                    Some((s, &entry.name[s.len()..]))
+                                }
+                            })
+                        });
+                    if let Some((stem, ext)) = split {
+                        job.append(
+                            stem,
+                            0.0,
+                            egui::TextFormat::simple(font.clone(), stem_col),
+                        );
+                        job.append(ext, 0.0, egui::TextFormat::simple(font, ext_col));
+                    } else {
+                        job.append(&entry.name, 0.0, egui::TextFormat::simple(font, stem_col));
+                    }
+                    job
+                };
+                ui.selectable_label(is_sel, label_job)
             });
             if resp.inner.clicked() {
                 *selected_path = res_path;
@@ -239,8 +271,96 @@ fn draw_left_panel_contents(
                                 .color(TEXT_MUTED),
                         );
                     } else {
+                        let mut env_nodes = Vec::new();
+                        let mut world_nodes = Vec::new();
+                        let mut light_nodes = Vec::new();
                         for root in roots {
-                            draw_runtime_node_tree(ui, editor, scene, root, &q, 0);
+                            let idx = root.index as usize;
+                            if scene.runtime.lights.get(idx).is_some_and(|l| l.is_some()) {
+                                light_nodes.push(root);
+                            } else if matches!(
+                                scene.runtime.features.get(idx).copied().flatten(),
+                                Some(
+                                    SceneFeature::SunAndSky
+                                        | SceneFeature::Clouds
+                                        | SceneFeature::VolumetricFog
+                                        | SceneFeature::Water
+                                )
+                            ) {
+                                env_nodes.push(root);
+                            } else {
+                                world_nodes.push(root);
+                            }
+                        }
+                        for (group_name, nodes) in [
+                            ("Environment", env_nodes),
+                            ("World", world_nodes),
+                            ("Lights", light_nodes),
+                        ] {
+                            let matching_count = nodes
+                                .iter()
+                                .filter(|&&h| node_matches_filter(scene, h, &q, 0))
+                                .count();
+                            if nodes.is_empty() || (!q.is_empty() && matching_count == 0) {
+                                continue;
+                            }
+                            let g_id = egui::Id::new(("scene_group_expand", group_name));
+                            let mut expanded = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<bool>(g_id))
+                                .unwrap_or(true);
+                            let hresp = ui
+                                .horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let (cr, _) = ui.allocate_exact_size(
+                                        egui::vec2(10.0, 14.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let c = cr.center();
+                                    let cs = egui::Stroke::new(1.2, TEXT_MUTED);
+                                    if expanded {
+                                        ui.painter().line_segment(
+                                            [egui::pos2(c.x - 3.0, c.y - 1.5), egui::pos2(c.x, c.y + 2.0)],
+                                            cs,
+                                        );
+                                        ui.painter().line_segment(
+                                            [egui::pos2(c.x, c.y + 2.0), egui::pos2(c.x + 3.0, c.y - 1.5)],
+                                            cs,
+                                        );
+                                    } else {
+                                        ui.painter().line_segment(
+                                            [egui::pos2(c.x - 1.5, c.y - 3.0), egui::pos2(c.x + 2.0, c.y)],
+                                            cs,
+                                        );
+                                        ui.painter().line_segment(
+                                            [egui::pos2(c.x + 2.0, c.y), egui::pos2(c.x - 1.5, c.y + 3.0)],
+                                            cs,
+                                        );
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(group_name)
+                                            .strong()
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!("({})", nodes.len()))
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if hresp.clicked() {
+                                expanded = !expanded;
+                                ui.ctx().data_mut(|d| d.insert_temp(g_id, expanded));
+                            }
+                            if expanded || !q.is_empty() {
+                                for root in nodes {
+                                    draw_runtime_node_tree(ui, editor, scene, root, &q, 1);
+                                }
+                            }
                         }
                     }
                     let rem = ui.available_size();
@@ -576,7 +696,7 @@ fn draw_runtime_node_tree(
             } else if lresp.hovered() {
                 TEXT_PRIMARY
             } else {
-                egui::Color32::from_rgba_unmultiplied(150, 155, 165, 110)
+                egui::Color32::from_rgba_unmultiplied(195, 200, 210, 190)
             };
             let lc = lr.center();
             let lp = ui.painter();

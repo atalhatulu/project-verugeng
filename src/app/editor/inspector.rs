@@ -69,17 +69,13 @@ fn draw_inspector_contents(
                 draw_entity_inspector(ui, editor, scene, h);
             } else {
                 editor.chrome.selected_entity = None;
-                ui.add_space(SPACE_SM);
                 ui.label(
-                    egui::RichText::new("No node selected.")
-                        .size(11.5)
-                        .color(TEXT_SECONDARY),
-                );
-                ui.label(
-                    egui::RichText::new("Click a node in the Scene tree or viewport.")
+                    egui::RichText::new("Scene Settings")
                         .size(10.5)
                         .color(TEXT_MUTED),
                 );
+                ui.add_space(SPACE_XS);
+                draw_scene_environment(ui, editor, scene);
             }
         });
 }
@@ -693,7 +689,6 @@ fn draw_water_card(ui: &mut egui::Ui, scene: &mut SceneState, id: &str) {
     });
 }
 
-#[allow(dead_code)]
 fn draw_scene_environment(ui: &mut egui::Ui, editor: &mut EditorState, scene: &mut SceneState) {
     egui::ScrollArea::vertical()
         .id_salt("scene_env_scroll")

@@ -745,77 +745,100 @@ pub fn draw_runtime_viewport_overlay(
     let right_offset = (ctx.content_rect().right() - vp_rect.right()).max(0.0) + SPACE_SM;
     let top_offset = vp_rect.top() + SPACE_SM;
 
-    // 0. Subtle translucent top-center Live / Frozen toggle pill for the 3D viewport
+    // 0. Two-part segmented [ || Frozen | > Live ] switch at top-center of viewport
     let vp_center_x = vp_rect.center().x;
-    let pill_w = 88.0;
+    let seg_w = 74.0;
+    let pill_w = seg_w * 2.0 + 4.0;
     egui::Area::new(egui::Id::new("viewport_live_sim_pill"))
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(vp_center_x - pill_w * 0.5, top_offset))
         .fade_in(false)
         .show(ctx, |ui| {
-            let (rect, resp) =
-                ui.allocate_exact_size(egui::vec2(pill_w, HEIGHT_BAR_BTN), egui::Sense::click());
             let active = runtime.live_sim || runtime.play_state == super::PlayState::Playing;
-            let bg = if active {
-                egui::Color32::from_rgba_unmultiplied(36, 46, 40, 175)
-            } else if resp.hovered() {
-                egui::Color32::from_rgba_unmultiplied(34, 36, 42, 185)
-            } else {
-                egui::Color32::from_rgba_unmultiplied(18, 20, 24, 145)
-            };
-            let stroke = if active {
-                egui::Stroke::new(1.0, ACCENT)
-            } else {
+            let (outer, _) =
+                ui.allocate_exact_size(egui::vec2(pill_w, HEIGHT_BAR_BTN), egui::Sense::hover());
+            let p = ui.painter();
+            p.rect(
+                outer,
+                egui::CornerRadius::same(12),
+                egui::Color32::from_rgba_unmultiplied(18, 20, 24, 185),
                 egui::Stroke::new(
                     1.0,
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 34),
-                )
-            };
-            ui.painter().rect(
-                rect,
-                egui::CornerRadius::same(12),
-                bg,
-                stroke,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                ),
                 egui::StrokeKind::Inside,
             );
-            let icon_c = egui::pos2(rect.left() + 18.0, rect.center().y);
-            let icon_col = if active { ACCENT } else { TEXT_PRIMARY };
-            if active {
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(icon_c.x - 3.0, icon_c.y - 4.5),
-                        egui::pos2(icon_c.x - 3.0, icon_c.y + 4.5),
-                    ],
-                    egui::Stroke::new(2.0, icon_col),
-                );
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(icon_c.x + 3.0, icon_c.y - 4.5),
-                        egui::pos2(icon_c.x + 3.0, icon_c.y + 4.5),
-                    ],
-                    egui::Stroke::new(2.0, icon_col),
+            let left_r = egui::Rect::from_min_size(
+                egui::pos2(outer.left() + 2.0, outer.top() + 2.0),
+                egui::vec2(seg_w, outer.height() - 4.0),
+            );
+            let right_r = egui::Rect::from_min_size(
+                egui::pos2(left_r.right(), outer.top() + 2.0),
+                egui::vec2(seg_w, outer.height() - 4.0),
+            );
+            let left_resp = ui
+                .interact(left_r, egui::Id::new("vp_mode_frozen"), egui::Sense::click())
+                .on_hover_text("Editor paused — simulation & day-night cycle frozen");
+            let right_resp = ui
+                .interact(right_r, egui::Id::new("vp_mode_live"), egui::Sense::click())
+                .on_hover_text("Simulate live in editor — physics, wind & time run continuously");
+
+            if !active {
+                p.rect_filled(
+                    left_r,
+                    egui::CornerRadius::same(10),
+                    egui::Color32::from_rgba_unmultiplied(50, 52, 58, 220),
                 );
             } else {
-                ui.painter().add(egui::Shape::convex_polygon(
-                    vec![
-                        egui::pos2(icon_c.x - 3.5, icon_c.y - 5.0),
-                        egui::pos2(icon_c.x - 3.5, icon_c.y + 5.0),
-                        egui::pos2(icon_c.x + 5.0, icon_c.y),
-                    ],
-                    icon_col,
-                    egui::Stroke::NONE,
-                ));
+                p.rect_filled(
+                    right_r,
+                    egui::CornerRadius::same(10),
+                    egui::Color32::from_rgba_unmultiplied(44, 54, 42, 225),
+                );
             }
-            let label = if active { "Live" } else { "Frozen" };
-            ui.painter().text(
-                egui::pos2(rect.left() + 31.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                label,
-                egui::FontId::proportional(11.5),
-                if active { ACCENT } else { TEXT_PRIMARY },
+
+            let lc = egui::pos2(left_r.left() + 14.0, left_r.center().y);
+            let l_col = if !active { ACCENT } else { TEXT_SECONDARY };
+            p.line_segment(
+                [egui::pos2(lc.x - 2.5, lc.y - 4.0), egui::pos2(lc.x - 2.5, lc.y + 4.0)],
+                egui::Stroke::new(1.8, l_col),
             );
-            if resp.clicked() {
-                runtime.live_sim = !runtime.live_sim;
+            p.line_segment(
+                [egui::pos2(lc.x + 2.5, lc.y - 4.0), egui::pos2(lc.x + 2.5, lc.y + 4.0)],
+                egui::Stroke::new(1.8, l_col),
+            );
+            p.text(
+                egui::pos2(left_r.left() + 24.0, left_r.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Frozen",
+                egui::FontId::proportional(11.0),
+                l_col,
+            );
+
+            let rc = egui::pos2(right_r.left() + 16.0, right_r.center().y);
+            let r_col = if active { ACCENT } else { TEXT_SECONDARY };
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(rc.x - 3.0, rc.y - 4.5),
+                    egui::pos2(rc.x - 3.0, rc.y + 4.5),
+                    egui::pos2(rc.x + 4.5, rc.y),
+                ],
+                r_col,
+                egui::Stroke::NONE,
+            ));
+            p.text(
+                egui::pos2(right_r.left() + 26.0, right_r.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Live",
+                egui::FontId::proportional(11.0),
+                r_col,
+            );
+
+            if left_resp.clicked() {
+                runtime.live_sim = false;
+            }
+            if right_resp.clicked() {
+                runtime.live_sim = true;
             }
         });
 

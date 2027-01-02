@@ -125,8 +125,21 @@ pub fn draw_node_icon(
             );
         }
         HierarchyNode::PointLights => {
-            p.circle_stroke(center, 3.4, stroke);
-            p.circle_filled(center, 1.4, color);
+            // Lightbulb icon (distinct from the visibility eye icon).
+            let bulb_c = center + egui::vec2(0.0, -1.2);
+            p.circle_stroke(bulb_c, 2.9, stroke);
+            p.line_segment(
+                [center + egui::vec2(-1.6, 2.4), center + egui::vec2(1.6, 2.4)],
+                stroke,
+            );
+            p.line_segment(
+                [center + egui::vec2(-1.1, 4.0), center + egui::vec2(1.1, 4.0)],
+                stroke,
+            );
+            for (dx, dy) in [(0.0_f32, -5.4), (-4.5, -2.5), (4.5, -2.5)] {
+                let d = egui::vec2(dx, dy).normalized();
+                p.line_segment([bulb_c + d * 3.8, bulb_c + d * 5.0], egui::Stroke::new(1.0, color));
+            }
         }
         HierarchyNode::Camera => {
             p.rect_stroke(
@@ -172,6 +185,86 @@ pub fn draw_node_icon(
             );
             p.circle_filled(center, 1.5, color);
         }
+    }
+}
+
+/// Small vector icon for FileSystem folders and files, differentiated by extension.
+pub fn draw_fs_file_icon(
+    p: &egui::Painter,
+    center: egui::Pos2,
+    name: &str,
+    is_dir: bool,
+    base_color: egui::Color32,
+) {
+    if is_dir {
+        draw_fs_icon(p, center, true, base_color);
+        return;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".scene.ron") || lower.ends_with(".ron") {
+        let col = egui::Color32::from_rgb(0xE8, 0xB8, 0x4B);
+        p.add(egui::Shape::closed_line(
+            vec![
+                center + egui::vec2(0.0, -4.4),
+                center + egui::vec2(4.2, -1.6),
+                center + egui::vec2(4.2, 2.4),
+                center + egui::vec2(0.0, 4.4),
+                center + egui::vec2(-4.2, 2.4),
+                center + egui::vec2(-4.2, -1.6),
+            ],
+            egui::Stroke::new(1.15, col),
+        ));
+        p.circle_filled(center, 1.1, col);
+    } else if lower.ends_with(".glsl")
+        || lower.ends_with(".comp")
+        || lower.ends_with(".vert")
+        || lower.ends_with(".frag")
+        || lower.ends_with(".variants")
+    {
+        let col = egui::Color32::from_rgb(0x6C, 0xB4, 0xEE);
+        let s = egui::Stroke::new(1.15, col);
+        p.line_segment([center + egui::vec2(-1.4, -3.0), center + egui::vec2(-4.2, 0.0)], s);
+        p.line_segment([center + egui::vec2(-4.2, 0.0), center + egui::vec2(-1.4, 3.0)], s);
+        p.line_segment([center + egui::vec2(1.4, -3.0), center + egui::vec2(4.2, 0.0)], s);
+        p.line_segment([center + egui::vec2(4.2, 0.0), center + egui::vec2(1.4, 3.0)], s);
+    } else if lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".tga")
+    {
+        let col = egui::Color32::from_rgb(0x7C, 0xC4, 0x7F);
+        p.rect_stroke(
+            egui::Rect::from_center_size(center, egui::vec2(8.4, 7.2)),
+            0.8,
+            egui::Stroke::new(1.1, col),
+            egui::StrokeKind::Inside,
+        );
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                center + egui::vec2(-3.0, 2.5),
+                center + egui::vec2(-0.6, -0.5),
+                center + egui::vec2(2.8, 2.5),
+            ],
+            col,
+            egui::Stroke::NONE,
+        ));
+    } else if lower.ends_with(".gltf") || lower.ends_with(".glb") {
+        let col = egui::Color32::from_rgb(0xB4, 0x8E, 0xAD);
+        p.add(egui::Shape::closed_line(
+            vec![
+                center + egui::vec2(0.0, -4.2),
+                center + egui::vec2(4.2, 3.2),
+                center + egui::vec2(-4.2, 3.2),
+            ],
+            egui::Stroke::new(1.15, col),
+        ));
+    } else if lower.ends_with(".ttf") || lower.ends_with(".otf") {
+        let s = egui::Stroke::new(1.15, base_color);
+        p.line_segment([center + egui::vec2(-3.2, 3.8), center + egui::vec2(0.0, -3.8)], s);
+        p.line_segment([center + egui::vec2(0.0, -3.8), center + egui::vec2(3.2, 3.8)], s);
+        p.line_segment([center + egui::vec2(-1.8, 1.0), center + egui::vec2(1.8, 1.0)], s);
+    } else {
+        draw_fs_icon(p, center, false, base_color);
     }
 }
 
