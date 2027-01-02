@@ -15,6 +15,7 @@ use crate::app::input::{InputState, KeyAction};
 use crate::core::clock::FixedStepClock;
 use crate::core::config::EngineConfig;
 use crate::core::error::EngineError;
+use crate::core::frame_arena::FrameArena;
 use crate::gfx::gpu_types::FrameUniforms;
 use crate::gfx::vulkan::hud::{CrosshairMode, HudLabel, HudMenuItem, HudMetrics};
 use crate::gfx::vulkan::{EguiFrameData, ScreenshotTarget, VulkanRenderer};
@@ -270,6 +271,7 @@ pub fn run_windowed(
         fps_frames: 0,
         smoothed_fps: 60.0,
         cpu_spans: Vec::new(),
+        frame_arena: FrameArena::new(),
         smoothed_frame_ms: 16.67,
         total_frames: 0,
         resize_smoke: std::env::var("VERUGENG_RESIZE_SMOKE").is_ok_and(|v| v == "1"),
@@ -338,6 +340,9 @@ struct VerugengApp {
     smoothed_fps: f32,
     /// CPU scopes drained from the previous frame (see `crate::core::profile`).
     cpu_spans: Vec<(&'static str, u32, f64)>,
+    /// Per-frame CPU scratch, rewound once per frame instead of hitting the heap (see
+    /// [`crate::core::frame_arena`]).
+    frame_arena: FrameArena,
     smoothed_frame_ms: f32,
     total_frames: u32,
     /// `VERUGENG_RESIZE_SMOKE=1`: the smoke harness resizes once and restores, so the
@@ -396,6 +401,14 @@ impl VerugengApp {
             log::info!(
                 "CPU frame spans (ms): {}",
                 crate::core::profile::format_spans(&self.cpu_spans)
+            );
+            let arena_stats = self.frame_arena.stats();
+            log::info!(
+                "frame arena: capacity={} high_water={} bytes_last_frame={} frames={}",
+                arena_stats.capacity,
+                arena_stats.high_water,
+                arena_stats.bytes_allocated,
+                arena_stats.frames
             );
             log::info!(
                 "GPU pass timings (ms): sky={:.2} shadow={:.2} terrain={:.2} aof={:.2} clouds={:.2} water={:.2} foliage={:.2} (setup={:.2} draw={:.2}) post={:.2} total={:.2}",
@@ -1110,8 +1123,13 @@ impl ApplicationHandler for VerugengApp {
                         return;
                     }
 
+                    // One frame's worth of scratch: rewind the bump cursor (keeps the
+                    // backing store, so steady-state frames do no heap work).
+                    self.frame_arena.reset();
                     let (vram_used_mib, vram_budget_mib) = renderer.vram_summary_mib();
-                    let status = renderer.shader_status.clone();
+                    // Was `renderer.shader_status.clone()` — a per-frame heap String for a
+                    // 2–7 byte status label. Now a copy into the frame arena.
+                    let status = self.frame_arena.alloc_str(&renderer.shader_status);
                     let asset_tris = renderer.foliage_asset_tris();
                     let tri_strs = [
                         format!("{} TRIS", asset_tris[0]),
@@ -1210,7 +1228,7 @@ impl ApplicationHandler for VerugengApp {
                         time_speed: self.scene.time_speed_multiplier(),
                         vram_used_mib,
                         vram_budget_mib,
-                        shader_status: &status,
+                        shader_status: status,
                         wireframe: self.scene.wireframe_mode,
                         show_telemetry: self.scene.show_hud && !self.editor.editor_mode,
                         show_crosshair: self.scene.show_crosshair && !self.editor.editor_mode,
