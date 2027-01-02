@@ -11,6 +11,7 @@ use super::asset::{
     ComponentData, EntityDef, EnvironmentSection, OverrideValue, PrimitiveKind, SceneAsset,
     TerrainSection, TransformData,
 };
+use crate::core::reflect::Reflect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EntityHandle {
@@ -193,11 +194,14 @@ pub struct DoorState {
     pub open: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Reflect)]
 pub struct PointLightState {
     pub color: [f32; 3],
     pub intensity: f32,
     pub radius: f32,
+    /// Height above the ground plane; `Option<f32>` is outside the current `FieldValue`
+    /// vocabulary (f32/bool/Vec3/String), so it is not exposed to reflection yet.
+    #[reflect(skip)]
     pub ground_offset_y: Option<f32>,
 }
 
@@ -1466,6 +1470,51 @@ fn format_pid(pid: &PersistentId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn point_light_reflect_round_trips_and_skips_option() {
+        use crate::core::reflect::{FieldDesc, FieldKind, FieldValue};
+        assert_eq!(
+            PointLightState::fields(),
+            &[
+                FieldDesc::new("color", FieldKind::Vec3),
+                FieldDesc::new("intensity", FieldKind::F32),
+                FieldDesc::new("radius", FieldKind::F32),
+            ],
+            "ground_offset_y is #[reflect(skip)] and must not surface"
+        );
+        let mut light = PointLightState {
+            color: [1.0, 0.94, 0.82],
+            intensity: 18.0,
+            radius: 24.0,
+            ground_offset_y: Some(1.5),
+        };
+        assert_eq!(
+            light.get_field("color"),
+            Some(FieldValue::Vec3([1.0, 0.94, 0.82]))
+        );
+        light.set_field("intensity", FieldValue::F32(42.0)).unwrap();
+        light.set_field("radius", FieldValue::F32(7.5)).unwrap();
+        light
+            .set_field("color", FieldValue::Vec3([0.2, 0.4, 0.6]))
+            .unwrap();
+        assert_eq!(
+            light,
+            PointLightState {
+                color: [0.2, 0.4, 0.6],
+                intensity: 42.0,
+                radius: 7.5,
+                ground_offset_y: Some(1.5),
+            },
+            "skipped field keeps its value"
+        );
+        assert_eq!(light.get_field("ground_offset_y"), None);
+        assert!(
+            light
+                .set_field("ground_offset_y", FieldValue::F32(0.0))
+                .is_err()
+        );
+    }
 
     struct MemSource(HashMap<String, String>);
 

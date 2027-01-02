@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::reflect::Reflect;
 use crate::scene::world::{CloudCoverPreset, Season, WeatherPreset};
 
 fn default_true() -> bool {
@@ -153,7 +154,9 @@ fn default_drag() -> f32 {
     0.15
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Surface parameters edited by the Inspector's Mesh3D card; `Reflect` feeds the same fields
+/// through `verugeng::reflect` (name + kind + get/set) so UI rows can be generated later.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
 pub struct MaterialData {
     pub albedo: [f32; 3],
     pub roughness: f32,
@@ -376,6 +379,56 @@ impl SceneAsset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn material_data_reflect_round_trips_inspector_fields() {
+        use crate::core::reflect::{FieldDesc, FieldKind, FieldValue, ReflectError};
+        // `fields()` is what a generated Inspector would walk: name + kind in declaration
+        // order, matching the Mesh3D card's hand-written rows.
+        assert_eq!(
+            MaterialData::fields(),
+            &[
+                FieldDesc::new("albedo", FieldKind::Vec3),
+                FieldDesc::new("roughness", FieldKind::F32),
+                FieldDesc::new("metallic", FieldKind::F32),
+            ]
+        );
+        let mut mat = MaterialData::default();
+        assert_eq!(
+            mat.get_field("albedo"),
+            Some(FieldValue::Vec3([0.58, 0.60, 0.63]))
+        );
+        assert_eq!(mat.get_field("roughness"), Some(FieldValue::F32(0.55)));
+        assert_eq!(mat.get_field("metallic"), Some(FieldValue::F32(0.0)));
+
+        mat.set_field("albedo", FieldValue::Vec3([0.9, 0.1, 0.2]))
+            .unwrap();
+        mat.set_field("roughness", FieldValue::F32(0.2)).unwrap();
+        mat.set_field("metallic", FieldValue::F32(1.0)).unwrap();
+        assert_eq!(
+            mat,
+            MaterialData {
+                albedo: [0.9, 0.1, 0.2],
+                roughness: 0.2,
+                metallic: 1.0,
+            }
+        );
+
+        // Type checking: wrong kind is rejected and leaves the value untouched.
+        let err = mat
+            .set_field("roughness", FieldValue::Bool(true))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ReflectError::TypeMismatch {
+                field: "roughness",
+                expected: FieldKind::F32,
+                found: FieldKind::Bool,
+            }
+        );
+        assert_eq!(mat.roughness, 0.2);
+        assert!(mat.set_field("sheen", FieldValue::F32(0.0)).is_err());
+    }
 
     #[test]
     fn scene_asset_round_trips_procedural_and_empty_modes() {
