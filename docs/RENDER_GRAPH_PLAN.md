@@ -404,3 +404,23 @@ graph did not plan. No code change; gate is `cargo fmt --check` + `cargo test`.
   not a `RefCell`.
 * **`cargo test` baseline drift.** Measured 164 (`157 lib + 2 + 5`) on this branch, not the 154 in
   older notes; every commit reports the measured line.
+
+## 9. Status — implemented (2027-01-02)
+
+| # | Commit | What landed | Gate |
+|---|--------|-------------|------|
+| 1 | `cb11921` | `graph.rs`: Access table + pure `plan()`/`plan_into()`, `GraphRegistry`, `sample_timings()`, 8 planner unit tests, nothing wired | 172 tests, clippy 0 |
+| 2 | `e1177a9` | `FrameGraph` (begin_pass/end_pass/abort_frame/collect_timings, per-pass timestamps, frame-start `Op::Global`) + SkyLuts/Physics/ShadowCsm/TerrainDepthPrepass behind a flag | flag 0 vs 1: identical totals, pixel mean 0.0000, max 2/255 |
+| 3 | `a8cd57a` | GtaoFroxels, CloudsCompute, FoliageScatter, TerrainForward, SkyHdr, FoliageDraw, CloudsComposite, Water, PostTaa, Tonemap, ScreenshotCopy, Present; hand inter-pass barriers and the frame-start barrier deleted on the graph path; flag default 1 | 172 tests; terrain 16.36 vs 16.37 legacy; sea_5x5/water_lab pixel max 0; resize smoke 0/0 |
+| 4 | `7aae6fb` | StudioMeshes / FogLab / Hud / Egui paths planned; procedural→studio→procedural lifetime transition test | sweep 0 error(s)/0 warning(s) |
+| 5 | `f18add9` | `GraphRegistry::invalidate/rebind/layout`, `debug_assert_flag_agrees`; subsystem `reset_history`/`history_valid` hooks (clouds, water FFT, TAA, froxel, shadows); `VulkanRenderer::invalidate_scene_history` on preset / EnvironmentMode change; resize rebind for hdr_color/depth | 176 tests; terrain 16.27; 6-scene sweep + resize smoke 0/0 |
+| 6 | `4773a69` | `VERUGENG_RENDER_GRAPH` escape hatch, frame-start barrier fallback, `write_ts` closure and every legacy `else` branch deleted; `tests/architecture_boundaries.rs::render_graph_escape_hatch_is_gone` guards the env name | 177 tests; clean-worktree release build 1m56s; terrain 16.21; sweep + resize smoke 0/0 |
+| 7 | this commit | Invariants recorded in `docs/ARCHITECTURE_DECISION.md` §7; status table here | docs only |
+
+Measured on RX 5500 XT (RADV), release, 1920×1080, 90 smoke frames, `--no-hud --no-vsync`:
+terrain pass 4.33–4.38 ms, total 16.21–16.27 ms — the graph adds **no measurable cost**
+(graph-on vs graph-off A/B was within noise, 0.0000 mean pixel difference).
+
+Still open (deliberately out of this plan): per-swapchain-image resource ids (the swapchain is one
+logical slot rebound each frame) and per-cascade `csm_map` granularity (whole-image, safe while
+every cascade is redrawn each frame).
