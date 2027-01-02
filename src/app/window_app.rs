@@ -49,6 +49,7 @@ pub fn run_windowed(
     initial_season: Option<crate::scene::world::Season>,
     initial_weather: Option<crate::scene::world::WeatherPreset>,
     dump_heightmap_path: Option<PathBuf>,
+    terrain_variant: Option<crate::gfx::terrain_variant_table::TerrainVariant>,
 ) -> Result<RunOutcome, EngineError> {
     config.validate()?;
     let event_loop =
@@ -160,11 +161,6 @@ pub fn run_windowed(
         scene.lab.item = crate::scene::world::LabItem::SpruceLod0;
         scene.lab.auto_spin = false;
     }
-    if tree_lab && !gltf_bench {
-        editor
-            .chrome
-            .add_empty_tab(crate::scene::asset::EmptyBackground::Dark, &mut scene);
-    }
     for arg in std::env::args() {
         if let Some(val) = arg.strip_prefix("--empty-scene=") {
             let bg = if val.eq_ignore_ascii_case("white") {
@@ -254,6 +250,7 @@ pub fn run_windowed(
         cloth_lmb_down: false,
         screenshot_path,
         dump_heightmap_path,
+        terrain_variant,
         camera_override,
         walk_mode,
         screenshot_taken: false,
@@ -277,6 +274,7 @@ pub fn run_windowed(
         total_frames: 0,
         resize_smoke: std::env::var("VERUGENG_RESIZE_SMOKE").is_ok_and(|v| v == "1"),
         resize_smoke_base: None,
+        reload_smoke: std::env::args().any(|a| a == "--reload-smoke"),
         validation_errors: 0,
         validation_warnings: 0,
         error: None,
@@ -318,6 +316,7 @@ struct VerugengApp {
     cloth_lmb_down: bool,
     screenshot_path: Option<PathBuf>,
     dump_heightmap_path: Option<PathBuf>,
+    terrain_variant: Option<crate::gfx::terrain_variant_table::TerrainVariant>,
     camera_override: Option<([f32; 3], f32, f32)>,
     walk_mode: bool,
     screenshot_taken: bool,
@@ -345,6 +344,7 @@ struct VerugengApp {
     /// swapchain and render-target rebuild path is exercised by a headless run.
     resize_smoke: bool,
     resize_smoke_base: Option<(u32, u32)>,
+    reload_smoke: bool,
     validation_errors: u64,
     validation_warnings: u64,
     error: Option<EngineError>,
@@ -545,6 +545,7 @@ impl ApplicationHandler for VerugengApp {
             &self.scene,
             size.width,
             size.height,
+            self.terrain_variant,
         ) {
             Ok(mut renderer) => {
                 if let Some(heights) = renderer.take_initial_terrain_heights() {
@@ -1029,7 +1030,13 @@ impl ApplicationHandler for VerugengApp {
             WindowEvent::RedrawRequested => {
                 let _frame_scope = crate::core::profile::scope("frame");
                 let now = Instant::now();
-                let dt = now.duration_since(self.last_frame).as_secs_f64();
+                let raw_dt = now.duration_since(self.last_frame).as_secs_f64();
+                // TEMP deterministic smoke timing (reverted before commit).
+                let dt = if self.smoke_frames.is_some() {
+                    1.0 / 60.0
+                } else {
+                    raw_dt
+                };
                 self.last_frame = now;
 
                 if dt > 0.0 && dt.is_finite() {
@@ -1360,6 +1367,30 @@ impl ApplicationHandler for VerugengApp {
 
                     self.total_frames += 1;
                     self.fps_frames += 1;
+
+                    if self.reload_smoke
+                        && let Some(target) = self.smoke_frames
+                        && target >= 8
+                        && self.total_frames == target / 2
+                    {
+                        let t0 = Instant::now();
+                        match renderer.reload_shaders() {
+                            Ok(()) => {
+                                log::info!(
+                                    "--reload-smoke frame {}: Ok in {:.1} ms",
+                                    self.total_frames,
+                                    t0.elapsed().as_secs_f64() * 1000.0
+                                );
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "--reload-smoke frame {}: Err in {:.1} ms (keeping previous pipelines): {err}",
+                                    self.total_frames,
+                                    t0.elapsed().as_secs_f64() * 1000.0
+                                );
+                            }
+                        }
+                    }
 
                     if self.resize_smoke
                         && let Some(target) = self.smoke_frames
