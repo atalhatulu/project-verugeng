@@ -572,8 +572,7 @@ impl CloudSystem {
         for img in &mut old_history {
             img.destroy(device, allocator, budget);
         }
-        self.write_idx = 0;
-        self.history_valid = false;
+        self.reset_history();
         self.write_dynamic_descriptors(
             device,
             frame_ubos,
@@ -748,6 +747,18 @@ impl CloudSystem {
         let old_cloud = std::mem::replace(&mut self.cloud_pipe, new_cloud);
         let old_comp = std::mem::replace(&mut self.comp_pipe, new_comp);
         Ok([old_cloud, old_comp])
+    }
+
+    /// Drops the half-res cloud history: the next `record_clouds` dispatches from scratch.
+    /// Callers must pair this with `FrameGraph::invalidate` on both history slots.
+    pub fn reset_history(&mut self) {
+        self.write_idx = 0;
+        self.history_valid = false;
+    }
+
+    /// True once a cloud history frame exists to reproject against.
+    pub fn history_valid(&self) -> bool {
+        self.history_valid
     }
 
     pub fn destroy(

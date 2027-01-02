@@ -47,8 +47,9 @@ use crate::gfx::vulkan::fog_lab::FogLabPass;
 use crate::gfx::vulkan::foliage::FoliageSystem;
 use crate::gfx::vulkan::gltf_mesh::{GltfBenchConfig, GltfMeshSystem};
 use crate::gfx::vulkan::graph::{
-    Access, FrameGraph, GraphRegistry, IMG_CSM_MAP, IMG_DEPTH, IMG_HDR_COLOR, IMG_SWAPCHAIN,
-    IMG_SWE, IMG_WIND, ImageId, ImageIo, Lifetime, PassDesc, PassId, Timestamps,
+    Access, FrameGraph, GraphRegistry, IMG_CLOUD_HISTORY, IMG_CSM_MAP, IMG_DEPTH,
+    IMG_FROXEL_INTEGRATED, IMG_HDR_COLOR, IMG_SWAPCHAIN, IMG_SWE, IMG_TAA_HISTORY,
+    IMG_WATER_FFT_H0, IMG_WIND, ImageId, ImageIo, Lifetime, PassDesc, PassId, Timestamps,
 };
 use crate::gfx::vulkan::hot_reload::compile_glsl_to_spv;
 use crate::gfx::vulkan::hud::{GpuPassTimings, HudMetrics, HudSystem};
@@ -193,13 +194,61 @@ const POST_TAA_READS: &[ImageIo] = &[
     },
 ];
 
+// ---- Retained subsystem history (opaque to the planner) ----
+// The passes barrier these images internally; declaring the layout they leave behind in a
+// `Manual` write lets the registry track it so a subsystem flag reset and the planner state
+// cannot drift (checked in debug builds by `FrameGraph::debug_assert_flag_agrees`).
+const TAA_HISTORY_WRITES: &[ImageIo] = &[
+    ImageIo {
+        id: IMG_TAA_HISTORY[0],
+        access: Access::Manual(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+    },
+    ImageIo {
+        id: IMG_TAA_HISTORY[1],
+        access: Access::Manual(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+    },
+];
+const CLOUD_HISTORY_WRITES: &[ImageIo] = &[
+    ImageIo {
+        id: IMG_CLOUD_HISTORY[0],
+        access: Access::Manual(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+    },
+    ImageIo {
+        id: IMG_CLOUD_HISTORY[1],
+        access: Access::Manual(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+    },
+];
+const FROXEL_INTEGRATED_WRITE: &[ImageIo] = &[ImageIo {
+    id: IMG_FROXEL_INTEGRATED,
+    access: Access::Manual(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+}];
+const WATER_WRITES: &[ImageIo] = &[
+    ImageIo {
+        id: IMG_HDR_COLOR,
+        access: Access::ColorWrite,
+    },
+    ImageIo {
+        id: IMG_WATER_FFT_H0,
+        access: Access::Manual(vk::ImageLayout::GENERAL),
+    },
+];
+
 const PASS_GTAO: PassDesc = PassDesc {
     id: PassId::GtaoFroxels,
     reads: DEPTH_READ_IO,
-    writes: &[],
+    writes: FROXEL_INTEGRATED_WRITE,
     timestamps: Timestamps::both(6, 7),
 };
 const PASS_CLOUDS_COMPUTE: PassDesc = PassDesc {
+    id: PassId::CloudsCompute,
+    reads: DEPTH_READ_IO,
+    writes: CLOUD_HISTORY_WRITES,
+    timestamps: Timestamps::both(8, 9),
+};
+/// Clouds compute when `record_clouds` is skipped (tree lab / no Clouds feature): the pass
+/// must not claim the history write, or the planner would believe a history exists while
+/// `clouds.history_valid` is still false.
+const PASS_CLOUDS_IDLE: PassDesc = PassDesc {
     id: PassId::CloudsCompute,
     reads: DEPTH_READ_IO,
     writes: &[],
@@ -238,13 +287,21 @@ const PASS_CLOUDS_COMPOSITE: PassDesc = PassDesc {
 const PASS_WATER: PassDesc = PassDesc {
     id: PassId::Water,
     reads: WATER_READS,
+    writes: WATER_WRITES,
+    timestamps: Timestamps::both(20, 21),
+};
+/// Water when `record_water` is skipped (tree lab / no Water feature): no FFT init runs, so
+/// the pass must not claim the H0 spectrum.
+const PASS_WATER_IDLE: PassDesc = PassDesc {
+    id: PassId::Water,
+    reads: WATER_READS,
     writes: HDR_WRITE_IO,
     timestamps: Timestamps::both(20, 21),
 };
 const PASS_POST_TAA: PassDesc = PassDesc {
     id: PassId::PostTaa,
     reads: POST_TAA_READS,
-    writes: &[],
+    writes: TAA_HISTORY_WRITES,
     timestamps: Timestamps::begin(22),
 };
 const PASS_TONEMAP: PassDesc = PassDesc {
@@ -325,25 +382,6 @@ const PASS_EGUI: PassDesc = PassDesc {
     timestamps: Timestamps::NONE,
 };
 
-/// Pass order of the procedural frame, without the optional tail (screenshot copy is
-/// inserted by the caller between the overlay passes and `Present`).
-const PROCEDURAL_PASSES: &[PassDesc] = &[
-    PASS_SKY_LUTS,
-    PASS_PHYSICS,
-    PASS_SHADOW_CSM,
-    PASS_TERRAIN_DEPTH,
-    PASS_GTAO,
-    PASS_CLOUDS_COMPUTE,
-    PASS_FOLIAGE_SCATTER,
-    PASS_TERRAIN_FORWARD,
-    PASS_SKY_HDR,
-    PASS_FOLIAGE_DRAW,
-    PASS_CLOUDS_COMPOSITE,
-    PASS_WATER,
-    PASS_POST_TAA,
-    PASS_TONEMAP,
-];
-
 pub struct VulkanRenderer {
     context: VulkanContext,
     budget: VramBudgetTracker,
@@ -380,6 +418,11 @@ pub struct VulkanRenderer {
     render_graph: bool,
     prev_view_proj: Mat4,
     frame_counter: u64,
+    /// Scene identity the temporal histories were last validated for. A change (editor
+    /// preset switch, environment mode change) drops every history through
+    /// `invalidate_scene_history`.
+    last_preset: Option<crate::scene::presets::ScenePreset>,
+    last_env: crate::scene::asset::EnvironmentMode,
     vsync: bool,
     pub needs_resize: bool,
     pub shader_status: String,
@@ -796,6 +839,40 @@ impl VulkanRenderer {
             Lifetime::Retained,
             IMG_SWE,
         );
+        // Retained subsystem history: tracked as opaque Manual slots so the flag/slot
+        // agreement assertion has something real to check (commit 5 hooks).
+        for (i, want) in IMG_TAA_HISTORY.iter().enumerate() {
+            import_graph_image(
+                &mut registry,
+                &post.taa_history[i],
+                vk::ImageAspectFlags::COLOR,
+                Lifetime::Retained,
+                *want,
+            );
+        }
+        for (i, want) in IMG_CLOUD_HISTORY.iter().enumerate() {
+            import_graph_image(
+                &mut registry,
+                &clouds.cloud_history[i],
+                vk::ImageAspectFlags::COLOR,
+                Lifetime::Retained,
+                *want,
+            );
+        }
+        import_graph_image(
+            &mut registry,
+            &post.froxel_integrated,
+            vk::ImageAspectFlags::COLOR,
+            Lifetime::Retained,
+            IMG_FROXEL_INTEGRATED,
+        );
+        import_graph_image(
+            &mut registry,
+            water.fft_h0_image(),
+            vk::ImageAspectFlags::COLOR,
+            Lifetime::Retained,
+            IMG_WATER_FFT_H0,
+        );
         let graph = FrameGraph::new(registry);
         let render_graph = match std::env::var("VERUGENG_RENDER_GRAPH") {
             Ok(v) => v != "0",
@@ -837,6 +914,8 @@ impl VulkanRenderer {
             render_graph,
             prev_view_proj,
             frame_counter: 0,
+            last_preset: None,
+            last_env: crate::scene::asset::EnvironmentMode::default(),
             vsync: config.window.vsync,
             needs_resize: false,
             shader_status: "OK".to_string(),
@@ -1009,6 +1088,72 @@ impl VulkanRenderer {
         self.swapchain.extent
     }
 
+    /// Drops every subsystem-owned temporal history through the same flag+slot pair a resize
+    /// uses: the subsystem flag is cleared, and the graph slot is invalidated so its next
+    /// planned access discards from UNDEFINED. Called when the scene's preset or environment
+    /// mode changes (editor preset switch): history that is valid for one scene is not valid
+    /// for another, and a stale slot would let the planner skip the discard barrier.
+    fn invalidate_scene_history(&mut self) {
+        self.clouds.reset_history();
+        self.post.reset_history();
+        self.water.reset_history();
+        self.shadows.reset_history();
+        for id in IMG_CLOUD_HISTORY {
+            self.graph.invalidate(id);
+        }
+        for id in IMG_TAA_HISTORY {
+            self.graph.invalidate(id);
+        }
+        self.graph.invalidate(IMG_FROXEL_INTEGRATED);
+        self.graph.invalidate(IMG_WATER_FFT_H0);
+        self.graph.invalidate(IMG_CSM_MAP);
+        debug_assert!(!self.clouds.history_valid() && !self.water.fft_initialized());
+        debug_assert!(!self.post.taa_history_valid() && !self.post.froxel_history_valid());
+        debug_assert!(!self.shadows.is_initialized());
+        for id in IMG_CLOUD_HISTORY.into_iter().chain(IMG_TAA_HISTORY).chain([
+            IMG_FROXEL_INTEGRATED,
+            IMG_WATER_FFT_H0,
+            IMG_CSM_MAP,
+        ]) {
+            debug_assert_eq!(self.graph.layout(id), vk::ImageLayout::UNDEFINED);
+        }
+    }
+
+    /// Debug-only agreement between every subsystem history flag and the layout the planner
+    /// committed for its image. Compiled out of release builds.
+    fn debug_assert_history_flags_agree(&self) {
+        self.graph.debug_assert_flag_agrees(
+            IMG_TAA_HISTORY[0],
+            self.post.taa_history_valid(),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
+        self.graph.debug_assert_flag_agrees(
+            IMG_TAA_HISTORY[1],
+            self.post.taa_history_valid(),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
+        self.graph.debug_assert_flag_agrees(
+            IMG_CLOUD_HISTORY[0],
+            self.clouds.history_valid(),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
+        self.graph.debug_assert_flag_agrees(
+            IMG_CLOUD_HISTORY[1],
+            self.clouds.history_valid(),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
+        self.graph.debug_assert_flag_agrees(
+            IMG_FROXEL_INTEGRATED,
+            self.post.froxel_history_valid(),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
+        self.graph.debug_assert_flag_agrees(
+            IMG_WATER_FFT_H0,
+            self.water.fft_initialized(),
+            vk::ImageLayout::GENERAL,
+        );
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), EngineError> {
         if width == 0 || height == 0 {
             return Ok(());
@@ -1156,6 +1301,11 @@ impl VulkanRenderer {
             self.sky.sky_view_view(),
             self.sky.sampler(),
         );
+        // clouds.commit_resize swapped in a fresh history pair and cleared history_valid.
+        debug_assert!(!self.clouds.history_valid());
+        for id in IMG_CLOUD_HISTORY {
+            self.graph.invalidate(id);
+        }
 
         self.post.commit_resize(
             &self.context.device,
@@ -1176,6 +1326,12 @@ impl VulkanRenderer {
             self.shadows.csm_map.view,
             self.shadows.sampler,
         );
+        // post.commit_resize replaced the TAA history pair and cleared both history flags.
+        debug_assert!(!self.post.taa_history_valid() && !self.post.froxel_history_valid());
+        for id in IMG_TAA_HISTORY {
+            self.graph.invalidate(id);
+        }
+        self.graph.invalidate(IMG_FROXEL_INTEGRATED);
 
         self.water.commit_resize(
             &self.context.device,
@@ -1200,6 +1356,8 @@ impl VulkanRenderer {
             self.clouds.repeat_sampler,
         );
 
+        // water.commit_resize only swaps the scene-colour copy; the FFT operands are kept
+        // and `water.fft_initialized` stays true, so IMG_WATER_FFT_H0 is not invalidated here.
         self.terrain.update_ao_view(
             &self.context.device,
             self.post.ao_blur.view,
@@ -1357,10 +1515,32 @@ impl VulkanRenderer {
         self.terrain_ubos[frame_idx].write_pod(&terrain_uniform)?;
         self.shadow_ubos[frame_idx].write_pod(&shadow_uniform)?;
 
+        // Preset / environment-mode switch (editor): history that is valid for the old scene
+        // is not valid for the new one. Resets the subsystem flags and their graph slots
+        // together, before this frame is planned.
+        if scene.active_preset != self.last_preset || scene.environment_mode != self.last_env {
+            self.last_preset = scene.active_preset;
+            self.last_env = scene.environment_mode;
+            self.invalidate_scene_history();
+        }
+        // Debug-only: the subsystem history flags and the planner's committed layouts must
+        // agree before the next plan is derived from them (compiled out in release).
+        self.debug_assert_history_flags_agree();
+
         let has_procedural = scene.tree_lab_mode || scene.runtime.has_any_procedural_feature();
         let use_graph = self.render_graph;
         let want_screenshot = screenshot_target.is_some() && self.swapchain.supports_transfer_src;
         let studio_fog = !has_procedural && scene.fog_sim.is_some();
+        let has_clouds = scene
+            .runtime
+            .has_feature(crate::scene::runtime::SceneFeature::Clouds);
+        let has_water = scene
+            .runtime
+            .has_feature(crate::scene::runtime::SceneFeature::Water);
+        // The clouds compute and water passes are only declared with their retained history
+        // slots when the subsystem actually records this frame.
+        let clouds_run = has_procedural && !scene.tree_lab_mode && has_clouds;
+        let water_run = has_procedural && !scene.tree_lab_mode && has_water;
         let hud_visible = !matches!(
             scene.environment_mode,
             crate::scene::asset::EnvironmentMode::Empty { .. }
@@ -1386,9 +1566,32 @@ impl VulkanRenderer {
             // Every path (procedural and studio/empty/fog) is graph-planned. The planner emits
             // the frame-start ALL_COMMANDS barrier only when a retained image touched last
             // frame is written again this frame.
-            let mut passes: Vec<PassDesc> = Vec::with_capacity(PROCEDURAL_PASSES.len() + 4);
+            let mut passes: Vec<PassDesc> = Vec::with_capacity(20);
             if has_procedural {
-                passes.extend_from_slice(PROCEDURAL_PASSES);
+                // Per-frame procedural plan: the clouds/water nodes swap to their idle form
+                // (no history declaration) when the subsystem skips recording.
+                passes.push(PASS_SKY_LUTS);
+                passes.push(PASS_PHYSICS);
+                passes.push(PASS_SHADOW_CSM);
+                passes.push(PASS_TERRAIN_DEPTH);
+                passes.push(PASS_GTAO);
+                passes.push(if clouds_run {
+                    PASS_CLOUDS_COMPUTE
+                } else {
+                    PASS_CLOUDS_IDLE
+                });
+                passes.push(PASS_FOLIAGE_SCATTER);
+                passes.push(PASS_TERRAIN_FORWARD);
+                passes.push(PASS_SKY_HDR);
+                passes.push(PASS_FOLIAGE_DRAW);
+                passes.push(PASS_CLOUDS_COMPOSITE);
+                passes.push(if water_run {
+                    PASS_WATER
+                } else {
+                    PASS_WATER_IDLE
+                });
+                passes.push(PASS_POST_TAA);
+                passes.push(PASS_TONEMAP);
             } else {
                 // Studio frames still run the sky LUTs and the GPU physics step (recorded
                 // below for every path), so the same two nodes open the studio plan.
@@ -1621,12 +1824,6 @@ impl VulkanRenderer {
                 || scene
                     .runtime
                     .has_feature(crate::scene::runtime::SceneFeature::SunAndSky);
-            let has_clouds = scene
-                .runtime
-                .has_feature(crate::scene::runtime::SceneFeature::Clouds);
-            let has_water = scene
-                .runtime
-                .has_feature(crate::scene::runtime::SceneFeature::Water);
             let has_foliage = scene
                 .runtime
                 .has_feature(crate::scene::runtime::SceneFeature::Foliage);
@@ -1662,6 +1859,14 @@ impl VulkanRenderer {
             );
             if use_graph {
                 self.graph.end_pass(device, cmd, PassId::ShadowCsm);
+                // `record_csm` leaves the cascades in SHADER_READ_ONLY_OPTIMAL and the slot
+                // declaration must say the same (the "shadows init" agreement hook).
+                debug_assert!(self.shadows.is_initialized());
+                self.graph.debug_assert_flag_agrees(
+                    IMG_CSM_MAP,
+                    self.shadows.is_initialized(),
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                );
             } else {
                 write_ts(3);
             }
@@ -1734,7 +1939,7 @@ impl VulkanRenderer {
             } else {
                 write_ts(8);
             }
-            let cloud_idx = if scene.tree_lab_mode || !has_clouds {
+            let cloud_idx = if !clouds_run {
                 0
             } else {
                 self.clouds.record_clouds(device, cmd, frame_idx)
@@ -1979,7 +2184,7 @@ impl VulkanRenderer {
             } else {
                 write_ts(18);
             }
-            if !scene.tree_lab_mode && has_clouds {
+            if clouds_run {
                 self.clouds
                     .record_composite(device, cmd, cloud_idx, &self.hdr_color, &self.depth);
             }
@@ -1995,7 +2200,7 @@ impl VulkanRenderer {
             } else {
                 write_ts(20);
             }
-            if !scene.tree_lab_mode && has_water {
+            if water_run {
                 let mut water_origin_xz = [0.0_f32, 0.0_f32];
                 for i in 0..scene.runtime.ids.len() {
                     if scene.runtime.alive[i]

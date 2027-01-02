@@ -1131,6 +1131,22 @@ impl WaterSystem {
         }
     }
 
+    /// Re-runs the 3-cascade FFT spectrum init on the next `record_water` (scene / preset
+    /// switch). Callers must pair this with `FrameGraph::invalidate(IMG_WATER_FFT_H0)`.
+    pub fn reset_history(&mut self) {
+        self.fft_initialized.set(false);
+    }
+
+    /// True once the FFT H0 spectrum has been initialised on the GPU.
+    pub fn fft_initialized(&self) -> bool {
+        self.fft_initialized.get()
+    }
+
+    /// The retained FFT H0 spectrum image the graph tracks for the water pass.
+    pub fn fft_h0_image(&self) -> &GpuImage {
+        &self.fft_h0
+    }
+
     pub fn reload_pipeline(
         &mut self,
         device: &ash::Device,

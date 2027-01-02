@@ -29,6 +29,13 @@ pub const IMG_CSM_MAP: ImageId = ImageId(2);
 pub const IMG_SWAPCHAIN: ImageId = ImageId(3);
 pub const IMG_WIND: ImageId = ImageId(4);
 pub const IMG_SWE: ImageId = ImageId(5);
+/// Retained history images owned by subsystems. They stay opaque to the planner (`Manual`
+/// declarations: each pass already barriers them internally) but the registry tracks the
+/// layout the pass leaves behind so a reset flag and the planner state cannot silently drift.
+pub const IMG_TAA_HISTORY: [ImageId; 2] = [ImageId(6), ImageId(7)];
+pub const IMG_CLOUD_HISTORY: [ImageId; 2] = [ImageId(8), ImageId(9)];
+pub const IMG_FROXEL_INTEGRATED: ImageId = ImageId(10);
+pub const IMG_WATER_FFT_H0: ImageId = ImageId(11);
 
 /// Stable handle to a pass node. An enum, not an index into a frame-local Vec, so pass
 /// order and identity are checked at compile time.
@@ -566,6 +573,14 @@ struct PlannedPass {
     ops: Vec<Op<'static>>,
 }
 
+/// A pass whose `begin_pass` ran and whose `end_pass` has not yet been called.
+#[derive(Clone, Copy)]
+struct ActivePass {
+    id: PassId,
+    end_ts: Option<u8>,
+    burst: Option<(u8, u8)>,
+}
+
 /// Executes a planned frame: emits the frame-start barrier at `begin_frame`, each pass's
 /// planned barriers and timestamps at `begin_pass`/`end_pass`, and keeps `record_*`
 /// signatures untouched (the graph is a separate field, so callers take disjoint borrows).
@@ -574,7 +589,7 @@ pub struct FrameGraph {
     steps: Vec<Step<'static>>,
     planned: Vec<PlannedPass>,
     next_pass: usize,
-    active: Vec<(PassId, Option<u8>, Option<(u8, u8)>)>,
+    active: Vec<ActivePass>,
     query_pool: vk::QueryPool,
 }
 
@@ -599,6 +614,39 @@ impl FrameGraph {
         extent: vk::Extent2D,
     ) {
         self.reg.rebind(id, image, view, extent);
+    }
+
+    /// Subsystem-internal invalidation hook: the slot's layout and hazards reset to UNDEFINED.
+    /// Must be called from the same place a subsystem clears its "history valid" flag
+    /// (`clouds.history_valid = false`, `water.fft_initialized = false`,
+    /// `post.taa_history_valid = false`, `post.froxel_history_valid = false`, preset switch).
+    pub fn invalidate(&mut self, id: ImageId) {
+        self.reg.invalidate(id);
+    }
+
+    /// Layout the planner last committed to `id`.
+    pub fn layout(&self, id: ImageId) -> vk::ImageLayout {
+        self.reg.slot(id).layout
+    }
+
+    /// Agreement check between a subsystem's "history valid" flag and the layout the planner
+    /// committed for the backing image: `valid` must equal "the slot is in `valid_layout`".
+    /// Debug-only (the `debug_assert_eq!` is compiled out in release, so it can neither spam
+    /// nor panic there); a mismatch is a real desync — the subsystem would barrier from
+    /// UNDEFINED while the planner believes the image still holds data, or the reverse.
+    #[inline]
+    pub fn debug_assert_flag_agrees(
+        &self,
+        id: ImageId,
+        valid: bool,
+        valid_layout: vk::ImageLayout,
+    ) {
+        debug_assert_eq!(
+            self.layout(id) == valid_layout,
+            valid,
+            "render graph: slot {id:?} layout {:?} disagrees with subsystem history flag (valid={valid})",
+            self.layout(id)
+        );
     }
 
     /// Called once per frame after `begin_command_buffer`. Plans the declared passes and
@@ -689,19 +737,23 @@ impl FrameGraph {
         }
         let end = self.planned[idx].end_ts;
         let burst = self.planned[idx].burst;
-        self.active.push((id, end, burst));
+        self.active.push(ActivePass {
+            id,
+            end_ts: end,
+            burst,
+        });
         self.next_pass = idx + 1;
         begin.unwrap_or(0)
     }
 
     /// Emits the end timestamp for `id` (and any folded burst slots it owns).
     pub fn end_pass(&mut self, device: &ash::Device, cmd: vk::CommandBuffer, id: PassId) {
-        let Some(pos) = self.active.iter().rposition(|(active, _, _)| *active == id) else {
+        let Some(pos) = self.active.iter().rposition(|active| active.id == id) else {
             debug_assert!(false, "render graph: end_pass({id:?}) without begin_pass");
             return;
         };
-        let (_, end, burst) = self.active.remove(pos);
-        if let Some(e) = end {
+        let ActivePass { end_ts, burst, .. } = self.active.remove(pos);
+        if let Some(e) = end_ts {
             write_ts(device, cmd, self.query_pool, e);
         }
         if let Some((first, last)) = burst {
@@ -1349,6 +1401,141 @@ mod tests {
         assert_eq!(
             reg.slot(ImageId(1)).layout,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        );
+    }
+
+    const WRITE_STORAGE: &[ImageIo] = &[ImageIo {
+        id: ImageId(0),
+        access: Access::StorageWrite,
+    }];
+
+    #[test]
+    fn rebind_resets_layout_and_hazards() {
+        let (mut reg, id) = reg_one(Lifetime::Retained);
+        let write = [PassDesc {
+            id: PassId::GtaoFroxels,
+            reads: &[],
+            writes: WRITE_STORAGE,
+            timestamps: Timestamps::NONE,
+        }];
+        let first = plan(&write, &mut reg);
+        assert_eq!(image_barriers(&first, 0).len(), 1);
+        assert_eq!(reg.slot(id).layout, vk::ImageLayout::GENERAL);
+        // Second frame on the unchanged image is a retained write with the layout already
+        // committed: nothing left to plan.
+        let second = plan(&write, &mut reg);
+        assert_eq!(barrier_steps(&second, 0), 0);
+
+        // Resize swaps the image under the same id: handles change, state resets.
+        reg.rebind(
+            id,
+            vk::Image::from_raw(2),
+            vk::ImageView::from_raw(2),
+            vk::Extent2D {
+                width: 128,
+                height: 64,
+            },
+        );
+        let slot = reg.slot(id);
+        assert_eq!(slot.image, vk::Image::from_raw(2));
+        assert_eq!(slot.view, vk::ImageView::from_raw(2));
+        assert_eq!(slot.extent.width, 128);
+        assert_eq!(slot.extent.height, 64);
+        assert_eq!(slot.layout, vk::ImageLayout::UNDEFINED);
+
+        // The new image has never been written: the next access discards from UNDEFINED and
+        // the barrier refers to the rebound handle.
+        let third = plan(&write, &mut reg);
+        let b = image_barriers(&third, 0);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].old_layout, vk::ImageLayout::UNDEFINED);
+        assert_eq!(b[0].new_layout, vk::ImageLayout::GENERAL);
+        assert_eq!(b[0].image, vk::Image::from_raw(2));
+        assert_eq!(b[0].src_stage_mask, vk::PipelineStageFlags2::TOP_OF_PIPE);
+    }
+
+    #[test]
+    fn invalidate_forces_undefined_on_next_write() {
+        let (mut reg, id) = reg_one(Lifetime::Retained);
+        let write = [PassDesc {
+            id: PassId::CloudsCompute,
+            reads: &[],
+            writes: WRITE_STORAGE,
+            timestamps: Timestamps::NONE,
+        }];
+        let first = plan(&write, &mut reg);
+        assert_eq!(image_barriers(&first, 0).len(), 1);
+        // A steady retained write is free once the layout matches.
+        let steady = plan(&write, &mut reg);
+        assert_eq!(barrier_steps(&steady, 0), 0);
+
+        // A subsystem history reset (clouds.history_valid = false, water.fft_initialized =
+        // false, TAA reset, preset switch) invalidates the slot.
+        reg.invalidate(id);
+        assert_eq!(reg.slot(id).layout, vk::ImageLayout::UNDEFINED);
+        let after = plan(&write, &mut reg);
+        let b = image_barriers(&after, 0);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].old_layout, vk::ImageLayout::UNDEFINED);
+        assert_eq!(b[0].new_layout, vk::ImageLayout::GENERAL);
+        assert_eq!(b[0].src_stage_mask, vk::PipelineStageFlags2::TOP_OF_PIPE);
+        assert_eq!(reg.slot(id).layout, vk::ImageLayout::GENERAL);
+    }
+
+    #[test]
+    fn second_frame_retained_reads_emit_no_barrier() {
+        let (mut reg, _) = reg_one(Lifetime::Retained);
+        const MANUAL_RO: &[ImageIo] = &[ImageIo {
+            id: ImageId(0),
+            access: Access::Manual(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        }];
+        const READ: &[ImageIo] = &[ImageIo {
+            id: ImageId(0),
+            access: Access::SampledRead,
+        }];
+        let write_frame = [
+            PassDesc {
+                id: PassId::CloudsCompute,
+                reads: &[],
+                writes: MANUAL_RO,
+                timestamps: Timestamps::NONE,
+            },
+            PassDesc {
+                id: PassId::TerrainForward,
+                reads: READ,
+                writes: &[],
+                timestamps: Timestamps::NONE,
+            },
+        ];
+        let read_frame = [
+            PassDesc {
+                id: PassId::TerrainForward,
+                reads: READ,
+                writes: &[],
+                timestamps: Timestamps::NONE,
+            },
+            PassDesc {
+                id: PassId::Water,
+                reads: READ,
+                writes: &[],
+                timestamps: Timestamps::NONE,
+            },
+        ];
+        let first = plan(&write_frame, &mut reg);
+        assert_eq!(
+            image_barriers(&first, 0).len(),
+            0,
+            "Manual write plans nothing"
+        );
+        assert_eq!(
+            image_barriers(&first, 1).len(),
+            0,
+            "same-layout read plans nothing"
+        );
+        let second = plan(&read_frame, &mut reg);
+        assert!(
+            second.iter().all(|s| matches!(s, Step::BeginPass(_))),
+            "retained reads on the second frame must emit no barrier"
         );
     }
 }

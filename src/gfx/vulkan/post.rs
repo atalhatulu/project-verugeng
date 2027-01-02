@@ -1513,6 +1513,24 @@ impl PostProcessSystem {
         write_idx
     }
 
+    /// Clears the temporal history flags the way a resize does. Callers must pair this with
+    /// `FrameGraph::invalidate` on the TAA history and froxel-integrated slots.
+    pub fn reset_history(&mut self) {
+        self.taa_history_valid = false;
+        self.froxel_history_valid.set(false);
+        self.dof_bokeh_initialized = false;
+    }
+
+    /// True once TAA has written a history frame that the next frame can blend against.
+    pub fn taa_history_valid(&self) -> bool {
+        self.taa_history_valid
+    }
+
+    /// True once the froxel volume holds a valid temporal history.
+    pub fn froxel_history_valid(&self) -> bool {
+        self.froxel_history_valid.get()
+    }
+
     pub fn destroy(
         &mut self,
         device: &ash::Device,

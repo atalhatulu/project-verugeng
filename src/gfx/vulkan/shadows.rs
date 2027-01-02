@@ -451,6 +451,18 @@ impl ShadowSystem {
         }
     }
 
+    /// True once `record_csm` has run at least once (the next call may transition from
+    /// SHADER_READ_ONLY_OPTIMAL instead of discarding from UNDEFINED).
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    /// Makes the next `record_csm` discard the cascades from UNDEFINED (scene / preset
+    /// switch). Callers must pair this with `FrameGraph::invalidate(IMG_CSM_MAP)`.
+    pub fn reset_history(&mut self) {
+        self.initialized = false;
+    }
+
     pub fn destroy(
         &mut self,
         device: &ash::Device,
