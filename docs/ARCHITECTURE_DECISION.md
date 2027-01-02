@@ -125,3 +125,21 @@
 6. **Kare başına pass listesi sözleşmesi:** prosedürel yol `SkyLuts, Physics, ShadowCsm, TerrainDepthPrepass, GtaoFroxels, CloudsCompute[active|idle], FoliageScatter, TerrainForward, SkyHdr, FoliageDraw, CloudsComposite, Water[active|idle], PostTaa, Tonemap`; studio yolu `SkyLuts, Physics, StudioMeshes[, FogLab]`; ardından koşullu `Hud`, `Egui`, `ScreenshotCopy` ve her zaman `Present`.
 7. **Hata ayıklama uyumu:** `FrameGraph::debug_assert_flag_agrees` alt sistem geçmiş bayrakları ile planlayıcının yerleşik düzenlerini çift yönlü karşılaştırır (yalnız debug; release'te derleme dışı, log spam'i ya da panic üretmez). Yeni bir geçmiş kaynağı eklerken bu kontrol genişletilir.
 8. **Yeni bağımlılık yok, pass kümesi değişmedi.** Sonraki iş: swapchain görüntüsü başına kaynak kimliği ve cascade başına `csm_map` ayrıntısı (şimdilik tek mantıksal yuva + tüm görüntü; her cascade her kare yeniden çizildiği sürece güvenli).
+
+## 8. 4 GB VRAM Bütçesi ve Geçici Bellek Aliasing Kararı (2027-01-02)
+
+`AMD Radeon RX 5500 XT (RADV NAVI14)` üzerinde gamescope altında (`VERUGENG_VALIDATION=1`,
+`--size 1920x1080 --smoke-frames 60 --no-vsync --time 10:30`) alınan canlı ölçümler:
+
+| Mod | VRAM Kullanımı | Sürücü Bütçesi | GPU Toplam | Motor Doğrulama |
+|-----|----------------|----------------|------------|-----------------|
+| Varsayılan arazi | 615.1 MiB | 3345 MiB (%18.4) | 16.28 ms | 0 hata, 0 uyarı |
+| `--weather storm` | 615.1 MiB | 3299 MiB (%18.6) | 17.20 ms | 0 hata, 0 uyarı |
+
+Not: Cihaz başlatmada görülen tek satır gamescope WSI katmanının bilinen
+`VUID-vkCreateDevice-ppEnabledExtensionNames-01387` uyarısıdır; 180 kare boyunca sıfır motor
+hatası/uyarısı kaydedildi.
+
+**Karar:** 1080p altında VRAM kullanımı sürücü bütçesinin yalnızca %18.4'ü olduğundan manuel
+`VkDeviceMemory` aliasing eklemek gereksiz karmaşıklık ve yaşam süresi riski doğurur. Geçici bellek
+aliasing'i, ölçülen kullanım bütçenin %80 yumuşak sınırına yaklaşana kadar ertelenmiştir.

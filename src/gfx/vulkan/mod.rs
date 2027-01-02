@@ -973,6 +973,16 @@ impl VulkanRenderer {
         let water_frag_spv = compile_glsl_to_spv("water/water.frag")?;
         let foliage_vert_spv = compile_glsl_to_spv("foliage/foliage.vert")?;
         let foliage_frag_spv = compile_glsl_to_spv("foliage/foliage.frag")?;
+        let gtao_spv = compile_glsl_to_spv("post/gtao.comp")?;
+        let gtao_blur_spv = compile_glsl_to_spv("post/gtao_blur.comp")?;
+        let froxel_inject_spv = compile_glsl_to_spv("post/froxel_inject.comp")?;
+        let froxel_integrate_spv = compile_glsl_to_spv("post/froxel_integrate.comp")?;
+        let taa_spv = compile_glsl_to_spv("post/taa.comp")?;
+        let bloom_down_spv = compile_glsl_to_spv("post/bloom_down.comp")?;
+        let bloom_up_spv = compile_glsl_to_spv("post/bloom_up.comp")?;
+        let wind_field_spv = compile_glsl_to_spv("sim/wind_field.comp")?;
+        let swe_step_spv = compile_glsl_to_spv("sim/swe_step.comp")?;
+        let branch_fracture_spv = compile_glsl_to_spv("sim/branch_fracture.comp")?;
 
         let new_terrain_pipe = match self.terrain.create_draw_pipeline_from_spv(
             &self.context.device,
@@ -1044,6 +1054,49 @@ impl VulkanRenderer {
             }
         };
 
+        let old_post_pipes = match self.post.reload_pipelines(
+            &self.context.device,
+            &gtao_spv,
+            &gtao_blur_spv,
+            &froxel_inject_spv,
+            &froxel_integrate_spv,
+            &taa_spv,
+            &bloom_down_spv,
+            &bloom_up_spv,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe { self.context.device.destroy_pipeline(new_terrain_pipe, None) };
+                retired.extend(old_sky_pipes);
+                retired.extend(old_cloud_pipes);
+                retired.push(old_water_pipe);
+                retired.extend(old_water_wire);
+                retired.push(old_foliage_pipe);
+                retired.extend(old_foliage_wire);
+                abort_reload!(e)
+            }
+        };
+
+        let old_physics_pipes = match self.physics.reload_pipelines(
+            &self.context.device,
+            &wind_field_spv,
+            &swe_step_spv,
+            &branch_fracture_spv,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe { self.context.device.destroy_pipeline(new_terrain_pipe, None) };
+                retired.extend(old_sky_pipes);
+                retired.extend(old_cloud_pipes);
+                retired.push(old_water_pipe);
+                retired.extend(old_water_wire);
+                retired.push(old_foliage_pipe);
+                retired.extend(old_foliage_wire);
+                retired.extend(old_post_pipes);
+                abort_reload!(e)
+            }
+        };
+
         let old_terrain_pipe = self.terrain.swap_draw_pipeline(new_terrain_pipe);
         self.deferred_deletions
             .push_pipeline(retire_after, old_terrain_pipe);
@@ -1057,6 +1110,8 @@ impl VulkanRenderer {
         {
             self.deferred_deletions.push_pipeline(retire_after, old_tw);
         }
+        retired.extend(old_physics_pipes);
+        retired.extend(old_post_pipes);
         retired.push(old_foliage_pipe);
         retired.extend(old_foliage_wire);
         retired.push(old_water_pipe);

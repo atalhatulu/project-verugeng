@@ -1531,6 +1531,57 @@ impl PostProcessSystem {
         self.froxel_history_valid.get()
     }
 
+    /// Rebuilds the hot-reloadable compute pipelines atomically. If any pipeline fails to
+    /// create, previously built candidates are destroyed and the active pipelines stay intact.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reload_pipelines(
+        &mut self,
+        device: &ash::Device,
+        gtao_spv: &[u8],
+        gtao_blur_spv: &[u8],
+        froxel_inject_spv: &[u8],
+        froxel_integrate_spv: &[u8],
+        taa_spv: &[u8],
+        bloom_down_spv: &[u8],
+        bloom_up_spv: &[u8],
+    ) -> Result<[vk::Pipeline; 7], EngineError> {
+        let mut created: Vec<vk::Pipeline> = Vec::with_capacity(7);
+        macro_rules! build {
+            ($layout:expr, $spv:expr) => {
+                match create_compute_pipeline(device, $layout, $spv) {
+                    Ok(p) => {
+                        created.push(p);
+                        p
+                    }
+                    Err(e) => {
+                        for p in created.drain(..) {
+                            unsafe { device.destroy_pipeline(p, None) };
+                        }
+                        return Err(e);
+                    }
+                }
+            };
+        }
+
+        let new_gtao = build!(self.gtao_pipe_layout, gtao_spv);
+        let new_gtao_blur = build!(self.gtao_blur_pipe_layout, gtao_blur_spv);
+        let new_froxel_inj = build!(self.froxel_inj_pipe_layout, froxel_inject_spv);
+        let new_froxel_int = build!(self.froxel_int_pipe_layout, froxel_integrate_spv);
+        let new_taa = build!(self.taa_pipe_layout, taa_spv);
+        let new_bloom_down = build!(self.bloom_down_pipe_layout, bloom_down_spv);
+        let new_bloom_up = build!(self.bloom_up_pipe_layout, bloom_up_spv);
+
+        Ok([
+            std::mem::replace(&mut self.gtao_pipe, new_gtao),
+            std::mem::replace(&mut self.gtao_blur_pipe, new_gtao_blur),
+            std::mem::replace(&mut self.froxel_inj_pipe, new_froxel_inj),
+            std::mem::replace(&mut self.froxel_int_pipe, new_froxel_int),
+            std::mem::replace(&mut self.taa_pipe, new_taa),
+            std::mem::replace(&mut self.bloom_down_pipe, new_bloom_down),
+            std::mem::replace(&mut self.bloom_up_pipe, new_bloom_up),
+        ])
+    }
+
     pub fn destroy(
         &mut self,
         device: &ash::Device,

@@ -588,6 +588,44 @@ impl PhysicsSystem {
         self.initialized = true;
     }
 
+    /// Rebuilds the hot-reloadable simulation compute pipelines atomically. If any pipeline
+    /// fails to create, previously built candidates are destroyed and active pipelines stay intact.
+    pub fn reload_pipelines(
+        &mut self,
+        device: &ash::Device,
+        wind_spv: &[u8],
+        swe_spv: &[u8],
+        fracture_spv: &[u8],
+    ) -> Result<[vk::Pipeline; 3], EngineError> {
+        let mut created: Vec<vk::Pipeline> = Vec::with_capacity(3);
+        macro_rules! build {
+            ($layout:expr, $spv:expr) => {
+                match create_compute_pipeline(device, $layout, $spv) {
+                    Ok(p) => {
+                        created.push(p);
+                        p
+                    }
+                    Err(e) => {
+                        for p in created.drain(..) {
+                            unsafe { device.destroy_pipeline(p, None) };
+                        }
+                        return Err(e);
+                    }
+                }
+            };
+        }
+
+        let new_wind = build!(self.wind_pipe_layout, wind_spv);
+        let new_swe = build!(self.swe_pipe_layout, swe_spv);
+        let new_frac = build!(self.frac_pipe_layout, fracture_spv);
+
+        Ok([
+            std::mem::replace(&mut self.wind_pipe, new_wind),
+            std::mem::replace(&mut self.swe_pipe, new_swe),
+            std::mem::replace(&mut self.frac_pipe, new_frac),
+        ])
+    }
+
     pub fn destroy(
         &mut self,
         device: &ash::Device,

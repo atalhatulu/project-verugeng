@@ -94,4 +94,26 @@ mod tests {
         assert_eq!(bytes.len() % 4, 0, "SPIR-V must be a whole number of words");
         assert_eq!(&bytes[0..4], &[0x03, 0x02, 0x23, 0x07], "SPIR-V magic");
     }
+
+    #[test]
+    fn compiles_post_and_sim_hot_reload_shaders() {
+        let shaders = [
+            "post/gtao.comp",
+            "post/gtao_blur.comp",
+            "post/froxel_inject.comp",
+            "post/froxel_integrate.comp",
+            "post/taa.comp",
+            "post/bloom_down.comp",
+            "post/bloom_up.comp",
+            "sim/wind_field.comp",
+            "sim/swe_step.comp",
+            "sim/branch_fracture.comp",
+        ];
+        for path in shaders {
+            let bytes =
+                compile_glsl_to_spv(path).unwrap_or_else(|e| panic!("{path} failed: {e}"));
+            assert_eq!(bytes.len() % 4, 0, "{path}: SPIR-V word alignment");
+            assert_eq!(&bytes[0..4], &[0x03, 0x02, 0x23, 0x07], "{path}: SPIR-V magic");
+        }
+    }
 }
