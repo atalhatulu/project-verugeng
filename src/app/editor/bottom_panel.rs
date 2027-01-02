@@ -83,11 +83,7 @@ pub fn draw_status_bar(
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = SPACE_SM;
-                    ui.label(
-                        egui::RichText::new("Vulkan")
-                            .size(10.5)
-                            .color(TEXT_MUTED),
-                    );
+                    ui.label(egui::RichText::new("Vulkan").size(10.5).color(TEXT_MUTED));
                     draw_status_indicator(ui, metrics.frame_ms);
                     ui.label(
                         egui::RichText::new(format_status(bar_w, metrics))

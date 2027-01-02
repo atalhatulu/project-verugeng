@@ -1030,13 +1030,7 @@ impl ApplicationHandler for VerugengApp {
             WindowEvent::RedrawRequested => {
                 let _frame_scope = crate::core::profile::scope("frame");
                 let now = Instant::now();
-                let raw_dt = now.duration_since(self.last_frame).as_secs_f64();
-                // TEMP deterministic smoke timing (reverted before commit).
-                let dt = if self.smoke_frames.is_some() {
-                    1.0 / 60.0
-                } else {
-                    raw_dt
-                };
+                let dt = now.duration_since(self.last_frame).as_secs_f64();
                 self.last_frame = now;
 
                 if dt > 0.0 && dt.is_finite() {

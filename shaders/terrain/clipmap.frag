@@ -1,5 +1,51 @@
 #version 460
 
+// Terrain variant defines (docs/TERRAIN_VARIANTS_PLAN.md §2). Each is passed by build.rs
+// from shaders/terrain/clipmap.variants; the #ifndef defaults let a bare `glslc` compile
+// the compat path (runtime flags) and keep every key defined for the compiler.
+#ifndef TERRAIN_USE_RUNTIME_FLAGS
+#define TERRAIN_USE_RUNTIME_FLAGS 1
+#endif
+#ifndef TERRAIN_FIX_TRIPLANAR
+#define TERRAIN_FIX_TRIPLANAR 0
+#endif
+#ifndef TERRAIN_RAW_MAT
+#define TERRAIN_RAW_MAT 0
+#endif
+#ifndef TERRAIN_FIX_SKY_SH
+#define TERRAIN_FIX_SKY_SH 1
+#endif
+#ifndef TERRAIN_HEX_MODE
+#define TERRAIN_HEX_MODE 2
+#endif
+#ifndef TERRAIN_MACRO_AXES
+#define TERRAIN_MACRO_AXES 3
+#endif
+#ifndef TERRAIN_LOW_ANISO
+#define TERRAIN_LOW_ANISO 0
+#endif
+#ifndef TERRAIN_POM
+#define TERRAIN_POM 1
+#endif
+#ifndef TERRAIN_MACRO_ROCK
+#define TERRAIN_MACRO_ROCK 1
+#endif
+#ifndef TERRAIN_PCSS
+#define TERRAIN_PCSS 1
+#endif
+#ifndef TERRAIN_HORIZON_TAPS
+#define TERRAIN_HORIZON_TAPS 12
+#endif
+#ifndef TERRAIN_SEASONS
+#define TERRAIN_SEASONS 1
+#endif
+#ifndef TERRAIN_UNDERWATER
+#define TERRAIN_UNDERWATER 1
+#endif
+#ifndef TERRAIN_POINT_LIGHTS
+#define TERRAIN_POINT_LIGHTS 1
+#endif
+
 #include "frame_constants.glsl"
 #include "atmosphere_constants.glsl"
 #include "terrain_constants.glsl"
@@ -24,6 +70,30 @@ layout(set = 0, binding = 14) uniform sampler2DArray u_pbr_norm_orm;
 layout(std430, set = 0, binding = 15) readonly buffer SkySh {
     vec4 c[9];
 } u_sky_sh;
+// Balanced variant's low-anisotropy (aniso 2) views of the PBR arrays: used for the macro
+// layer, planar layers and non-dominant micro axes. Unused by default/low/compat.
+#if TERRAIN_LOW_ANISO && (TERRAIN_HEX_MODE >= 1)
+layout(set = 0, binding = 16) uniform sampler2DArray u_pbr_albedo_lo;
+layout(set = 0, binding = 17) uniform sampler2DArray u_pbr_norm_orm_lo;
+#endif
+
+// Compile-time constants shared by helpers outside main (dbg_flags is uniform-based and
+// only decoded in main). Compat keeps the runtime branch's fixed hex/macro shape.
+#if TERRAIN_USE_RUNTIME_FLAGS
+const int hex_mode = 2;
+const int macro_axes = 3;
+#else
+const int hex_mode = TERRAIN_HEX_MODE;
+const int macro_axes = TERRAIN_MACRO_AXES;
+#endif
+const bool terrain_pom = TERRAIN_POM != 0;
+const bool terrain_macro_rock = TERRAIN_MACRO_ROCK != 0;
+const bool terrain_pcss = TERRAIN_PCSS != 0;
+const bool terrain_seasons = TERRAIN_SEASONS != 0;
+const bool terrain_underwater = TERRAIN_UNDERWATER != 0;
+const bool terrain_point_lights = TERRAIN_POINT_LIGHTS != 0;
+// Balanced routes macro/planar/secondary samples through bindings 16/17 (aniso 2).
+const bool terrain_split_aniso = (TERRAIN_LOW_ANISO != 0) && (TERRAIN_HEX_MODE >= 1);
 
 vec3 eval_sky_sh(vec3 d) {
     vec3 res = u_sky_sh.c[0].rgb * 0.282095;
@@ -47,11 +117,15 @@ float sample_terrain_horizon_vis(vec3 world_pos, vec3 sun_dir) {
     float sun_tan = sun_dir.y / horiz_len;
     float world_size = u_terrain.world_size_and_elevation.x;
     float max_tan = -1e6;
+#if TERRAIN_HORIZON_TAPS <= 6
+    const float dists[6] = float[6](18.0, 82.0, 240.0, 560.0, 1100.0, 1820.0);
+#else
     const float dists[12] = float[12](
         18.0, 42.0, 82.0, 145.0, 240.0, 380.0,
         560.0, 800.0, 1100.0, 1450.0, 1820.0, 2200.0
     );
-    for (int i = 0; i < 12; i++) {
+#endif
+    for (int i = 0; i < TERRAIN_HORIZON_TAPS; i++) {
         float d = dists[i];
         vec2 p = world_pos.xz + dir_xz * d;
         vec2 huv = clamp(p / world_size + 0.5, vec2(0.0), vec2(1.0));
@@ -148,12 +222,54 @@ vec3 gain3(vec3 x, float r) {
     return mix(2.0 * xc * xc, 1.0 - 2.0 * u * u, step(vec3(0.5), x));
 }
 
+// PBR array sampling helpers. `low_tex` selects the aniso-2 views (bindings 16/17) in the
+// balanced variant; every other variant folds it away and uses bindings 13/14 directly
+// (the low variant binds 13/14 with an aniso-1 sampler at startup).
+vec4 pbr_alb_grad(vec3 uvl, vec2 ddx, vec2 ddy, bool low_tex) {
+#if TERRAIN_LOW_ANISO && (TERRAIN_HEX_MODE >= 1)
+    if (low_tex) {
+        return textureGrad(u_pbr_albedo_lo, uvl, ddx, ddy);
+    }
+#endif
+    return textureGrad(u_pbr_albedo, uvl, ddx, ddy);
+}
+
+vec4 pbr_no_grad(vec3 uvl, vec2 ddx, vec2 ddy, bool low_tex) {
+#if TERRAIN_LOW_ANISO && (TERRAIN_HEX_MODE >= 1)
+    if (low_tex) {
+        return textureGrad(u_pbr_norm_orm_lo, uvl, ddx, ddy);
+    }
+#endif
+    return textureGrad(u_pbr_norm_orm, uvl, ddx, ddy);
+}
+
+vec4 pbr_alb_tex(vec3 uvl, bool low_tex) {
+#if TERRAIN_LOW_ANISO && (TERRAIN_HEX_MODE >= 1)
+    if (low_tex) {
+        return texture(u_pbr_albedo_lo, uvl);
+    }
+#endif
+    return texture(u_pbr_albedo, uvl);
+}
+
+vec4 pbr_no_tex(vec3 uvl, bool low_tex) {
+#if TERRAIN_LOW_ANISO && (TERRAIN_HEX_MODE >= 1)
+    if (low_tex) {
+        return texture(u_pbr_norm_orm_lo, uvl);
+    }
+#endif
+    return texture(u_pbr_norm_orm, uvl);
+}
+
 // Mikkelsen (JCGT 2022) Practical Real-Time Hex-Tiling with per-hex rotation,
 // luminance contrast weighting, Gain3 S-curve blending, and linear normal blending.
-void sample_hex_pbr_grad(vec2 uv, vec2 ddx, vec2 ddy, float layer, bool use_hex, out vec4 out_alb, out vec4 out_no) {
-    if (!use_hex) {
-        out_alb = textureGrad(u_pbr_albedo, vec3(uv, layer), ddx, ddy);
-        out_no = textureGrad(u_pbr_norm_orm, vec3(uv, layer), ddx, ddy);
+// hex_mode: 2 = full hex albedo+normal, 1 = hex albedo only (single-tap normal/ORM),
+// 0 = plain single-tap triplanar.
+void sample_hex_pbr_grad(vec2 uv, vec2 ddx, vec2 ddy, float layer, bool use_hex, bool low_tex, out vec4 out_alb, out vec4 out_no) {
+    int mode = use_hex ? hex_mode : 0;
+    if (mode == 0) {
+        out_alb = pbr_alb_grad(vec3(uv, layer), ddx, ddy, low_tex);
+        out_no = pbr_no_grad(vec3(uv, layer), ddx, ddy, low_tex);
         return;
     }
     const mat2 TO_SKEW = mat2(1.0, 0.0, -0.57735027, 1.15470054);
@@ -183,13 +299,18 @@ void sample_hex_pbr_grad(vec2 uv, vec2 ddx, vec2 ddy, float layer, bool use_hex,
     vec2 uv2 = r2 * (uv - cen2) + cen2 + hash22_hex(v2);
     vec2 uv3 = r3 * (uv - cen3) + cen3 + hash22_hex(v3);
 
-    vec4 a1 = textureGrad(u_pbr_albedo, vec3(uv1, layer), r1 * ddx, r1 * ddy);
-    vec4 a2 = textureGrad(u_pbr_albedo, vec3(uv2, layer), r2 * ddx, r2 * ddy);
-    vec4 a3 = textureGrad(u_pbr_albedo, vec3(uv3, layer), r3 * ddx, r3 * ddy);
+    vec4 a1 = pbr_alb_grad(vec3(uv1, layer), r1 * ddx, r1 * ddy, low_tex);
+    vec4 a2 = pbr_alb_grad(vec3(uv2, layer), r2 * ddx, r2 * ddy, low_tex);
+    vec4 a3 = pbr_alb_grad(vec3(uv3, layer), r3 * ddx, r3 * ddy, low_tex);
 
-    vec4 no1 = textureGrad(u_pbr_norm_orm, vec3(uv1, layer), r1 * ddx, r1 * ddy);
-    vec4 no2 = textureGrad(u_pbr_norm_orm, vec3(uv2, layer), r2 * ddx, r2 * ddy);
-    vec4 no3 = textureGrad(u_pbr_norm_orm, vec3(uv3, layer), r3 * ddx, r3 * ddy);
+    vec4 no1;
+    vec4 no2;
+    vec4 no3;
+    if (mode >= 2) {
+        no1 = pbr_no_grad(vec3(uv1, layer), r1 * ddx, r1 * ddy, low_tex);
+        no2 = pbr_no_grad(vec3(uv2, layer), r2 * ddx, r2 * ddy, low_tex);
+        no3 = pbr_no_grad(vec3(uv3, layer), r3 * ddx, r3 * ddy, low_tex);
+    }
 
     // Luminance contrast weighting + Gain3 S-curve for albedo/AO/roughness.
     const vec3 Lw = vec3(0.2126, 0.7152, 0.0722);
@@ -202,17 +323,22 @@ void sample_hex_pbr_grad(vec2 uv, vec2 ddx, vec2 ddy, float layer, bool use_hex,
 
     out_alb = a1 * w_s.x + a2 * w_s.y + a3 * w_s.z;
 
-    // Linear weights (r=0.5) for inverse-rotated tangent normals; S-curve weights for AO/roughness.
-    vec2 n1 = transpose(r1) * (no1.rg * 2.0 - 1.0);
-    vec2 n2 = transpose(r2) * (no2.rg * 2.0 - 1.0);
-    vec2 n3 = transpose(r3) * (no3.rg * 2.0 - 1.0);
-    vec2 n_blend = n1 * wp.x + n2 * wp.y + n3 * wp.z;
-    vec2 ao_r = no1.ba * w_s.x + no2.ba * w_s.y + no3.ba * w_s.z;
-    out_no = vec4(n_blend * 0.5 + 0.5, ao_r);
+    if (mode >= 2) {
+        // Linear weights (r=0.5) for inverse-rotated tangent normals; S-curve weights for AO/roughness.
+        vec2 n1 = transpose(r1) * (no1.rg * 2.0 - 1.0);
+        vec2 n2 = transpose(r2) * (no2.rg * 2.0 - 1.0);
+        vec2 n3 = transpose(r3) * (no3.rg * 2.0 - 1.0);
+        vec2 n_blend = n1 * wp.x + n2 * wp.y + n3 * wp.z;
+        vec2 ao_r = no1.ba * w_s.x + no2.ba * w_s.y + no3.ba * w_s.z;
+        out_no = vec4(n_blend * 0.5 + 0.5, ao_r);
+    } else {
+        // Albedo-only hex: normal/ORM stays the single non-hex tap for this axis.
+        out_no = pbr_no_grad(vec3(uv, layer), ddx, ddy, low_tex);
+    }
 }
 
-void sample_hex_pbr(vec2 uv, float layer, bool use_hex, out vec4 out_alb, out vec4 out_no) {
-    sample_hex_pbr_grad(uv, dFdx(uv), dFdy(uv), layer, use_hex, out_alb, out_no);
+void sample_hex_pbr(vec2 uv, float layer, bool use_hex, bool low_tex, out vec4 out_alb, out vec4 out_no) {
+    sample_hex_pbr_grad(uv, dFdx(uv), dFdy(uv), layer, use_hex, low_tex, out_alb, out_no);
 }
 
 vec3 srgb_to_linear(vec3 c) {
@@ -339,7 +465,7 @@ float sample_csm_shadow(vec3 world_pos, vec3 n, vec3 l, float dist) {
 
     // PCSS blocker search on cascades 0 & 1 (standard 0..1 depth: stored < ndc.z - slope_bias is a blocker).
     float pen_px = 1.6;
-    if (cascade <= 1) {
+    if (terrain_pcss && cascade <= 1) {
         float search_r = ((cascade == 0) ? 4.5 : 2.8) * inv_map_size;
         float blocker_sum = 0.0;
         int blockers = 0;
@@ -377,9 +503,15 @@ float sample_csm_shadow(vec3 world_pos, vec3 n, vec3 l, float dist) {
 void main() {
     vec3 ro = u_frame.camera_pos_and_near.xyz;
     int dbg_flags = int(u_atmo.radii_km.z + 0.5);
+#if TERRAIN_USE_RUNTIME_FLAGS
     bool raw_mat = (dbg_flags & 256) != 0;
     bool fix_triplanar = (dbg_flags & 512) != 0;
     bool fix_sky_sh = (dbg_flags & 1024) != 0;
+#else
+    const bool raw_mat = TERRAIN_RAW_MAT != 0;
+    const bool fix_triplanar = TERRAIN_FIX_TRIPLANAR != 0;
+    const bool fix_sky_sh = TERRAIN_FIX_SKY_SH != 0;
+#endif
     vec3 to_cam = ro - v_world_pos;
     float dist = length(to_cam);
     vec3 v = to_cam / max(dist, 1e-4);
@@ -413,7 +545,7 @@ void main() {
     float pom_fade = 1.0 - smoothstep(22.0, 68.0, dist);
     vec2 pom_xz = v_world_pos.xz;
     float pom_shadow = 1.0;
-    if (pom_fade * pom_surface_mask > 0.02) {
+    if (terrain_pom && pom_fade * pom_surface_mask > 0.02) {
         vec2 view_xz = -v.xz / max(abs(v.y), 0.35);
         float v_len = length(view_xz);
         if (v_len > 2.5) { view_xz *= 2.5 / v_len; }
@@ -578,19 +710,19 @@ void main() {
         vec4 turf_no = vec4(0.5, 0.5, 0.85, 0.88);
         if (turf_mid_fade > 0.01) {
             vec4 turf_mid_s = (near_fade < 0.99)
-                ? texture(u_pbr_albedo, vec3((ROT37 * pom_xz) * 0.028, 1.0))
+                ? pbr_alb_tex(vec3((ROT37 * pom_xz) * 0.028, 1.0), terrain_split_aniso)
                 : vec4(0.0);
             vec4 turf_mid_no = (near_fade < 0.99)
-                ? texture(u_pbr_norm_orm, vec3((ROT37 * pom_xz) * 0.028, 1.0))
+                ? pbr_no_tex(vec3((ROT37 * pom_xz) * 0.028, 1.0), terrain_split_aniso)
                 : vec4(0.5, 0.5, 0.85, 0.88);
             vec4 turf_near_s = turf_mid_s;
             vec4 turf_near_no = turf_mid_no;
             if (near_fade > 0.01) {
-                vec4 turf_a = texture(u_pbr_albedo, vec3(pom_xz * 0.44, 1.0));
-                vec4 turf_a_no = texture(u_pbr_norm_orm, vec3(pom_xz * 0.44, 1.0));
+                vec4 turf_a = pbr_alb_tex(vec3(pom_xz * 0.44, 1.0), terrain_split_aniso);
+                vec4 turf_a_no = pbr_no_tex(vec3(pom_xz * 0.44, 1.0), terrain_split_aniso);
                 if (turf_near > 0.01) {
-                    vec4 turf_b = texture(u_pbr_albedo, vec3((ROT37 * pom_xz) * 0.36, 1.0));
-                    vec4 turf_b_no = texture(u_pbr_norm_orm, vec3((ROT37 * pom_xz) * 0.36, 1.0));
+                    vec4 turf_b = pbr_alb_tex(vec3((ROT37 * pom_xz) * 0.36, 1.0), terrain_split_aniso);
+                    vec4 turf_b_no = pbr_no_tex(vec3((ROT37 * pom_xz) * 0.36, 1.0), terrain_split_aniso);
                     float tb_w = smoothstep(0.28, 0.72, n_macro);
                     turf_near_s = mix(turf_a, turf_b, tb_w);
                     turf_near_no = mix(turf_a_no, turf_b_no, tb_w);
@@ -622,8 +754,8 @@ void main() {
         grass_col = mix(moss_dark, muted_turf, smoothstep(0.16, 0.74, tuft));
         grass_col = mix(grass_col, rusty_heather, tundra_t * 0.38);
         if (tundra_t > 0.30 && turf_mid_fade > 0.01) {
-            vec3 h_col = texture(u_pbr_albedo, vec3(pom_xz * 0.22, 7.0)).rgb;
-            vec4 h_no = texture(u_pbr_norm_orm, vec3(pom_xz * 0.22, 7.0));
+            vec3 h_col = pbr_alb_tex(vec3(pom_xz * 0.22, 7.0), terrain_split_aniso).rgb;
+            vec4 h_no = pbr_no_tex(vec3(pom_xz * 0.22, 7.0), terrain_split_aniso);
             float hw = smoothstep(0.30, 0.85, tundra_t) * turf_mid_fade;
             if (raw_mat) {
                 turf_lin = mix(turf_lin, srgb_to_linear(h_col), hw);
@@ -655,8 +787,8 @@ void main() {
             * (1.0 - smoothstep(0.54, 0.70, wear));
         vec3 duff_col = forest_duff * mix(0.75, 1.25, turf_sample.a);
         if (forest_zone > 0.04 && turf_mid_fade > 0.01) {
-            vec3 ff = texture(u_pbr_albedo, vec3(pom_xz * 0.34, 4.0)).rgb;
-            vec4 ff_no = texture(u_pbr_norm_orm, vec3(pom_xz * 0.34, 4.0));
+            vec3 ff = pbr_alb_tex(vec3(pom_xz * 0.34, 4.0), terrain_split_aniso).rgb;
+            vec4 ff_no = pbr_no_tex(vec3(pom_xz * 0.34, 4.0), terrain_split_aniso);
             vec3 ff_lin = srgb_to_linear(ff);
             float ff_luma = dot(ff_lin, vec3(0.2126, 0.7152, 0.0722));
             vec3 ff_moss = mix(ff_lin, vec3(ff_luma), 0.65) * vec3(0.42, 0.64, 0.34);
@@ -696,7 +828,7 @@ void main() {
     bool has_pbr_s = (w_scree > 0.005 || w_shore > 0.005);
     if (has_pbr_s && quad_scree) {
         vec4 pbr_s_no;
-        sample_hex_pbr(pom_xz * 0.24, 2.0, dist < 320.0, pbr_s, pbr_s_no);
+        sample_hex_pbr(pom_xz * 0.24, 2.0, dist < 320.0, terrain_split_aniso, pbr_s, pbr_s_no);
         vec3 scree_lin = srgb_to_linear(pbr_s.rgb);
         if (raw_mat) {
             scree_col = scree_lin;
@@ -740,21 +872,32 @@ void main() {
         vec4 pbr_no_z = vec4(0.5, 0.5, 0.8, 0.64);
         vec4 pbr_r;
         vec4 pbr_no;
+        // Balanced variant: the dominant micro axis keeps the aniso-8 sampler (bindings
+        // 13/14); the secondary axes route through the aniso-2 views (bindings 16/17).
+        int dom_axis = 0;
+        if (blend_w.y > blend_w.x && blend_w.y >= blend_w.z) {
+            dom_axis = 1;
+        } else if (blend_w.z > blend_w.x && blend_w.z > blend_w.y) {
+            dom_axis = 2;
+        }
+        bool low_x = terrain_split_aniso && dom_axis != 0;
+        bool low_y = terrain_split_aniso && dom_axis != 1;
+        bool low_z = terrain_split_aniso && dom_axis != 2;
         if (fix_triplanar) {
             vec2 dux = dFdx(uv_x), duy = dFdy(uv_x);
             vec2 dvx = dFdx(uv_y), dvy = dFdy(uv_y);
             vec2 dzx = dFdx(uv_z), dzy = dFdy(uv_z);
             float tw_sum = 0.0;
             if (blend_w.x > 0.02) {
-                sample_hex_pbr_grad(uv_x, dux, duy, 0.0, dist < 380.0 && blend_w.x > 0.22, r_x, pbr_no_x);
+                sample_hex_pbr_grad(uv_x, dux, duy, 0.0, dist < 380.0 && blend_w.x > 0.22, low_x, r_x, pbr_no_x);
                 tw_sum += blend_w.x;
             }
             if (blend_w.y > 0.02) {
-                sample_hex_pbr_grad(uv_y, dvx, dvy, 0.0, dist < 380.0 && blend_w.y > 0.22, r_y, pbr_no_y);
+                sample_hex_pbr_grad(uv_y, dvx, dvy, 0.0, dist < 380.0 && blend_w.y > 0.22, low_y, r_y, pbr_no_y);
                 tw_sum += blend_w.y;
             }
             if (blend_w.z > 0.02) {
-                sample_hex_pbr_grad(uv_z, dzx, dzy, 0.0, dist < 380.0 && blend_w.z > 0.22, r_z, pbr_no_z);
+                sample_hex_pbr_grad(uv_z, dzx, dzy, 0.0, dist < 380.0 && blend_w.z > 0.22, low_z, r_z, pbr_no_z);
                 tw_sum += blend_w.z;
             }
             float inv_tw = 1.0 / max(tw_sum, 1e-4);
@@ -770,13 +913,13 @@ void main() {
                 + vec3(nz2.x * sz, nz2.y, 0.0) * blend_w.z) * (1.65 * inv_tw);
         } else {
             if (blend_w.x > 0.05) {
-                sample_hex_pbr(uv_x, 0.0, dist < 380.0 && blend_w.x > 0.22, r_x, pbr_no_x);
+                sample_hex_pbr(uv_x, 0.0, dist < 380.0 && blend_w.x > 0.22, low_x, r_x, pbr_no_x);
             }
             if (blend_w.y > 0.05) {
-                sample_hex_pbr(uv_y, 0.0, dist < 380.0 && blend_w.y > 0.22, r_y, pbr_no_y);
+                sample_hex_pbr(uv_y, 0.0, dist < 380.0 && blend_w.y > 0.22, low_y, r_y, pbr_no_y);
             }
             if (blend_w.z > 0.05) {
-                sample_hex_pbr(uv_z, 0.0, dist < 380.0 && blend_w.z > 0.22, r_z, pbr_no_z);
+                sample_hex_pbr(uv_z, 0.0, dist < 380.0 && blend_w.z > 0.22, low_z, r_z, pbr_no_z);
             }
             pbr_r = r_x * blend_w.x + r_y * blend_w.y + r_z * blend_w.z;
             pbr_no = pbr_no_x * blend_w.x + pbr_no_y * blend_w.y + pbr_no_z * blend_w.z;
@@ -789,7 +932,21 @@ void main() {
         }
         // Macro-scale (55m) 2K rock sample keeps crevices & detail crisp at 200-1450m+ distance.
         float macro_rock_w = smoothstep(45.0, 260.0, dist);
-        if (macro_rock_w > 0.02) {
+        if (terrain_macro_rock && macro_rock_w > 0.02) {
+            // Balanced: keep only the two largest triplanar axes for the macro layer, renormalised.
+            vec3 macro_w = blend_w;
+            if (macro_axes < 3) {
+                int drop = 0;
+                if (macro_w.y <= macro_w.x && macro_w.y <= macro_w.z) {
+                    drop = 1;
+                } else if (macro_w.z <= macro_w.x && macro_w.z <= macro_w.y) {
+                    drop = 2;
+                }
+                if (drop == 0) { macro_w.x = 0.0; }
+                if (drop == 1) { macro_w.y = 0.0; }
+                if (drop == 2) { macro_w.z = 0.0; }
+                macro_w /= max(macro_w.x + macro_w.y + macro_w.z, 1e-4);
+            }
             vec2 muv_y = pom_xz * 0.018;
             vec2 muv_x = v_world_pos.zy * 0.018;
             vec2 muv_z = v_world_pos.xy * 0.018;
@@ -805,20 +962,20 @@ void main() {
                 vec2 mdux = dFdx(muv_x), mduy = dFdy(muv_x);
                 vec2 mdvx = dFdx(muv_y), mdvy = dFdy(muv_y);
                 vec2 mdzx = dFdx(muv_z), mdzy = dFdy(muv_z);
-                if (blend_w.x > 0.15) {
-                    mr_x = textureGrad(u_pbr_albedo, vec3(muv_x, 0.0), mdux, mduy);
-                    mno_x = textureGrad(u_pbr_norm_orm, vec3(muv_x, 0.0), mdux, mduy);
-                    mw_sum += blend_w.x;
+                if (macro_w.x > 0.15) {
+                    mr_x = pbr_alb_grad(vec3(muv_x, 0.0), mdux, mduy, terrain_split_aniso);
+                    mno_x = pbr_no_grad(vec3(muv_x, 0.0), mdux, mduy, terrain_split_aniso);
+                    mw_sum += macro_w.x;
                 }
-                if (blend_w.y > 0.15) {
-                    mr_y = textureGrad(u_pbr_albedo, vec3(muv_y, 0.0), mdvx, mdvy);
-                    mno_y = textureGrad(u_pbr_norm_orm, vec3(muv_y, 0.0), mdvx, mdvy);
-                    mw_sum += blend_w.y;
+                if (macro_w.y > 0.15) {
+                    mr_y = pbr_alb_grad(vec3(muv_y, 0.0), mdvx, mdvy, terrain_split_aniso);
+                    mno_y = pbr_no_grad(vec3(muv_y, 0.0), mdvx, mdvy, terrain_split_aniso);
+                    mw_sum += macro_w.y;
                 }
-                if (blend_w.z > 0.15) {
-                    mr_z = textureGrad(u_pbr_albedo, vec3(muv_z, 0.0), mdzx, mdzy);
-                    mno_z = textureGrad(u_pbr_norm_orm, vec3(muv_z, 0.0), mdzx, mdzy);
-                    mw_sum += blend_w.z;
+                if (macro_w.z > 0.15) {
+                    mr_z = pbr_alb_grad(vec3(muv_z, 0.0), mdzx, mdzy, terrain_split_aniso);
+                    mno_z = pbr_no_grad(vec3(muv_z, 0.0), mdzx, mdzy, terrain_split_aniso);
+                    mw_sum += macro_w.z;
                 }
                 mw_sum = max(mw_sum, 1e-4);
                 vec2 mnx2 = mno_x.rg * 2.0 - 1.0;
@@ -826,31 +983,31 @@ void main() {
                 vec2 mnz2 = mno_z.rg * 2.0 - 1.0;
                 float msx = (macro_n.x < 0.0) ? -1.0 : 1.0;
                 float msz = (macro_n.z < 0.0) ? -1.0 : 1.0;
-                macro_pert = (vec3(0.0, mnx2.y, mnx2.x * msx) * blend_w.x
-                    + vec3(mny2.x, 0.0, mny2.y) * blend_w.y
-                    + vec3(mnz2.x * msz, mnz2.y, 0.0) * blend_w.z) * (1.85 / mw_sum);
+                macro_pert = (vec3(0.0, mnx2.y, mnx2.x * msx) * macro_w.x
+                    + vec3(mny2.x, 0.0, mny2.y) * macro_w.y
+                    + vec3(mnz2.x * msz, mnz2.y, 0.0) * macro_w.z) * (1.85 / mw_sum);
             } else {
-                mr_x = (blend_w.x > 0.15) ? texture(u_pbr_albedo, vec3(muv_x, 0.0)) : vec4(0.0);
-                mr_y = (blend_w.y > 0.15) ? texture(u_pbr_albedo, vec3(muv_y, 0.0)) : vec4(0.0);
-                mr_z = (blend_w.z > 0.15) ? texture(u_pbr_albedo, vec3(muv_z, 0.0)) : vec4(0.0);
-                mno_x = (blend_w.x > 0.15) ? texture(u_pbr_norm_orm, vec3(muv_x, 0.0)) : vec4(0.5, 0.5, 0.8, 0.72);
-                mno_y = (blend_w.y > 0.15) ? texture(u_pbr_norm_orm, vec3(muv_y, 0.0)) : vec4(0.5, 0.5, 0.8, 0.72);
-                mno_z = (blend_w.z > 0.15) ? texture(u_pbr_norm_orm, vec3(muv_z, 0.0)) : vec4(0.5, 0.5, 0.8, 0.72);
+                mr_x = (macro_w.x > 0.15) ? pbr_alb_tex(vec3(muv_x, 0.0), terrain_split_aniso) : vec4(0.0);
+                mr_y = (macro_w.y > 0.15) ? pbr_alb_tex(vec3(muv_y, 0.0), terrain_split_aniso) : vec4(0.0);
+                mr_z = (macro_w.z > 0.15) ? pbr_alb_tex(vec3(muv_z, 0.0), terrain_split_aniso) : vec4(0.0);
+                mno_x = (macro_w.x > 0.15) ? pbr_no_tex(vec3(muv_x, 0.0), terrain_split_aniso) : vec4(0.5, 0.5, 0.8, 0.72);
+                mno_y = (macro_w.y > 0.15) ? pbr_no_tex(vec3(muv_y, 0.0), terrain_split_aniso) : vec4(0.5, 0.5, 0.8, 0.72);
+                mno_z = (macro_w.z > 0.15) ? pbr_no_tex(vec3(muv_z, 0.0), terrain_split_aniso) : vec4(0.5, 0.5, 0.8, 0.72);
                 mw_sum = max(
-                    (blend_w.x > 0.15 ? blend_w.x : 0.0)
-                    + (blend_w.y > 0.15 ? blend_w.y : 0.0)
-                    + (blend_w.z > 0.15 ? blend_w.z : 0.0),
+                    (macro_w.x > 0.15 ? macro_w.x : 0.0)
+                    + (macro_w.y > 0.15 ? macro_w.y : 0.0)
+                    + (macro_w.z > 0.15 ? macro_w.z : 0.0),
                     1e-4
                 );
                 vec2 mnx2 = mno_x.rg * 2.0 - 1.0;
                 vec2 mny2 = mno_y.rg * 2.0 - 1.0;
                 vec2 mnz2 = mno_z.rg * 2.0 - 1.0;
-                macro_pert = (vec3(0.0, mnx2.y, mnx2.x) * blend_w.x
-                    + vec3(mny2.x, 0.0, mny2.y) * blend_w.y
-                    + vec3(mnz2.x, mnz2.y, 0.0) * blend_w.z) * (1.85 / mw_sum);
+                macro_pert = (vec3(0.0, mnx2.y, mnx2.x) * macro_w.x
+                    + vec3(mny2.x, 0.0, mny2.y) * macro_w.y
+                    + vec3(mnz2.x, mnz2.y, 0.0) * macro_w.z) * (1.85 / mw_sum);
             }
-            vec4 macro_r = (mr_x * blend_w.x + mr_y * blend_w.y + mr_z * blend_w.z) / mw_sum;
-            vec4 macro_no = (mno_x * blend_w.x + mno_y * blend_w.y + mno_z * blend_w.z) / mw_sum;
+            vec4 macro_r = (mr_x * macro_w.x + mr_y * macro_w.y + mr_z * macro_w.z) / mw_sum;
+            vec4 macro_no = (mno_x * macro_w.x + mno_y * macro_w.y + mno_z * macro_w.z) / mw_sum;
             pbr_r = mix(pbr_r, macro_r, macro_rock_w * 0.65);
             pbr_no = mix(pbr_no, macro_no, macro_rock_w * 0.60);
             rock_pbr_pert = mix(rock_pbr_pert, macro_pert, macro_rock_w * 0.72);
@@ -870,8 +1027,8 @@ void main() {
         rock_rough = mix(rock_rough, clamp(pbr_no.a, 0.60, 0.85), 0.70);
         if (elev < water_level + 7.5) {
             float slate_w = 1.0 - smoothstep(water_level + 1.5, water_level + 7.5, elev);
-            vec3 slate_c = texture(u_pbr_albedo, vec3(uv_y * 1.4, 6.0)).rgb;
-            vec4 slate_no = texture(u_pbr_norm_orm, vec3(uv_y * 1.4, 6.0));
+            vec3 slate_c = pbr_alb_tex(vec3(uv_y * 1.4, 6.0), terrain_split_aniso).rgb;
+            vec4 slate_no = pbr_no_tex(vec3(uv_y * 1.4, 6.0), terrain_split_aniso);
             vec3 slate_lin = srgb_to_linear(slate_c);
             rock_col = raw_mat
                 ? mix(rock_col, slate_lin, slate_w * 0.78)
@@ -888,8 +1045,8 @@ void main() {
     float snow_ao = 0.92;
     float snow_rough = 0.86;
     if (w_snow > 0.005 && quad_snow) {
-        vec4 pbr_sn = texture(u_pbr_albedo, vec3(pom_xz * 0.12, 5.0));
-        vec4 pbr_sn_no = texture(u_pbr_norm_orm, vec3(pom_xz * 0.12, 5.0));
+        vec4 pbr_sn = pbr_alb_tex(vec3(pom_xz * 0.12, 5.0), terrain_split_aniso);
+        vec4 pbr_sn_no = pbr_no_tex(vec3(pom_xz * 0.12, 5.0), terrain_split_aniso);
         vec3 snow_lin = srgb_to_linear(pbr_sn.rgb);
         snow_col = raw_mat
             ? snow_lin
@@ -982,31 +1139,35 @@ void main() {
     roughness = mix(roughness, 0.05, shore_puddle);
 
     // 4 Seasons: Spring (0), Summer (1), Autumn (2), Winter (3) + Dynamic Wetness & Puddles.
-    float season_f = u_atmo.weather_and_season.x;
+    // TERRAIN_SEASONS=0 (low) skips both season grading and wetness/puddle grading.
     float snow_p = u_atmo.weather_and_season.z;
-    float wet = u_atmo.weather_and_season.w * above_water;
-    float is_spring = clamp(1.0 - abs(season_f - 0.0), 0.0, 1.0);
-    float is_autumn = clamp(1.0 - abs(season_f - 2.0), 0.0, 1.0);
-    float is_winter = clamp(1.0 - abs(season_f - 3.0), 0.0, 1.0);
+    float effective_snow = b_snow;
+    if (terrain_seasons) {
+        float season_f = u_atmo.weather_and_season.x;
+        float wet = u_atmo.weather_and_season.w * above_water;
+        float is_spring = clamp(1.0 - abs(season_f - 0.0), 0.0, 1.0);
+        float is_autumn = clamp(1.0 - abs(season_f - 2.0), 0.0, 1.0);
+        float is_winter = clamp(1.0 - abs(season_f - 3.0), 0.0, 1.0);
 
-    float veg_mask = clamp(b_grass * (1.0 - b_snow) * above_water, 0.0, 1.0);
-    albedo = mix(albedo, albedo * vec3(0.92, 1.18, 0.88), is_spring * veg_mask * 0.65);
-    vec3 autumn_col = mix(vec3(0.14, 0.075, 0.022), vec3(0.19, 0.125, 0.032), n_macro);
-    albedo = mix(albedo, autumn_col, is_autumn * veg_mask * (0.52 + 0.38 * n_mid));
+        float veg_mask = clamp(b_grass * (1.0 - b_snow) * above_water, 0.0, 1.0);
+        albedo = mix(albedo, albedo * vec3(0.92, 1.18, 0.88), is_spring * veg_mask * 0.65);
+        vec3 autumn_col = mix(vec3(0.14, 0.075, 0.022), vec3(0.19, 0.125, 0.032), n_macro);
+        albedo = mix(albedo, autumn_col, is_autumn * veg_mask * (0.52 + 0.38 * n_mid));
 
-    float melt_patch = 0.0;
-    float melt_season = max(is_winter, snow_p * 0.62);
-    if (melt_season > 0.0) {
-        float melt_n = fbm3(v_world_pos.xz * 0.09) * 0.65 + n_mid * 0.35;
-        melt_patch = smoothstep(0.28, 0.68, melt_n + (elev - water_level) * 0.008 - gully_mask * 0.18);
+        float melt_patch = 0.0;
+        float melt_season = max(is_winter, snow_p * 0.62);
+        if (melt_season > 0.0) {
+            float melt_n = fbm3(v_world_pos.xz * 0.09) * 0.65 + n_mid * 0.35;
+            melt_patch = smoothstep(0.28, 0.68, melt_n + (elev - water_level) * 0.008 - gully_mask * 0.18);
+        }
+        float season_snow = melt_season
+            * smoothstep(0.34, 0.14, slope)
+            * smoothstep(water_level + 1.0, water_level + 6.5, elev)
+            * mix(1.0, melt_patch, near_fade * 0.75 + 0.25);
+        albedo = mix(albedo, vec3(0.76, 0.81, 0.88), season_snow * 0.90);
+        roughness = mix(roughness, 0.42, season_snow * 0.85);
+        effective_snow = max(b_snow, season_snow);
     }
-    float season_snow = melt_season
-        * smoothstep(0.34, 0.14, slope)
-        * smoothstep(water_level + 1.0, water_level + 6.5, elev)
-        * mix(1.0, melt_patch, near_fade * 0.75 + 0.25);
-    albedo = mix(albedo, vec3(0.76, 0.81, 0.88), season_snow * 0.90);
-    roughness = mix(roughness, 0.42, season_snow * 0.85);
-    float effective_snow = max(b_snow, season_snow);
 
     if (!raw_mat) {
         // Multi-octave macro variation (@margoengine/materials: 40m / 10m / 2.5m, 4:2:1 weights).
@@ -1020,21 +1181,23 @@ void main() {
         roughness = clamp(roughness + 0.10 * mr_n, 0.02, 1.0);
     }
 
-    float shore_wet = smoothstep(water_level + 1.6, water_level - 0.1, elev);
-    float eff_wet = max(wet, shore_wet * 0.85);
-    if (eff_wet > 0.005) {
-        float wet_dry = eff_wet * (1.0 - effective_snow);
-        float wet_share = 1.0 - (1.0 - 0.60) * (1.0 - exp(-3.0 * wet_dry)) / (1.0 - exp(-3.0));
-        albedo *= wet_share;
-        roughness = mix(roughness, roughness * 0.30, wet_dry * 0.88);
-        mat_f0 = mix(mat_f0, 0.020, wet_dry * 0.75);
-        float wet_snow = eff_wet * effective_snow;
-        albedo = mix(albedo, vec3(0.60, 0.65, 0.68), wet_snow * 0.55);
-        roughness = mix(roughness, 0.35, wet_snow * 0.75);
-        float puddle_n = noise2d(v_world_pos.xz * 0.28 + vec2(3.1, 7.4));
-        float puddle = smoothstep(0.48, 0.72, puddle_n) * (1.0 - smoothstep(0.05, 0.14, slope)) * wet_dry;
-        albedo *= mix(1.0, 0.52, puddle);
-        roughness = mix(roughness, 0.04, puddle);
+    if (terrain_seasons) {
+        float shore_wet = smoothstep(water_level + 1.6, water_level - 0.1, elev);
+        float eff_wet = max(u_atmo.weather_and_season.w * above_water, shore_wet * 0.85);
+        if (eff_wet > 0.005) {
+            float wet_dry = eff_wet * (1.0 - effective_snow);
+            float wet_share = 1.0 - (1.0 - 0.60) * (1.0 - exp(-3.0 * wet_dry)) / (1.0 - exp(-3.0));
+            albedo *= wet_share;
+            roughness = mix(roughness, roughness * 0.30, wet_dry * 0.88);
+            mat_f0 = mix(mat_f0, 0.020, wet_dry * 0.75);
+            float wet_snow = eff_wet * effective_snow;
+            albedo = mix(albedo, vec3(0.60, 0.65, 0.68), wet_snow * 0.55);
+            roughness = mix(roughness, 0.35, wet_snow * 0.75);
+            float puddle_n = noise2d(v_world_pos.xz * 0.28 + vec2(3.1, 7.4));
+            float puddle = smoothstep(0.48, 0.72, puddle_n) * (1.0 - smoothstep(0.05, 0.14, slope)) * wet_dry;
+            albedo *= mix(1.0, 0.52, puddle);
+            roughness = mix(roughness, 0.04, puddle);
+        }
     }
 
     // Zero-tap 3D screen-space derivative bump mapping (dFdx/dFdy).
@@ -1138,7 +1301,7 @@ void main() {
     float caust_g = 0.0;
     bool cam_uw = ro.y < water_level;
     float caust_dist = 1.0 - smoothstep(22.0, 75.0, dist);
-    if (depth_below > 0.01) {
+    if (terrain_underwater && depth_below > 0.01) {
         float flat_mask = 1.0 - smoothstep(0.25, 0.55, slope);
         float uw_det_fade = smoothstep(0.05, 0.8, depth_below) * (1.0 - smoothstep(18.0, 55.0, dist)) * flat_mask;
         if (uw_det_fade > 0.001) {
@@ -1184,7 +1347,7 @@ void main() {
     }
 
     vec3 direct = (kd * albedo * INV_PI + spec * mix(0.38, 1.0, above_water)) * sun_radiance * n_dot_l;
-    if (depth_below > 0.01) {
+    if (terrain_underwater && depth_below > 0.01) {
         float c_boost = mix(0.38, 1.75, float(cam_uw));
         float c_atten = exp(-depth_below * 0.08) * max(n.y, 0.0) * shadow * caust_dist * c_boost;
         direct += (sun_t * vec3(1.02, 0.98, 0.84)) * caustics_rgb * (sun_above * c_atten);
@@ -1244,33 +1407,35 @@ void main() {
     vec3 color = direct + ambient;
 
     // External dynamic HDR point lights (GGX diffuse + specular).
-    for (int pli = 0; pli < MAX_POINT_LIGHTS; pli++) {
-        vec4 col_int = u_shadow.point_lights_col_int[pli];
-        if (col_int.w <= 0.001) continue;
-        vec4 pos_rad = u_shadow.point_lights_pos_rad[pli];
-        vec3 to_l = pos_rad.xyz - v_world_pos;
-        float d2 = dot(to_l, to_l);
-        float rad = max(pos_rad.w, 0.1);
-        if (d2 >= rad * rad) continue;
-        float d = sqrt(d2);
-        vec3 pl = to_l / max(d, 1e-4);
-        float win = clamp(1.0 - pow(d / rad, 4.0), 0.0, 1.0);
-        float att = (win * win) / (d2 + 1.0);
-        float p_ndl = max(dot(n, pl), 0.0);
-        if (p_ndl <= 0.001) continue;
-        vec3 ph = normalize(pl + v);
-        float p_ndh = max(dot(n, ph), 0.0);
-        float p_hdv = max(dot(ph, v), 0.0);
-        vec3 p_f = fresnel_schlick(p_hdv, f0);
-        float p_d = distribution_ggx(p_ndh, roughness);
-        float p_g = g_v * geometry_schlick(p_ndl, roughness);
-        vec3 p_spec = (p_d * p_g * p_f) / max(4.0 * n_dot_v * p_ndl, 1e-4);
-        vec3 p_kd = vec3(1.0) - p_f;
-        float uw_caust_mod = (depth_below > 0.01) ? (0.82 + 0.36 * caust_g) : 1.0;
-        color += (p_kd * albedo * INV_PI + p_spec * mix(0.55, 1.0, above_water)) * (col_int.rgb * col_int.w * att * uw_caust_mod) * p_ndl * ao;
+    if (terrain_point_lights) {
+        for (int pli = 0; pli < MAX_POINT_LIGHTS; pli++) {
+            vec4 col_int = u_shadow.point_lights_col_int[pli];
+            if (col_int.w <= 0.001) continue;
+            vec4 pos_rad = u_shadow.point_lights_pos_rad[pli];
+            vec3 to_l = pos_rad.xyz - v_world_pos;
+            float d2 = dot(to_l, to_l);
+            float rad = max(pos_rad.w, 0.1);
+            if (d2 >= rad * rad) continue;
+            float d = sqrt(d2);
+            vec3 pl = to_l / max(d, 1e-4);
+            float win = clamp(1.0 - pow(d / rad, 4.0), 0.0, 1.0);
+            float att = (win * win) / (d2 + 1.0);
+            float p_ndl = max(dot(n, pl), 0.0);
+            if (p_ndl <= 0.001) continue;
+            vec3 ph = normalize(pl + v);
+            float p_ndh = max(dot(n, ph), 0.0);
+            float p_hdv = max(dot(ph, v), 0.0);
+            vec3 p_f = fresnel_schlick(p_hdv, f0);
+            float p_d = distribution_ggx(p_ndh, roughness);
+            float p_g = g_v * geometry_schlick(p_ndl, roughness);
+            vec3 p_spec = (p_d * p_g * p_f) / max(4.0 * n_dot_v * p_ndl, 1e-4);
+            vec3 p_kd = vec3(1.0) - p_f;
+            float uw_caust_mod = (depth_below > 0.01) ? (0.82 + 0.36 * caust_g) : 1.0;
+            color += (p_kd * albedo * INV_PI + p_spec * mix(0.55, 1.0, above_water)) * (col_int.rgb * col_int.w * att * uw_caust_mod) * p_ndl * ao;
+        }
     }
 
-    if (ro.y < water_level) {
+    if (terrain_underwater && ro.y < water_level) {
         vec3 uw_trans = exp(-dist * vec3(0.046, 0.016, 0.010));
         float uw_light = clamp(max(l.y, 0.0) * 2.0, 0.0, 1.0) * sun_above + 0.08 * moon_weight + 0.018;
         float fwd_sun = pow(max(dot(-v, l), 0.0), 3.0) * sun_above;

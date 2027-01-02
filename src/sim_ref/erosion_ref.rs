@@ -201,7 +201,10 @@ pub fn droplet_erode_batch(
     }
 
     let n = size as i32;
-    let h_fixed: Vec<i32> = heights.iter().map(|&h| (h * SCALE).round() as i32).collect();
+    let h_fixed: Vec<i32> = heights
+        .iter()
+        .map(|&h| (h * SCALE).round() as i32)
+        .collect();
     let mut h_delta = vec![0i32; heights.len()];
 
     let read_h = |x: i32, y: i32| -> f32 { (h_fixed[(y * n + x) as usize] as f32) * INV_SCALE };
@@ -231,7 +234,12 @@ pub fn droplet_erode_batch(
     let max_spawn = (n - 7) as f32;
 
     for gid in 0..params.droplet_count {
-        let mut rng = wang_hash(gid ^ params.batch_seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223));
+        let mut rng = wang_hash(
+            gid ^ params
+                .batch_seed
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223),
+        );
 
         let mut pos_x = min_spawn + rand01(&mut rng) * (max_spawn - min_spawn);
         let mut pos_y = min_spawn + rand01(&mut rng) * (max_spawn - min_spawn);
@@ -300,8 +308,8 @@ pub fn droplet_erode_batch(
             let nh10 = read_h(n_x + 1, n_y);
             let nh01 = read_h(n_x, n_y + 1);
             let nh11 = read_h(n_x + 1, n_y + 1);
-            let new_h = (nh00 * (1.0 - nu) + nh10 * nu) * (1.0 - nv)
-                + (nh01 * (1.0 - nu) + nh11 * nu) * nv;
+            let new_h =
+                (nh00 * (1.0 - nu) + nh10 * nu) * (1.0 - nv) + (nh01 * (1.0 - nu) + nh11 * nu) * nv;
 
             let delta_h = new_h - old_h;
             let capacity = (-delta_h).max(MIN_SLOPE) * speed * water * CAPACITY;
@@ -482,7 +490,8 @@ mod tests {
                 water_level_m: 0.0,
             },
         );
-        let budget_err = (stats.total_eroded_m - stats.total_deposited_m - stats.residual_sediment_m).abs();
+        let budget_err =
+            (stats.total_eroded_m - stats.total_deposited_m - stats.residual_sediment_m).abs();
         assert!(
             budget_err < 1e-3,
             "droplet sediment budget mismatch: err={budget_err}"

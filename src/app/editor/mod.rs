@@ -1667,6 +1667,7 @@ pub fn draw_editor_ui(
         &mut editor.runtime,
         scene,
         editor.chrome.selected_entity,
+        metrics,
         &mut actions,
     );
     draw_editor_dialogs(&ctx, editor, scene);

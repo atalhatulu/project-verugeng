@@ -11,8 +11,13 @@ use super::theme::{
     card_frame,
 };
 use super::widgets::{
-    action_button, pin_button, section_block, segmented_row, slider_row_float, slider_row_hhmm,
+    action_button, filter_input, pin_button, section_block, segmented_row, slider_row_float,
+    slider_row_hhmm,
 };
+
+fn section_matches(filter: &str, keywords: &str) -> bool {
+    filter.is_empty() || keywords.contains(filter)
+}
 use super::{EditorMetrics, EditorState};
 
 fn format_override_value(v: &crate::scene::asset::OverrideValue) -> String {
@@ -839,6 +844,9 @@ fn draw_entity_inspector(
     }
 
     ui.add_space(SPACE_XS);
+    filter_input(ui, &mut editor.chrome.inspector_filter, "Search properties...");
+    let prop_filter = editor.chrome.inspector_filter.trim().to_ascii_lowercase();
+    ui.add_space(SPACE_XS);
     egui::ScrollArea::vertical()
         .id_salt("entity_inspector_scroll")
         .show(ui, |ui| {
@@ -867,9 +875,43 @@ fn draw_entity_inspector(
                             .color(TEXT_MUTED),
                         );
                         ui.add_space(SPACE_XS);
-                    } else {
+                    } else if section_matches(&prop_filter, "transform position rotation scale xyz") {
                         card_frame().show(ui, |ui| {
                             section_block(ui, "ent_transform", "Transform", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("Reset")
+                                                            .size(10.0)
+                                                            .color(TEXT_MUTED),
+                                                    )
+                                                    .fill(BG_INPUT)
+                                                    .stroke(egui::Stroke::new(1.0, HAIRLINE))
+                                                    .corner_radius(egui::CornerRadius::same(
+                                                        RADIUS_BUTTON,
+                                                    )),
+                                                )
+                                                .on_hover_text("Reset Transform to defaults")
+                                                .clicked()
+                                            {
+                                                scene
+                                                    .runtime
+                                                    .set_local_transform(
+                                                        handle,
+                                                        TransformData::default(),
+                                                    );
+                                                editor.push_log(format!(
+                                                    "Reset Transform on {}",
+                                                    scene.runtime.names[idx]
+                                                ));
+                                            }
+                                        },
+                                    );
+                                });
                                 if let Some(mut tr) = scene.runtime.local_transform(handle) {
                                     let mut changed = false;
                                     changed |= draw_godot_vec3_group(

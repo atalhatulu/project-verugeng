@@ -51,6 +51,13 @@ fn main() -> ExitCode {
     let initial_season = parse_season(&args);
     let initial_weather = parse_weather(&args);
     let dump_heightmap_path = parse_dump_heightmap_path(&args);
+    let terrain_variant = match parse_terrain_variant(&args) {
+        Ok(v) => v,
+        Err(err) => {
+            log::error!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
     match run_windowed(
         config,
         smoke_frames,
@@ -73,6 +80,7 @@ fn main() -> ExitCode {
         initial_season,
         initial_weather,
         dump_heightmap_path,
+        terrain_variant,
     ) {
         Ok(outcome) => {
             log::info!(
@@ -100,6 +108,25 @@ fn parse_fix_sky_sh(args: &[String]) -> bool {
         }
     }
     enabled
+}
+
+/// Startup-only terrain shader variant: `--terrain-variant <name>` / `--terrain-variant=<name>`
+/// wins over `VERUGENG_TERRAIN_VARIANT`; unset means the default variant (or compat when the
+/// legacy flag switches are active, resolved in VulkanRenderer::new).
+fn parse_terrain_variant(
+    args: &[String],
+) -> Result<Option<verugeng::gfx::terrain_variant_table::TerrainVariant>, String> {
+    let mut cli_value: Option<&str> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--terrain-variant" {
+            cli_value = iter.next().map(String::as_str);
+        } else if let Some(rest) = arg.strip_prefix("--terrain-variant=") {
+            cli_value = Some(rest);
+        }
+    }
+    let env_value = std::env::var("VERUGENG_TERRAIN_VARIANT").ok();
+    verugeng::gfx::terrain_variant_table::parse_requested_variant(cli_value, env_value.as_deref())
 }
 
 fn parse_debug_view(args: &[String]) -> Option<verugeng::scene::world::DebugViewMode> {
@@ -277,10 +304,25 @@ fn parse_camera_override(args: &[String]) -> Option<([f32; 3], f32, f32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_camera_override, parse_time_hours};
+    use super::{parse_camera_override, parse_terrain_variant, parse_time_hours};
+    use verugeng::gfx::terrain_variant_table::TerrainVariant;
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_terrain_variant_flag() {
+        assert_eq!(
+            parse_terrain_variant(&args(&["--terrain-variant=balanced"])),
+            Ok(Some(TerrainVariant::Balanced))
+        );
+        assert_eq!(
+            parse_terrain_variant(&args(&["--terrain-variant", "low"])),
+            Ok(Some(TerrainVariant::Low))
+        );
+        assert_eq!(parse_terrain_variant(&args(&[])), Ok(None));
+        assert!(parse_terrain_variant(&args(&["--terrain-variant=ultra"])).is_err());
     }
 
     #[test]

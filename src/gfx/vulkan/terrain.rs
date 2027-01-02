@@ -6,8 +6,10 @@ use gpu_allocator::vulkan::Allocator;
 
 use crate::core::error::EngineError;
 use crate::gfx::budget::{VramBudgetTracker, VramCategory};
+use crate::gfx::terrain_variant_table::TerrainVariant;
 use crate::gfx::vulkan::buffer::GpuBuffer;
 use crate::gfx::vulkan::image::GpuImage;
+use crate::gfx::vulkan::materials::PBR_MIPS;
 use crate::gfx::vulkan::pipeline::{create_compute_pipeline, create_shader_module};
 use crate::gfx::vulkan::sync::{FRAMES_IN_FLIGHT, cmd_image_barrier};
 use crate::scene::terrain::TerrainHeightField;
@@ -39,10 +41,31 @@ const CLIPMAP_VERT_SPV: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/shaders/terrain/clipmap.vert.spv"
 ));
-const CLIPMAP_FRAG_SPV: &[u8] = include_bytes!(concat!(
+const CLIPMAP_FRAG_SPV_DEFAULT: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
-    "/shaders/terrain/clipmap.frag.spv"
+    "/shaders/terrain/clipmap.frag.default.spv"
 ));
+const CLIPMAP_FRAG_SPV_BALANCED: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shaders/terrain/clipmap.frag.balanced.spv"
+));
+const CLIPMAP_FRAG_SPV_LOW: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shaders/terrain/clipmap.frag.low.spv"
+));
+const CLIPMAP_FRAG_SPV_COMPAT: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shaders/terrain/clipmap.frag.compat.spv"
+));
+
+fn clipmap_frag_spv(variant: TerrainVariant) -> &'static [u8] {
+    match variant {
+        TerrainVariant::Default => CLIPMAP_FRAG_SPV_DEFAULT,
+        TerrainVariant::Balanced => CLIPMAP_FRAG_SPV_BALANCED,
+        TerrainVariant::Low => CLIPMAP_FRAG_SPV_LOW,
+        TerrainVariant::Compat => CLIPMAP_FRAG_SPV_COMPAT,
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -71,6 +94,10 @@ pub struct TerrainSystem {
     noise_lut: GpuImage,
     sampler: vk::Sampler,
     repeat_sampler: vk::Sampler,
+    /// Variant-selected sampler for bindings 16/17 (aniso 2 for balanced) or 13/14 (aniso 1
+    /// for low). Unused in default/compat.
+    alt_sampler: vk::Sampler,
+    variant: TerrainVariant,
 
     pub ring_count: u32,
     pub base_cell_size_m: f32,
@@ -129,6 +156,8 @@ impl TerrainSystem {
         pbr_albedo_view: vk::ImageView,
         pbr_norm_orm_view: vk::ImageView,
         pbr_sampler: vk::Sampler,
+        variant: TerrainVariant,
+        anisotropy_supported: bool,
         wireframe_supported: bool,
     ) -> Result<Self, EngineError> {
         let hm_extent = vk::Extent2D {
@@ -207,6 +236,27 @@ impl TerrainSystem {
                 EngineError::Vulkan(format!("create terrain repeat sampler failed: {e}"))
             })?;
 
+        // Variant sampler: aniso 2 for balanced (bindings 16/17), aniso 1 for low (bound on
+        // 13/14 so both PBR arrays sample without anisotropy). Default/compat bind the main
+        // aniso-8 sampler everywhere.
+        let alt_aniso = match variant {
+            TerrainVariant::Balanced => 2.0,
+            _ => 1.0,
+        };
+        let alt_sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::REPEAT)
+            .address_mode_v(vk::SamplerAddressMode::REPEAT)
+            .address_mode_w(vk::SamplerAddressMode::REPEAT)
+            .anisotropy_enable(anisotropy_supported && alt_aniso > 1.0)
+            .max_anisotropy(if anisotropy_supported { alt_aniso } else { 1.0 })
+            .min_lod(0.0)
+            .max_lod(PBR_MIPS as f32);
+        let alt_sampler = unsafe { device.create_sampler(&alt_sampler_info, None) }
+            .map_err(|e| EngineError::Vulkan(format!("create terrain alt sampler failed: {e}")))?;
+
         let (verts, solid_idx, ring_idx) = build_clipmap_mesh(RING_GRID_HALF, INNER_HOLE_HALF);
         let vertex_buffer = GpuBuffer::new_host_visible(
             device,
@@ -254,7 +304,7 @@ impl TerrainSystem {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 40,
+                descriptor_count: 46,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -421,6 +471,16 @@ impl TerrainSystem {
                     vk::DescriptorType::STORAGE_BUFFER,
                     vk::ShaderStageFlags::FRAGMENT,
                 ),
+                binding(
+                    16,
+                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ),
+                binding(
+                    17,
+                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ),
             ],
         )?;
         let push_ranges = [vk::PushConstantRange {
@@ -433,7 +493,7 @@ impl TerrainSystem {
             device,
             draw_pipeline_layout,
             CLIPMAP_VERT_SPV,
-            CLIPMAP_FRAG_SPV,
+            clipmap_frag_spv(variant),
             hdr_format,
             depth_format,
             vk::PolygonMode::FILL,
@@ -443,7 +503,7 @@ impl TerrainSystem {
                 device,
                 draw_pipeline_layout,
                 CLIPMAP_VERT_SPV,
-                CLIPMAP_FRAG_SPV,
+                clipmap_frag_spv(variant),
                 hdr_format,
                 depth_format,
                 vk::PolygonMode::LINE,
@@ -476,6 +536,8 @@ impl TerrainSystem {
             noise_lut,
             sampler,
             repeat_sampler,
+            alt_sampler,
+            variant,
             vertex_buffer,
             solid_index_buffer,
             solid_index_count: solid_idx.len() as u32,
@@ -630,12 +692,29 @@ impl TerrainSystem {
             .sampler(self.repeat_sampler)
             .image_view(self.noise_lut.view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let main_pbr_sampler = if self.variant == TerrainVariant::Low {
+            self.alt_sampler
+        } else {
+            pbr_sampler
+        };
+        let alt_bind_sampler = match self.variant {
+            TerrainVariant::Balanced | TerrainVariant::Low => self.alt_sampler,
+            _ => pbr_sampler,
+        };
         let pbr_albedo_sample = [vk::DescriptorImageInfo::default()
-            .sampler(pbr_sampler)
+            .sampler(main_pbr_sampler)
             .image_view(pbr_albedo_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         let pbr_norm_orm_sample = [vk::DescriptorImageInfo::default()
-            .sampler(pbr_sampler)
+            .sampler(main_pbr_sampler)
+            .image_view(pbr_norm_orm_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let pbr_albedo_lo_sample = [vk::DescriptorImageInfo::default()
+            .sampler(alt_bind_sampler)
+            .image_view(pbr_albedo_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let pbr_norm_orm_lo_sample = [vk::DescriptorImageInfo::default()
+            .sampler(alt_bind_sampler)
             .image_view(pbr_norm_orm_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
 
@@ -704,6 +783,16 @@ impl TerrainSystem {
                     .dst_binding(14)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(&pbr_norm_orm_sample),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.draw_sets[i])
+                    .dst_binding(16)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&pbr_albedo_lo_sample),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.draw_sets[i])
+                    .dst_binding(17)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&pbr_norm_orm_lo_sample),
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }
@@ -1430,6 +1519,10 @@ impl TerrainSystem {
         self.sampler
     }
 
+    pub fn variant(&self) -> TerrainVariant {
+        self.variant
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn attach_phase2a_resources(
         &self,
@@ -1845,6 +1938,7 @@ impl TerrainSystem {
             device.destroy_descriptor_set_layout(self.heightmap_set_layout, None);
 
             device.destroy_descriptor_pool(self.pool, None);
+            device.destroy_sampler(self.alt_sampler, None);
             device.destroy_sampler(self.repeat_sampler, None);
             device.destroy_sampler(self.sampler, None);
         }

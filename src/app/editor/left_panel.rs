@@ -193,12 +193,19 @@ fn draw_left_panel_contents(
         .show(ui, |ui| {
             ui.set_min_height(scene_h - SPACE_SM * 2.0);
             ui.set_max_height(scene_h - SPACE_SM * 2.0);
+            let live_count = scene.runtime.alive.iter().filter(|&&a| a).count();
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new("Scene")
                         .strong()
                         .size(12.0)
                         .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    egui::RichText::new(format!("({live_count})"))
+                        .monospace()
+                        .size(10.5)
+                        .color(TEXT_MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let tip = if editor.chrome.left_pinned {
@@ -637,6 +644,18 @@ fn draw_runtime_node_tree(
                     } else {
                         "Double-click to focus"
                     });
+                if has_children {
+                    ui.label(
+                        egui::RichText::new(format!("({})", children.len()))
+                            .monospace()
+                            .size(10.0)
+                            .color(if is_sel {
+                                TEXT_ON_ACCENT
+                            } else {
+                                TEXT_MUTED
+                            }),
+                    );
+                }
                 resp.context_menu(|ui| {
                     if ui.button("Focus (F)").clicked() {
                         menu_focus = true;

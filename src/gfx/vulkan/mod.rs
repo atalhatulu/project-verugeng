@@ -434,12 +434,23 @@ impl VulkanRenderer {
         scene: &SceneState,
         width: u32,
         height: u32,
+        requested_terrain_variant: Option<crate::gfx::terrain_variant_table::TerrainVariant>,
     ) -> Result<Self, EngineError> {
         let mut context = VulkanContext::new(
             window_handle,
             display_handle,
             config.render.enable_validation,
         )?;
+
+        // Startup-only variant selection: the three legacy flag switches force compat;
+        // otherwise the requested preset (default when unset). Runtime debug_view stays runtime.
+        let terrain_variant = crate::gfx::terrain_variant_table::select_variant(
+            scene.raw_materials,
+            scene.fix_triplanar,
+            scene.fix_sky_sh,
+            requested_terrain_variant,
+        );
+        log::info!("Terrain shader variant: {}", terrain_variant.as_str());
 
         let mut budget = VramBudgetTracker::from_config(&config.vram);
         if let Some((driver_budget, driver_usage)) = context.query_vram_budget_bytes() {
@@ -534,6 +545,8 @@ impl VulkanRenderer {
             materials.albedo_height.view,
             materials.normal_orm.view,
             materials.sampler,
+            terrain_variant,
+            context.anisotropy_supported,
             context.wireframe_supported,
         )?;
 
@@ -961,28 +974,32 @@ impl VulkanRenderer {
             }};
         }
 
-        let sky_view_spv = compile_glsl_to_spv("sky/sky_view.comp")?;
-        let fullscreen_vert_spv = compile_glsl_to_spv("sky/fullscreen.vert")?;
-        let sky_hdr_frag_spv = compile_glsl_to_spv("sky/sky_hdr.frag")?;
-        let tonemap_frag_spv = compile_glsl_to_spv("post/tonemap_agx.frag")?;
-        let terrain_vert_spv = compile_glsl_to_spv("terrain/clipmap.vert")?;
-        let terrain_frag_spv = compile_glsl_to_spv("terrain/clipmap.frag")?;
-        let clouds_comp_spv = compile_glsl_to_spv("clouds/clouds.comp")?;
-        let cloud_comp_frag_spv = compile_glsl_to_spv("clouds/cloud_composite.frag")?;
-        let water_vert_spv = compile_glsl_to_spv("water/water.vert")?;
-        let water_frag_spv = compile_glsl_to_spv("water/water.frag")?;
-        let foliage_vert_spv = compile_glsl_to_spv("foliage/foliage.vert")?;
-        let foliage_frag_spv = compile_glsl_to_spv("foliage/foliage.frag")?;
-        let gtao_spv = compile_glsl_to_spv("post/gtao.comp")?;
-        let gtao_blur_spv = compile_glsl_to_spv("post/gtao_blur.comp")?;
-        let froxel_inject_spv = compile_glsl_to_spv("post/froxel_inject.comp")?;
-        let froxel_integrate_spv = compile_glsl_to_spv("post/froxel_integrate.comp")?;
-        let taa_spv = compile_glsl_to_spv("post/taa.comp")?;
-        let bloom_down_spv = compile_glsl_to_spv("post/bloom_down.comp")?;
-        let bloom_up_spv = compile_glsl_to_spv("post/bloom_up.comp")?;
-        let wind_field_spv = compile_glsl_to_spv("sim/wind_field.comp")?;
-        let swe_step_spv = compile_glsl_to_spv("sim/swe_step.comp")?;
-        let branch_fracture_spv = compile_glsl_to_spv("sim/branch_fracture.comp")?;
+        let sky_view_spv = compile_glsl_to_spv("sky/sky_view.comp", &[])?;
+        let fullscreen_vert_spv = compile_glsl_to_spv("sky/fullscreen.vert", &[])?;
+        let sky_hdr_frag_spv = compile_glsl_to_spv("sky/sky_hdr.frag", &[])?;
+        let tonemap_frag_spv = compile_glsl_to_spv("post/tonemap_agx.frag", &[])?;
+        let terrain_vert_spv = compile_glsl_to_spv("terrain/clipmap.vert", &[])?;
+        // Hot reload must compile the same variant defines the baked pipeline was built with.
+        let terrain_defines =
+            crate::gfx::vulkan::hot_reload::terrain_frag_defines(self.terrain.variant())?;
+        let terrain_define_refs: Vec<&str> = terrain_defines.iter().map(String::as_str).collect();
+        let terrain_frag_spv = compile_glsl_to_spv("terrain/clipmap.frag", &terrain_define_refs)?;
+        let clouds_comp_spv = compile_glsl_to_spv("clouds/clouds.comp", &[])?;
+        let cloud_comp_frag_spv = compile_glsl_to_spv("clouds/cloud_composite.frag", &[])?;
+        let water_vert_spv = compile_glsl_to_spv("water/water.vert", &[])?;
+        let water_frag_spv = compile_glsl_to_spv("water/water.frag", &[])?;
+        let foliage_vert_spv = compile_glsl_to_spv("foliage/foliage.vert", &[])?;
+        let foliage_frag_spv = compile_glsl_to_spv("foliage/foliage.frag", &[])?;
+        let gtao_spv = compile_glsl_to_spv("post/gtao.comp", &[])?;
+        let gtao_blur_spv = compile_glsl_to_spv("post/gtao_blur.comp", &[])?;
+        let froxel_inject_spv = compile_glsl_to_spv("post/froxel_inject.comp", &[])?;
+        let froxel_integrate_spv = compile_glsl_to_spv("post/froxel_integrate.comp", &[])?;
+        let taa_spv = compile_glsl_to_spv("post/taa.comp", &[])?;
+        let bloom_down_spv = compile_glsl_to_spv("post/bloom_down.comp", &[])?;
+        let bloom_up_spv = compile_glsl_to_spv("post/bloom_up.comp", &[])?;
+        let wind_field_spv = compile_glsl_to_spv("sim/wind_field.comp", &[])?;
+        let swe_step_spv = compile_glsl_to_spv("sim/swe_step.comp", &[])?;
+        let branch_fracture_spv = compile_glsl_to_spv("sim/branch_fracture.comp", &[])?;
 
         let new_terrain_pipe = match self.terrain.create_draw_pipeline_from_spv(
             &self.context.device,

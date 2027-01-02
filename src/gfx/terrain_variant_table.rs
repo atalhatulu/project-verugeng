@@ -211,11 +211,11 @@ mod tests {
         };
 
         for variant in ["default", "balanced", "low"] {
-            assert_eq!(lookup(variant, "TERRAIN_USE_RUNTIME_FLAGS"), "0");
             assert_eq!(lookup(variant, "TERRAIN_FIX_TRIPLANAR"), "0");
             assert_eq!(lookup(variant, "TERRAIN_RAW_MAT"), "0");
             assert_eq!(lookup(variant, "TERRAIN_FIX_SKY_SH"), "1");
         }
+        assert_eq!(lookup("default", "TERRAIN_USE_RUNTIME_FLAGS"), "1");
         assert_eq!(lookup("default", "TERRAIN_HEX_MODE"), "2");
         assert_eq!(lookup("default", "TERRAIN_MACRO_AXES"), "3");
         assert_eq!(lookup("default", "TERRAIN_LOW_ANISO"), "0");

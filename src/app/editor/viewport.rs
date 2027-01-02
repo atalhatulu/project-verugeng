@@ -733,6 +733,7 @@ pub fn draw_runtime_viewport_overlay(
     runtime: &mut RuntimeOverlayState,
     scene: &mut SceneState,
     selected: Option<crate::scene::runtime::EntityHandle>,
+    metrics: &super::EditorMetrics,
     actions: &mut EditorActions,
 ) {
     draw_empty_scene_canvas(ctx, scene);
@@ -958,7 +959,7 @@ pub fn draw_runtime_viewport_overlay(
                         }
                         ui.separator();
                         let snap_lbl = if runtime.gizmo_snap {
-                            "Snap ON"
+                            "Snap 0.5m · 15° · 0.1"
                         } else {
                             "Snap OFF"
                         };
@@ -980,6 +981,70 @@ pub fn draw_runtime_viewport_overlay(
                         }
                     });
                 });
+        });
+
+    // 1b. Compact top-right quick toggle pill (Wire / DoF / F5) + subtle FPS/ms readout
+    egui::Area::new(egui::Id::new("viewport_quick_toggles_pill"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::RIGHT_TOP, [-(right_offset + 90.0), top_offset])
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                egui::Frame::NONE
+                    .fill(bg_overlay())
+                    .stroke(egui::Stroke::new(1.0, HAIRLINE))
+                    .corner_radius(egui::CornerRadius::same(RADIUS_CONTROL))
+                    .inner_margin(egui::Margin::symmetric(6, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = SPACE_XS;
+                            for (active, label, tip, id) in [
+                                (
+                                    scene.wireframe_mode,
+                                    "Wire",
+                                    "Toggle wireframe mode (F2)",
+                                    0u8,
+                                ),
+                                (scene.dof_enabled, "DoF", "Toggle depth of field (C)", 1u8),
+                                (false, "F5", "Hot-reload shaders (F5)", 2u8),
+                            ] {
+                                let fg = if active { ACCENT } else { TEXT_SECONDARY };
+                                let resp = ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(label).size(11.0).color(fg),
+                                        )
+                                        .fill(if active {
+                                            BG_HOVER
+                                        } else {
+                                            egui::Color32::TRANSPARENT
+                                        })
+                                        .stroke(egui::Stroke::NONE)
+                                        .corner_radius(egui::CornerRadius::same(RADIUS_BUTTON))
+                                        .min_size(egui::vec2(0.0, 20.0)),
+                                    )
+                                    .on_hover_text(tip);
+                                if resp.clicked() {
+                                    match id {
+                                        0 => scene.wireframe_mode = !scene.wireframe_mode,
+                                        1 => scene.dof_enabled = !scene.dof_enabled,
+                                        _ => actions.reload_shaders = true,
+                                    }
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{:3.0} FPS  {:.2} ms",
+                        metrics.fps, metrics.frame_ms
+                    ))
+                    .monospace()
+                    .size(10.5)
+                    .color(egui::Color32::from_rgba_unmultiplied(230, 230, 230, 200)),
+                );
+            });
         });
 
     // 2. Live Interactive Draggable 3D X/Y/Z Orientation Gizmo (top-right inside viewport)
