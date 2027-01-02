@@ -1,0 +1,9 @@
+# Terrain fragment shader variants (docs/TERRAIN_VARIANTS_PLAN.md §2).
+# One source of truth for build.rs, TerrainSystem pipeline creation and shader hot-reload.
+# Bare `glslc clipmap.frag` (no defines) compiles as `compat` because TERRAIN_USE_RUNTIME_FLAGS
+# defaults to 1; the specialized variants set it to 0 and bake the three flag booleans.
+# name      defines
+default     TERRAIN_USE_RUNTIME_FLAGS=0 TERRAIN_FIX_TRIPLANAR=0 TERRAIN_RAW_MAT=0 TERRAIN_FIX_SKY_SH=1
+balanced    TERRAIN_USE_RUNTIME_FLAGS=0 TERRAIN_FIX_TRIPLANAR=0 TERRAIN_RAW_MAT=0 TERRAIN_FIX_SKY_SH=1 TERRAIN_HEX_MODE=1 TERRAIN_MACRO_AXES=2 TERRAIN_LOW_ANISO=1
+low         TERRAIN_USE_RUNTIME_FLAGS=0 TERRAIN_FIX_TRIPLANAR=0 TERRAIN_RAW_MAT=0 TERRAIN_FIX_SKY_SH=1 TERRAIN_HEX_MODE=0 TERRAIN_POM=0 TERRAIN_MACRO_ROCK=0 TERRAIN_PCSS=0 TERRAIN_HORIZON_TAPS=6 TERRAIN_SEASONS=0 TERRAIN_UNDERWATER=0 TERRAIN_POINT_LIGHTS=0 TERRAIN_LOW_ANISO=1
+compat      TERRAIN_USE_RUNTIME_FLAGS=1

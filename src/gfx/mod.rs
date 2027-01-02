@@ -5,4 +5,5 @@ pub mod frame;
 pub mod gltf_loader;
 pub mod gpu_types;
 pub mod png_writer;
+pub mod terrain_variant_table;
 pub mod vulkan;

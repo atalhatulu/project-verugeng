@@ -5,8 +5,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+#[path = "src/gfx/terrain_variant_table.rs"]
+#[allow(dead_code)]
+mod terrain_variant_table;
+
 const SHADER_ROOT: &str = "shaders";
 const INCLUDE_DIR: &str = "shaders/common";
+const TERRAIN_FRAG_REL: &str = "terrain/clipmap.frag";
+const TERRAIN_VARIANTS_REL: &str = "terrain/clipmap.variants";
 
 fn main() {
     println!("cargo:rerun-if-changed={SHADER_ROOT}");
@@ -28,70 +34,67 @@ fn main() {
     let mut watched: BTreeSet<PathBuf> = BTreeSet::new();
     let mut failures: Vec<String> = Vec::new();
 
+    let variants_path = shader_root.join(TERRAIN_VARIANTS_REL);
+    let terrain_rows = if variants_path.exists() {
+        println!("cargo:rerun-if-changed={}", variants_path.display());
+        let text = fs::read_to_string(&variants_path).expect("read terrain variant table");
+        match terrain_variant_table::parse_variant_table(&text) {
+            Ok(rows) => rows,
+            Err(err) => panic!("invalid {}: {err}", variants_path.display()),
+        }
+    } else {
+        Vec::new()
+    };
+    let extra_deps: Vec<PathBuf> = if variants_path.exists() {
+        vec![variants_path.clone()]
+    } else {
+        Vec::new()
+    };
+
     for src_path in &stage_files {
         let rel = src_path
             .strip_prefix(shader_root)
             .expect("shader path must be under shaders/");
-        let mut out_path = spv_root.join(rel);
-        let file_name = out_path
+        let file_name = rel
             .file_name()
             .and_then(|n| n.to_str())
             .expect("valid shader filename");
+
+        if rel == Path::new(TERRAIN_FRAG_REL) && !terrain_rows.is_empty() {
+            // One SPIR-V per table row plus the legacy unsuffixed output (= default row)
+            // so existing include paths keep working. Each output gets its own depfile.
+            let default_row = terrain_rows
+                .iter()
+                .find(|row| row.name == "default")
+                .unwrap_or(&terrain_rows[0]);
+            for row in &terrain_rows {
+                let mut out_path = spv_root.join(rel);
+                out_path.set_file_name(format!("{file_name}.{}.spv", row.name));
+                compile_stage(
+                    src_path,
+                    &out_path,
+                    &row.defines,
+                    &extra_deps,
+                    &mut watched,
+                    &mut failures,
+                );
+            }
+            let mut out_path = spv_root.join(rel);
+            out_path.set_file_name(format!("{file_name}.spv"));
+            compile_stage(
+                src_path,
+                &out_path,
+                &default_row.defines,
+                &extra_deps,
+                &mut watched,
+                &mut failures,
+            );
+            continue;
+        }
+
+        let mut out_path = spv_root.join(rel);
         out_path.set_file_name(format!("{file_name}.spv"));
-        // glslc writes the dependency list next to the SPIR-V: `foo.vert.spv.d`.
-        let dep_path = out_path.with_extension("spv.d");
-
-        // Re-emit dependencies even when the stage is skipped so Cargo keeps watching the
-        // headers this shader pulled in last time.
-        let previous_deps = parse_depfile(&dep_path);
-        if let Some(deps) = previous_deps.as_ref() {
-            for dep in deps {
-                if watched.insert(dep.clone()) {
-                    println!("cargo:rerun-if-changed={}", dep.display());
-                }
-            }
-        }
-
-        if is_up_to_date(&out_path, previous_deps.as_deref(), src_path) {
-            continue;
-        }
-
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).expect("create shader output directory");
-        }
-
-        let output = Command::new("glslc")
-            .arg("--target-env=vulkan1.3")
-            .arg("-I")
-            .arg(INCLUDE_DIR)
-            .arg("-O")
-            .arg("-MD")
-            .arg("-MF")
-            .arg(&dep_path)
-            .arg(src_path)
-            .arg("-o")
-            .arg(&out_path)
-            .output()
-            .expect("failed to execute glslc; ensure shaderc is installed");
-
-        if !output.status.success() {
-            // Keep going so one run reports every broken stage instead of only the first.
-            failures.push(format!(
-                "{}:\n{}",
-                src_path.display(),
-                String::from_utf8_lossy(&output.stderr).trim_end()
-            ));
-            continue;
-        }
-
-        // The fresh depfile lists the includes for this compile; watch them too.
-        if let Some(deps) = parse_depfile(&dep_path) {
-            for dep in deps {
-                if watched.insert(dep.clone()) {
-                    println!("cargo:rerun-if-changed={}", dep.display());
-                }
-            }
-        }
+        compile_stage(src_path, &out_path, &[], &[], &mut watched, &mut failures);
     }
 
     if !failures.is_empty() {
@@ -100,6 +103,75 @@ fn main() {
             failures.len(),
             failures.join("\n\n")
         );
+    }
+}
+
+fn compile_stage(
+    src_path: &Path,
+    out_path: &Path,
+    defines: &[String],
+    extra_deps: &[PathBuf],
+    watched: &mut BTreeSet<PathBuf>,
+    failures: &mut Vec<String>,
+) {
+    // glslc writes the dependency list next to the SPIR-V: `foo.vert.spv.d`.
+    let dep_path = out_path.with_extension("spv.d");
+
+    // Re-emit dependencies even when the stage is skipped so Cargo keeps watching the
+    // headers this shader pulled in last time.
+    let previous_deps = parse_depfile(&dep_path);
+    if let Some(deps) = previous_deps.as_ref() {
+        for dep in deps {
+            if watched.insert(dep.clone()) {
+                println!("cargo:rerun-if-changed={}", dep.display());
+            }
+        }
+    }
+
+    if is_up_to_date(out_path, previous_deps.as_deref(), src_path, extra_deps) {
+        return;
+    }
+
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).expect("create shader output directory");
+    }
+
+    let mut cmd = Command::new("glslc");
+    cmd.arg("--target-env=vulkan1.3")
+        .arg("-I")
+        .arg(INCLUDE_DIR)
+        .arg("-O")
+        .arg("-MD")
+        .arg("-MF")
+        .arg(&dep_path);
+    for define in defines {
+        cmd.arg(format!("-D{define}"));
+    }
+    let output = cmd
+        .arg(src_path)
+        .arg("-o")
+        .arg(out_path)
+        .output()
+        .expect("failed to execute glslc; ensure shaderc is installed");
+
+    if !output.status.success() {
+        // Keep going so one run reports every broken stage instead of only the first.
+        failures.push(format!(
+            "{} (defines: {}):\n{}",
+            src_path.display(),
+            defines.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        ));
+        return;
+    }
+
+    // The fresh depfile lists the includes for this compile; watch them too.
+    if let Some(deps) = parse_depfile(&dep_path) {
+        for dep in deps {
+            if watched.insert(dep.clone()) {
+                println!("cargo:rerun-if-changed={}", dep.display());
+            }
+        }
     }
 }
 
@@ -120,9 +192,14 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }
 
-/// A stage can be reused when its SPIR-V is at least as new as the source and every header the
-/// previous compile recorded, and the depfile still covers the current source.
-fn is_up_to_date(out_path: &Path, deps: Option<&[PathBuf]>, src_path: &Path) -> bool {
+/// A stage can be reused when its SPIR-V is at least as new as the source, every header the
+/// previous compile recorded, and any extra inputs (e.g. the variant table).
+fn is_up_to_date(
+    out_path: &Path,
+    deps: Option<&[PathBuf]>,
+    src_path: &Path,
+    extra_deps: &[PathBuf],
+) -> bool {
     let Some(out_time) = file_mtime(out_path) else {
         return false;
     };
@@ -133,6 +210,7 @@ fn is_up_to_date(out_path: &Path, deps: Option<&[PathBuf]>, src_path: &Path) -> 
         return false;
     }
     deps.iter()
+        .chain(extra_deps.iter())
         .all(|dep| file_mtime(dep).is_some_and(|t| t <= out_time))
 }
 
