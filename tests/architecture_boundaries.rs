@@ -184,6 +184,26 @@ fn sim_ref_layer_stays_gpu_and_app_independent() {
     );
 }
 
+/// The render graph is the only frame path: the `VERUGENG_RENDER_GRAPH` escape hatch and the
+/// legacy hand-barrier code behind it were deleted. This guard keeps them from coming back.
+///
+/// Unlike the layering tests above this one scans the raw file contents (the env var name
+/// lived in a string literal), so a comment is enough to fail it.
+#[test]
+fn render_graph_escape_hatch_is_gone() {
+    let mut files = Vec::new();
+    collect_rs_files(Path::new("src"), &mut files);
+    assert!(!files.is_empty(), "expected Rust files in src");
+    for file in files {
+        let content = fs::read_to_string(&file).expect("read source file");
+        assert!(
+            !content.contains("VERUGENG_RENDER_GRAPH"),
+            "render-graph escape hatch reintroduced in {}: `VERUGENG_RENDER_GRAPH` must stay gone",
+            file.display()
+        );
+    }
+}
+
 #[test]
 fn strip_non_code_ignores_comments_and_strings() {
     let sample = r##"
